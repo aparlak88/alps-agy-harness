@@ -50,6 +50,12 @@ _assert_perf_budget_ms() {
   local elapsed_ms="$1"
   local default_ms="$2"
   local label="$3"
+  case "$elapsed_ms" in
+    ''|*[!0-9]*)
+      echo "${label} produced non-numeric elapsed time '${elapsed_ms}'" >&2
+      return 1
+      ;;
+  esac
   local budget_ms
   budget_ms=$(_resolve_perf_budget_ms "$default_ms")
   if [ "$elapsed_ms" -ge "$budget_ms" ]; then
@@ -333,6 +339,22 @@ PYEOF
     echo "500ms must fail when HARNESS_PERF_BUDGET_MS=invalid falls back to 500ms" >&2
     return 1
   fi
+  if _assert_perf_budget_ms "" 500 "hook" >/dev/null 2>&1 || _assert_perf_budget_ms "abc" 500 "hook" >/dev/null 2>&1; then
+    echo "Non-numeric/empty elapsed_ms must fail closed in _assert_perf_budget_ms" >&2
+    return 1
+  fi
+
+  # Verify call-site wiring for perf budget and shared root skip guard across test suites
+  grep -Fq '_assert_perf_budget_ms "$t_ms" 500 "post-command-hooks" || return 1' "$REPO_ROOT/tests/test-sidecar-daemon.sh" || {
+    echo "Missing _assert_perf_budget_ms 500 call site in test-sidecar-daemon.sh" >&2; return 1;
+  }
+  grep -Fq '_assert_perf_budget_ms "$t_ms" 2000 "session-start with daemon auto-start (possible FD pipe block)" || return 1' "$REPO_ROOT/tests/test-sidecar-daemon.sh" || {
+    echo "Missing _assert_perf_budget_ms 2000 call site in test-sidecar-daemon.sh" >&2; return 1;
+  }
+  assert_eq "1" "$(grep -cE '^[[:space:]]*if _should_skip_nonexec_mode_for_root;' "$REPO_ROOT/tests/test-sidecar-daemon.sh")" "test-sidecar-daemon.sh must guard 1 non-exec test via _should_skip_nonexec_mode_for_root"
+  assert_eq "2" "$(grep -cE '^[[:space:]]*if _should_skip_nonexec_mode_for_root;' "$REPO_ROOT/tests/test-stamp-and-common.sh")" "test-stamp-and-common.sh must guard 2 non-exec tests via _should_skip_nonexec_mode_for_root"
+  assert_eq "0" "$(grep -cE '\$\(id -u\)[[:space:]]*-eq[[:space:]]*0' "$REPO_ROOT/tests/test-sidecar-daemon.sh" || true)" "test-sidecar-daemon.sh must not duplicate inline id -u == 0 guards"
+  assert_eq "0" "$(grep -cE '\$\(id -u\)[[:space:]]*-eq[[:space:]]*0' "$REPO_ROOT/tests/test-stamp-and-common.sh" || true)" "test-stamp-and-common.sh must not duplicate inline id -u == 0 guards"
 
   local fake_id_dir skip_out skip_rc=0 nonroot_dir nonroot_out nonroot_rc=0
   fake_id_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-fakeid.XXXXXX")

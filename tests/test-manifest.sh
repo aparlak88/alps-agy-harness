@@ -146,22 +146,23 @@ test_master_runner_exit_codes_and_bash4_arithmetic() {
   assert_eq "1" "$rc_empty" "Master runner must exit 1 when no test-*.sh suites exist"
   assert_contains "$empty_out" "No test suites found" "Master runner must emit clear message when no test suites exist"
 
-  # 2. Alphabetical execution order (test-a.sh must execute before test-b.sh)
+  # 2. Alphabetical execution order (test-a.sh must execute before test-b.sh) & sort pipeline presence
   local order_file="$tmp_dir/order.txt"
-  cat <<EOF > "$tmp_dir/tests/test-b.sh"
+  cat <<'EOF' > "$tmp_dir/tests/test-b.sh"
 #!/usr/bin/env bash
-printf 'b' >> "$order_file"
+printf 'b' >> "$ORDER_FILE"
 EOF
-  cat <<EOF > "$tmp_dir/tests/test-a.sh"
+  cat <<'EOF' > "$tmp_dir/tests/test-a.sh"
 #!/usr/bin/env bash
-printf 'a' >> "$order_file"
+printf 'a' >> "$ORDER_FILE"
 EOF
   chmod +x "$tmp_dir/tests/test-b.sh" "$tmp_dir/tests/test-a.sh"
 
   local order_rc=0
-  bash "$tmp_dir/tests/run-all.sh" >/dev/null 2>&1 || order_rc=$?
+  ORDER_FILE="$order_file" bash "$tmp_dir/tests/run-all.sh" >/dev/null 2>&1 || order_rc=$?
   assert_eq "0" "$order_rc" "Master runner must exit 0 when alphabetical suites pass"
   assert_eq "ab" "$(cat "$order_file")" "Master runner must execute test suites in alphabetical order"
+  grep -q '| sort' "$REPO_ROOT/tests/run-all.sh" || { echo "tests/run-all.sh must sort discovered suites" >&2; return 1; }
   rm -f "$tmp_dir/tests/test-a.sh" "$tmp_dir/tests/test-b.sh" "$order_file"
 
   # 3. Pass/fail exit codes and summary counts
@@ -187,20 +188,30 @@ EOF
   assert_eq "1" "$rc_fail" "Master runner must exit 1 when any suite fails"
   assert_contains "$fail_out" "1 passed, 1 failed, 2 total" "Master runner must report 1 passed, 1 failed, 2 total"
 
-  # 4. run_tests() alphabetical sort verification (test_zebra declared before test_alpha)
+  # 4. run_tests() alphabetical sort verification (6 scrambled functions) & empty-pattern fail-closed check
   local helper_order_file="$tmp_dir/helper_order.txt"
-  cat <<EOF > "$tmp_dir/helper-sort-test.sh"
+  cat <<'EOF' > "$tmp_dir/helper-sort-test.sh"
 #!/usr/bin/env bash
-source "$REPO_ROOT/tests/test-helpers.sh"
-test_zebra() { printf 'z' >> "$helper_order_file"; }
-test_alpha() { printf 'a' >> "$helper_order_file"; }
-run_tests "\$@"
+source "$HELPER_PATH"
+test_m() { printf 'm' >> "$HELPER_ORDER_FILE"; }
+test_z() { printf 'z' >> "$HELPER_ORDER_FILE"; }
+test_b() { printf 'b' >> "$HELPER_ORDER_FILE"; }
+test_y() { printf 'y' >> "$HELPER_ORDER_FILE"; }
+test_a() { printf 'a' >> "$HELPER_ORDER_FILE"; }
+test_c() { printf 'c' >> "$HELPER_ORDER_FILE"; }
+run_tests "$@"
 EOF
   chmod +x "$tmp_dir/helper-sort-test.sh"
   local helper_rc=0
-  bash "$tmp_dir/helper-sort-test.sh" >/dev/null 2>&1 || helper_rc=$?
+  HELPER_PATH="$REPO_ROOT/tests/test-helpers.sh" HELPER_ORDER_FILE="$helper_order_file" bash "$tmp_dir/helper-sort-test.sh" >/dev/null 2>&1 || helper_rc=$?
   assert_eq "0" "$helper_rc" "run_tests() must exit 0 when sorted helper tests pass"
-  assert_eq "az" "$(cat "$helper_order_file")" "run_tests() must execute test_* functions in alphabetical order"
+  assert_eq "abcmyz" "$(cat "$helper_order_file")" "run_tests() must execute scrambled test_* functions in alphabetical order"
+  grep -q '| sort' "$REPO_ROOT/tests/test-helpers.sh" || { echo "tests/test-helpers.sh must sort discovered test functions" >&2; return 1; }
+
+  local no_match_out no_match_rc=0
+  no_match_out=$(HELPER_PATH="$REPO_ROOT/tests/test-helpers.sh" HELPER_ORDER_FILE="$helper_order_file" bash "$tmp_dir/helper-sort-test.sh" "test_nonexistent_" 2>&1) || no_match_rc=$?
+  assert_eq "1" "$no_match_rc" "run_tests() must exit 1 when pattern matches 0 tests"
+  assert_contains "$no_match_out" "No tests found matching pattern" "run_tests() must report missing test pattern"
 
   local inc_matches="" inc_rc=0
   inc_matches=$(grep -rnE '\(\([[:space:]]*((\+\+|--)[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*|[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*(\+\+|--))[[:space:]]*\)\)' "$REPO_ROOT/scripts" "$REPO_ROOT/tests") || inc_rc=$?
@@ -222,6 +233,8 @@ lines = text.splitlines()
 
 assert "harness-doctor.sh" not in text, "CI workflow must NOT run harness-doctor.sh until Faz 4 tiering"
 assert not re.search(r"continue-on-error:\s*true", text), "CI workflow must not set continue-on-error: true"
+assert re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", text), "CI workflow must declare least-privilege top-level 'permissions: contents: read'"
+assert len(re.findall(r"(?m)^\s+persist-credentials:\s*false\s*$", text)) == 2, "Both checkout steps must set 'persist-credentials: false'"
 
 on_match = re.search(r"(?m)^on:\s*\[([^\]]+)\]", text)
 assert on_match, "CI workflow must declare top-level 'on: [...]'"
