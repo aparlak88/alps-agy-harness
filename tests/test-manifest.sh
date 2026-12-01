@@ -213,6 +213,12 @@ EOF
   assert_eq "1" "$no_match_rc" "run_tests() must exit 1 when pattern matches 0 tests"
   assert_contains "$no_match_out" "No tests found matching pattern" "run_tests() must report missing test pattern"
 
+  : > "$helper_order_file"
+  local empty_pat_rc=0
+  HELPER_PATH="$REPO_ROOT/tests/test-helpers.sh" HELPER_ORDER_FILE="$helper_order_file" bash "$tmp_dir/helper-sort-test.sh" "" >/dev/null 2>&1 || empty_pat_rc=$?
+  assert_eq "0" "$empty_pat_rc" "run_tests '' must default to 'test_' pattern and exit 0"
+  assert_eq "abcmyz" "$(cat "$helper_order_file")" "run_tests '' must execute all 6 scrambled test_* functions alphabetically"
+
   local inc_matches="" inc_rc=0
   inc_matches=$(grep -rnE '\(\([[:space:]]*((\+\+|--)[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*|[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*(\+\+|--))[[:space:]]*\)\)' "$REPO_ROOT/scripts" "$REPO_ROOT/tests") || inc_rc=$?
   [ "$inc_rc" -eq 0 ] || [ "$inc_rc" -eq 1 ] || { echo "grep arithmetic check failed with exit $inc_rc" >&2; return 1; }
@@ -241,11 +247,13 @@ assert perm_match, "CI workflow must declare top-level 'permissions:' block"
 perm_entries = [ln.strip() for ln in perm_match.group(1).splitlines() if ln.strip()]
 assert perm_entries == ["contents: read"], f"CI top-level permissions must be strictly ['contents: read'], got {perm_entries}"
 
+expected_checkout = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4"
 sha_pin_re = re.compile(r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+@[0-9a-f]{40}(\s+#.*)?$")
 all_uses = re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*(.+)$", text)
-assert len(all_uses) >= 2, f"Expected >=2 uses entries, got {all_uses}"
+assert len(all_uses) == 2, f"Expected exactly 2 uses entries, got {all_uses}"
 for u in all_uses:
     assert sha_pin_re.match(u.strip()), f"Workflow uses unpinned action reference: {u}"
+    assert u.strip() == expected_checkout, f"Expected verified checkout pin {expected_checkout!r}, got {u.strip()!r}"
 
 assert len(re.findall(r"(?m)^\s+persist-credentials:\s*false\s*$", text)) == 2, "Both checkout steps must set 'persist-credentials: false'"
 
@@ -275,8 +283,11 @@ for line in lines:
 assert set(jobs.keys()) == {"lint", "test"}, f"Expected exact job set {{'lint', 'test'}}, got {set(jobs.keys())}"
 for jname, jlines in jobs.items():
     jbody = "\n".join(jlines)
-    assert not re.search(r"(?m)^\s+permissions:", jbody), f"Job '{jname}' must not override top-level permissions"
-    assert re.search(r"(?m)^    timeout-minutes:\s*\d+\s*$", jbody), f"Job '{jname}' must declare explicit timeout-minutes"
+    assert not re.search(r"(?m)^    permissions:", jbody), f"Job '{jname}' must not override top-level permissions"
+    assert not re.search(r"(?m)^    if:", jbody), f"Job '{jname}' must not gate execution with job-level if:"
+    assert not re.search(r"(?m)^    needs:", jbody), f"Job '{jname}' must not declare job-level needs:"
+    tm = re.search(r"(?m)^    timeout-minutes:\s*(\d+)\s*$", jbody)
+    assert tm and 1 <= int(tm.group(1)) <= 60, f"Job '{jname}' timeout-minutes must be 1..60, got {tm.group(1) if tm else None}"
 
 def parse_steps(job_lines: list[str]) -> list[dict[str, str]]:
     steps: list[dict[str, str]] = []
@@ -300,23 +311,23 @@ def parse_steps(job_lines: list[str]) -> list[dict[str, str]]:
                 cur[k.strip()] = v.strip()
         elif cur is not None and raw.startswith("        "):
             stripped = raw.strip()
-            if ":" in stripped:
+            if ":" in stripped and not stripped.endswith(":"):
                 k, v = stripped.split(":", 1)
                 cur[k.strip()] = v.strip()
     if cur is not None:
         steps.append(cur)
     return steps
 
-sha_pin_re = re.compile(r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+@[0-9a-f]{40}(\s+#.*)?$")
-
 lint_text = "\n".join(jobs["lint"])
 assert re.search(r"(?m)^    runs-on:\s*ubuntu-latest\s*$", lint_text), "lint job must run on ubuntu-latest"
 assert "|| true" not in lint_text, "lint job must not suppress shellcheck failures with || true"
 lint_steps = parse_steps(jobs["lint"])
-lint_uses = [s["uses"] for s in lint_steps if "uses" in s]
-assert lint_uses, "lint job must use actions/checkout"
-for u in lint_uses:
-    assert sha_pin_re.match(u), f"lint job uses unpinned action reference: {u}"
+for s in lint_steps:
+    assert "if" not in s, f"lint step must not be conditionally disabled via if: ({s})"
+    assert "continue-on-error" not in s, f"lint step must not set continue-on-error ({s})"
+lint_checkout = [s for s in lint_steps if "uses" in s]
+assert len(lint_checkout) == 1 and lint_checkout[0]["uses"] == expected_checkout
+assert lint_checkout[0].get("persist-credentials") == "false", "lint checkout step must set persist-credentials: false"
 assert any(
     s.get("run") == "shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh"
     for s in lint_steps
@@ -328,14 +339,13 @@ assert re.search(r"(?m)^      fail-fast:\s*false\s*$", test_text), "test job str
 os_match = re.search(r"(?m)^        os:\s*\[([^\]]+)\]", test_text)
 assert os_match, "test job must define matrix os list"
 matrix_oses = [o.strip() for o in os_match.group(1).split(",")]
-assert "macos-latest" in matrix_oses and "ubuntu-latest" in matrix_oses, f"test matrix.os must include macos-latest and ubuntu-latest, got {matrix_oses}"
+assert set(matrix_oses) == {"macos-latest", "ubuntu-latest"}, f"test matrix.os must equal {{'macos-latest', 'ubuntu-latest'}}, got {matrix_oses}"
 assert re.search(r'(?m)^      HARNESS_PERF_BUDGET_MS:\s*"?5000"?\s*$', test_text), "test job env must set HARNESS_PERF_BUDGET_MS: \"5000\""
 
 test_steps = parse_steps(jobs["test"])
-test_uses = [s["uses"] for s in test_steps if "uses" in s]
-assert test_uses, "test job must use actions/checkout"
-for u in test_uses:
-    assert sha_pin_re.match(u), f"test job uses unpinned action reference: {u}"
+test_checkout = [s for s in test_steps if "uses" in s]
+assert len(test_checkout) == 1 and test_checkout[0]["uses"] == expected_checkout
+assert test_checkout[0].get("persist-credentials") == "false", "test checkout step must set persist-credentials: false"
 assert any(
     s.get("if") == "runner.os == 'macOS'" and s.get("run") == "/bin/bash tests/run-all.sh"
     for s in test_steps

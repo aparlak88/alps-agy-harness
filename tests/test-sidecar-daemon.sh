@@ -276,7 +276,7 @@ PYEOF
   fi
 
   PYTHONPATH="$REPO_ROOT/sidecars/harness-daemon" python3 - << 'PYEOF'
-import pathlib, sys, tempfile
+import pathlib, socket, sys, tempfile
 import daemon
 
 assert daemon.UNIX_PATH_MAX_DARWIN == 104, f"Expected 104, got {daemon.UNIX_PATH_MAX_DARWIN}"
@@ -297,7 +297,7 @@ try:
                 daemon.validate_and_prepare_socket_dir(bad_sock)
                 raise AssertionError(f"Expected ValueError at exact {limit}-byte boundary on {plat}")
             except ValueError as exc:
-                assert "sun_path limit" in str(exc), f"Unexpected ValueError message: {exc}"
+                assert f"{plat} {limit}-byte sun_path limit ({limit} bytes)" in str(exc), f"Unexpected ValueError message: {exc}"
 
             # One byte below limit (limit - 1 bytes): must pass length check
             ok_pad = "b" * (limit - 1 - base)
@@ -315,9 +315,37 @@ try:
                 daemon.validate_and_prepare_socket_dir(mb_sock)
                 raise AssertionError(f"Expected ValueError for multibyte UTF-8 {limit}-byte socket on {plat}")
             except ValueError as exc:
-                assert "sun_path limit" in str(exc), f"Unexpected ValueError message: {exc}"
+                assert f"{plat} {limit}-byte sun_path limit ({limit} bytes)" in str(exc), f"Unexpected ValueError message: {exc}"
 finally:
     sys.platform = orig_platform
+
+# Cross-check constants against real host kernel AF_UNIX bind() behavior
+if orig_platform == "darwin" or orig_platform.startswith("linux"):
+    host_limit = daemon.UNIX_PATH_MAX_DARWIN if orig_platform == "darwin" else daemon.UNIX_PATH_MAX_LINUX
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        suffix = "/k.sock"
+        base = len(td.encode("utf-8")) + 1 + len(suffix.encode("utf-8"))
+        ok_sock = pathlib.Path(td) / ("k" * (host_limit - 1 - base)) / "k.sock"
+        ok_sock.parent.mkdir(parents=True, exist_ok=True)
+        assert len(str(ok_sock).encode("utf-8")) == host_limit - 1
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(ok_sock))
+        finally:
+            srv.close()
+
+        bad_sock = pathlib.Path(td) / ("k" * (host_limit - base)) / "k.sock"
+        bad_sock.parent.mkdir(parents=True, exist_ok=True)
+        assert len(str(bad_sock).encode("utf-8")) == host_limit
+        srv_bad = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            try:
+                srv_bad.bind(str(bad_sock))
+                raise AssertionError(f"Host kernel unexpectedly allowed {host_limit}-byte AF_UNIX bind on {orig_platform}")
+            except OSError:
+                pass
+        finally:
+            srv_bad.close()
 PYEOF
 
   # Verify HARNESS_PERF_BUDGET_MS defaults/fallbacks, gate helper, and root uid 0 SKIP polarity
@@ -351,8 +379,11 @@ PYEOF
     "test-sidecar-daemon.sh must call _assert_perf_budget_ms 2000 at session-start site"
   assert_eq "0" "$(grep -cE '^[[:space:]]+if \[ "\$t_ms" -ge ' "$REPO_ROOT/tests/test-sidecar-daemon.sh" || true)" \
     "test-sidecar-daemon.sh must not regress to inline t_ms -ge threshold checks"
-  assert_eq "0" "$(grep -cE '\$\(id -u\)[[:space:]]*-eq[[:space:]]*0' "$REPO_ROOT/tests/test-sidecar-daemon.sh" || true)" "test-sidecar-daemon.sh must not duplicate inline id -u == 0 guards"
-  assert_eq "0" "$(grep -cE '\$\(id -u\)[[:space:]]*-eq[[:space:]]*0' "$REPO_ROOT/tests/test-stamp-and-common.sh" || true)" "test-stamp-and-common.sh must not duplicate inline id -u == 0 guards"
+  # Positive control: regex must detect the canonical quoted id -u == 0 guard in test-helpers.sh, and find 0 inline duplicates in suites
+  local id_guard_re='\[[[:space:]]*"?(\$\(id -u\)|\$(\{)?EUID(\})?)"?[[:space:]]*(-eq|=|==)[[:space:]]*"?0'
+  assert_eq "1" "$(grep -cE "$id_guard_re" "$REPO_ROOT/tests/test-helpers.sh")" "Positive control: id-guard regex must match canonical test-helpers.sh guard"
+  assert_eq "0" "$(grep -cE "$id_guard_re" "$REPO_ROOT/tests/test-sidecar-daemon.sh" || true)" "test-sidecar-daemon.sh must not duplicate inline id -u or EUID checks"
+  assert_eq "0" "$(grep -cE "$id_guard_re" "$REPO_ROOT/tests/test-stamp-and-common.sh" || true)" "test-stamp-and-common.sh must not duplicate inline id -u or EUID checks"
 
   python3 - "$REPO_ROOT/tests/test-sidecar-daemon.sh" "$REPO_ROOT/tests/test-stamp-and-common.sh" << 'PYEOF'
 import re
@@ -361,20 +392,27 @@ from pathlib import Path
 
 expectations = [
     (Path(sys.argv[1]), 1, ("chmod 0644", "graphify")),
-    (Path(sys.argv[2]), 2, ("chmod 0644", "impeccable")),
+    (Path(sys.argv[2]), 2, ("chmod 0644", "not-exec-agy", "impeccable")),
 ]
 for path, expected_count, markers in expectations:
     lines = path.read_text(encoding="utf-8").splitlines()
     found = 0
     for idx, line in enumerate(lines):
-        if re.match(r"^\s*if _should_skip_nonexec_mode_for_root;\s*then\s*$", line):
+        m = re.match(r"^(\s*)if _should_skip_nonexec_mode_for_root;\s*then\s*$", line)
+        if m:
             found += 1
+            indent = m.group(1)
             then_line = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
             else_line = lines[idx + 2].strip() if idx + 2 < len(lines) else ""
             assert then_line == ":", f"{path}:{idx+2} expected ':' pass-through in root-skip then branch, got {then_line!r}"
             assert else_line == "else", f"{path}:{idx+3} expected 'else' branch, got {else_line!r}"
-            else_block = "\n".join(lines[idx + 3 : idx + 22])
-            assert any(m in else_block for m in markers), f"{path}:{idx+4} else branch missing non-exec check markers {markers}"
+            else_lines = []
+            for j in range(idx + 3, min(len(lines), idx + 35)):
+                if lines[j] == f"{indent}fi":
+                    break
+                else_lines.append(lines[j])
+            else_block = "\n".join(else_lines)
+            assert any(mk in else_block for mk in markers), f"{path}:{idx+4} else branch missing non-exec check markers {markers}"
     assert found == expected_count, f"{path}: expected {expected_count} _should_skip_nonexec_mode_for_root guards, found {found}"
 PYEOF
 
