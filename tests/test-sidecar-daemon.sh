@@ -1439,21 +1439,23 @@ test_workspace_plugin_auto_start_daemon_and_fd_isolation() {
   p_start=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}')
 
   # Run session-start inside $() with HARNESS_AUTO_START_DAEMON=1; verify detached FDs don't hang pipe
-  local res_file="$repo/.autostart-out.json"
+  local res_file="$repo/.autostart-out.json" budget_sec
+  budget_sec=$(( ( $(_resolve_perf_budget_ms 2000) + 999 ) / 1000 + 2 ))
+  [ "$budget_sec" -ge 5 ] || budget_sec=5
   t_ms=$(HARNESS_AUTO_START_DAEMON=1 \
     HARNESS_DAEMON_SOCK="$sock_path" \
     HARNESS_DAEMON_DATA_DIR="$data_dir" \
     HARNESS_SKIP_SHELL_PATH_SYNC="1" \
     python3 -B -c 'import subprocess, sys, time
 t0 = time.monotonic()
-proc = subprocess.run([sys.argv[1]], input=sys.argv[2], text=True, capture_output=True, timeout=5)
+proc = subprocess.run([sys.argv[1]], input=sys.argv[2], text=True, capture_output=True, timeout=int(sys.argv[4]))
 dt = int((time.monotonic() - t0) * 1000)
 if proc.returncode != 0:
     sys.stderr.write(proc.stderr)
     sys.exit(1)
 open(sys.argv[3], "w", encoding="utf-8").write(proc.stdout)
 print(dt)
-' "$SESSION_START" "$p_start" "$res_file") || { echo "session-start auto-start failed" >&2; return 1; }
+' "$SESSION_START" "$p_start" "$res_file" "$budget_sec") || { echo "session-start auto-start failed" >&2; return 1; }
 
   start_out=$(cat "$res_file")
   assert_contains "$(printf '%s' "$start_out" | jq -r '.injectSteps[0].systemMessage.systemMessage')" "Active Git Branch: main"

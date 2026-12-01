@@ -275,198 +275,56 @@ if "self-hosted" in text:
     fail("CI workflow must NOT route PR jobs to self-hosted runners")
 if "continue-on-error" in text:
     fail("CI workflow must not declare continue-on-error anywhere (raw or templated)")
+if not re.search(r"(?m)^on:\s*\[push,\s*pull_request\]\s*$", text):
+    fail("CI workflow must declare exact 'on: [push, pull_request]'")
+if not re.search(r"(?m)^permissions:\s*\n  contents:\s*read\s*\n\njobs:\s*$", text):
+    fail("CI workflow must declare strict top-level 'permissions: contents: read'")
 
-def strip_comment(line: str) -> str:
-    in_sq = False
-    in_dq = False
-    i = 0
-    while i < len(line):
-        ch = line[i]
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-        elif ch == '"' and not in_sq:
-            if i == 0 or line[i - 1] != "\\":
-                in_dq = not in_dq
-        elif ch == "#" and not in_sq and not in_dq:
-            if i == 0 or line[i - 1].isspace():
-                return line[:i].rstrip()
-        i += 1
-    if in_sq or in_dq:
-        fail(f"Unbalanced quote in YAML line: {line!r}")
-    return line.rstrip()
+jobs: dict[str, str] = {}
+jobs_m = re.search(r"(?ms)^jobs:\s*\n(.*)\Z", text)
+if not jobs_m:
+    fail("CI workflow missing top-level 'jobs:' block")
+for jm in re.finditer(r"(?ms)^  ([a-zA-Z0-9_-]+):\s*\n(.*?)(?=^  [a-zA-Z0-9_-]+:\s*\n|\Z)", jobs_m.group(1)):
+    if jm.group(1) in jobs:
+        fail(f"Duplicate job key: {jm.group(1)}")
+    jobs[jm.group(1)] = jm.group(2)
+if set(jobs.keys()) != {"lint", "test"}:
+    fail(f"Expected exact job set {{'lint', 'test'}}, got {set(jobs.keys())!r}")
 
-def parse_scalar(val: str) -> object:
-    v = val.strip()
-    if v.startswith("[") and v.endswith("]"):
-        inner = v[1:-1].strip()
-        if not inner:
-            return []
-        return [parse_scalar(part) for part in inner.split(",")]
-    if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
-        if len(v) < 2:
-            fail(f"Malformed quoted YAML scalar: {val!r}")
-        if v[0] == '"':
-            return v[1:-1].replace('\\"', '"')
-        return v[1:-1]
-    if v == "true":
-        return True
-    if v == "false":
-        return False
-    if re.fullmatch(r"-?\d+", v):
-        return int(v)
-    return v
+expected_checkout = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4"
+all_uses = re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*(.+)$", text)
+if len(all_uses) != 2 or any(u.strip() != expected_checkout for u in all_uses):
+    fail(f"Every uses entry must equal {expected_checkout!r}, got {all_uses!r}")
+for run_expr in re.findall(r"(?m)^\s+run:\s*(.+)$", text):
+    if "${{" in run_expr:
+        fail(f"CI workflow must not interpolate ${{{{ ... }}}} inside run: ({run_expr})")
 
-raw_tokens: list[tuple[int, str]] = []
-for raw_line in text.splitlines():
-    cleaned = strip_comment(raw_line)
-    if not cleaned.strip():
-        continue
-    indent = len(cleaned) - len(cleaned.lstrip(" "))
-    raw_tokens.append((indent, cleaned.lstrip(" ")))
+for jname, jbody in jobs.items():
+    for forbidden in ("permissions:", "if:", "needs:"):
+        if re.search(rf"(?m)^    {forbidden}", jbody):
+            fail(f"Job '{jname}' must not declare job-level '{forbidden}'")
+    if not re.search(r"(?ms)^      - uses: " + re.escape(expected_checkout) + r"\n        with:\n          persist-credentials: false\s*$", jbody):
+        fail(f"Job '{jname}' checkout step must pin exact SHA with persist-credentials: false")
 
-def parse_block(idx: int, min_indent: int) -> tuple[object, int]:
-    if idx >= len(raw_tokens):
-        return {}, idx
-    first_indent, first_txt = raw_tokens[idx]
-    if first_txt.startswith("- "):
-        items: list[object] = []
-        list_indent = first_indent
-        while idx < len(raw_tokens):
-            ind, txt = raw_tokens[idx]
-            if ind < list_indent or (ind == list_indent and not txt.startswith("- ")):
-                break
-            if ind != list_indent:
-                fail(f"Invalid list indentation at line: {txt!r}")
-            rest = txt[2:].lstrip(" ")
-            if ":" in rest and (rest.endswith(":") or ": " in rest):
-                k, v = rest.split(":", 1)
-                item_map: dict[str, object] = {}
-                key = k.strip()
-                if v.strip():
-                    item_map[key] = parse_scalar(v)
-                    idx += 1
-                else:
-                    sub, idx = parse_block(idx + 1, ind + 1)
-                    item_map[key] = sub
-                while idx < len(raw_tokens):
-                    n_ind, n_txt = raw_tokens[idx]
-                    if n_ind <= ind:
-                        break
-                    if n_txt.startswith("- ") or ":" not in n_txt:
-                        fail(f"Malformed mapping inside list item: {n_txt!r}")
-                    nk, nv = n_txt.split(":", 1)
-                    nkey = nk.strip()
-                    if nkey in item_map:
-                        fail(f"Duplicate key {nkey!r} inside list item")
-                    if nv.strip():
-                        item_map[nkey] = parse_scalar(nv)
-                        idx += 1
-                    else:
-                        sub, idx = parse_block(idx + 1, n_ind + 1)
-                        item_map[nkey] = sub
-                items.append(item_map)
-            else:
-                items.append(parse_scalar(rest))
-                idx += 1
-        return items, idx
-
-    mapping: dict[str, object] = {}
-    map_indent = first_indent
-    while idx < len(raw_tokens):
-        ind, txt = raw_tokens[idx]
-        if ind < min_indent or ind < map_indent:
-            break
-        if ind != map_indent or txt.startswith("- ") or ":" not in txt:
-            fail(f"Malformed mapping line at indent {ind}: {txt!r}")
-        k, v = txt.split(":", 1)
-        key = k.strip()
-        if key in mapping:
-            fail(f"Duplicate YAML mapping key: {key!r}")
-        if v.strip():
-            mapping[key] = parse_scalar(v)
-            idx += 1
-        else:
-            sub, idx = parse_block(idx + 1, ind + 1)
-            mapping[key] = sub
-    return mapping, idx
-
-data, end_idx = parse_block(0, 0)
-if end_idx != len(raw_tokens) or not isinstance(data, dict):
-    fail("Workflow YAML did not parse completely to a mapping")
-
-triggers = data.get("on")
-if not isinstance(triggers, list) or set(triggers) != {"push", "pull_request"} or len(triggers) != 2:
-    fail(f"Expected exact triggers ['push', 'pull_request'], got {triggers!r}")
-
-if data.get("permissions") != {"contents": "read"}:
-    fail(f"Top-level permissions must equal {{'contents': 'read'}}, got {data.get('permissions')!r}")
-
-jobs = data.get("jobs")
-if not isinstance(jobs, dict) or set(jobs.keys()) != {"lint", "test"}:
-    fail(f"Expected exact job set {{'lint', 'test'}}, got {list(jobs.keys()) if isinstance(jobs, dict) else jobs!r}")
-
-expected_checkout = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
-sha_pin_re = re.compile(r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+@[0-9a-f]{40}$")
-
-def collect_uses(node: object) -> list[str]:
-    found: list[str] = []
-    if isinstance(node, dict):
-        if "uses" in node:
-            found.append(str(node["uses"]))
-        for v in node.values():
-            found.extend(collect_uses(v))
-    elif isinstance(node, list):
-        for item in node:
-            found.extend(collect_uses(item))
-    return found
-
-all_uses = collect_uses(data)
-if len(all_uses) != 2:
-    fail(f"Expected exactly 2 uses entries across workflow, got {all_uses!r}")
-for u in all_uses:
-    if not sha_pin_re.match(u) or u != expected_checkout:
-        fail(f"Every uses entry must match verified pin {expected_checkout!r}, got {u!r}")
-
-for jname, jcfg in jobs.items():
-    if not isinstance(jcfg, dict):
-        fail(f"Job '{jname}' must be a mapping")
-    for forbidden in ("permissions", "if", "needs", "continue-on-error"):
-        if forbidden in jcfg:
-            fail(f"Job '{jname}' must not declare '{forbidden}'")
-    tm = jcfg.get("timeout-minutes")
-    if type(tm) is not int or not (1 <= tm <= 60):
-        fail(f"Job '{jname}' timeout-minutes must be integer 1..60, got {tm!r}")
-
-lint_job = jobs["lint"]
-if lint_job.get("runs-on") != "ubuntu-latest":
-    fail(f"lint job must run on 'ubuntu-latest', got {lint_job.get('runs-on')!r}")
-lint_steps = lint_job.get("steps") or []
-for s in lint_steps:
-    if "if" in s or "continue-on-error" in s:
-        fail(f"lint step must not declare 'if' or 'continue-on-error': {s!r}")
-    if "|| true" in str(s.get("run", "")):
-        fail(f"lint step must not suppress failures with || true: {s!r}")
-if lint_steps[0] != {"uses": expected_checkout, "with": {"persist-credentials": False}}:
-    fail(f"lint checkout step mismatch: {lint_steps[0]!r}")
-if not any(s.get("run") == "shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh" for s in lint_steps):
+lint_body = jobs["lint"]
+if not re.search(r"(?m)^    runs-on:\s*ubuntu-latest\s*$", lint_body) or not re.search(r"(?m)^    timeout-minutes:\s*15\s*$", lint_body):
+    fail("lint job must specify runs-on: ubuntu-latest and timeout-minutes: 15")
+if re.search(r"(?m)^\s+if:", lint_body) or "|| true" in lint_body:
+    fail("lint job must not conditionally skip steps or suppress failures with || true")
+if not re.search(r"(?m)^        run:\s*shellcheck -S warning scripts/\*\.sh scripts/hooks/\*\.sh tests/\*\.sh\s*$", lint_body):
     fail("lint job must run exact 'shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh'")
 
-test_job = jobs["test"]
-if test_job.get("runs-on") != "${{ matrix.os }}":
-    fail(f"test job runs-on must be '${{{{ matrix.os }}}}', got {test_job.get('runs-on')!r}")
-expected_strategy = {"fail-fast": False, "matrix": {"os": ["macos-latest", "ubuntu-latest"]}}
-if test_job.get("strategy") != expected_strategy:
-    fail(f"test job strategy must equal {expected_strategy!r}, got {test_job.get('strategy')!r}")
-if test_job.get("env") != {"HARNESS_PERF_BUDGET_MS": "5000"}:
-    fail(f"test job env must equal {{'HARNESS_PERF_BUDGET_MS': '5000'}}, got {test_job.get('env')!r}")
-
-test_steps = test_job.get("steps") or []
-if test_steps[0] != {"uses": expected_checkout, "with": {"persist-credentials": False}}:
-    fail(f"test checkout step mismatch: {test_steps[0]!r}")
-if not any(s.get("if") == "runner.os == 'macOS'" and s.get("run") == "/bin/bash tests/run-all.sh" for s in test_steps):
-    fail("test job must have macOS step running exact '/bin/bash tests/run-all.sh'")
-if not any(s.get("if") == "runner.os == 'Linux'" and s.get("run") == "bash tests/run-all.sh" for s in test_steps):
-    fail("test job must have Linux step running exact 'bash tests/run-all.sh'")
+test_body = jobs["test"]
+if not re.search(r"(?m)^    runs-on:\s*\$\{\{\s*matrix\.os\s*\}\}\s*$", test_body) or not re.search(r"(?m)^    timeout-minutes:\s*30\s*$", test_body):
+    fail("test job must specify runs-on: ${{ matrix.os }} and timeout-minutes: 30")
+if not re.search(r"(?ms)^    strategy:\s*\n      fail-fast: false\s*\n      matrix:\s*\n        os: \[macos-latest, ubuntu-latest\]\s*\n", test_body):
+    fail("test job strategy must equal exact fail-fast: false + os: [macos-latest, ubuntu-latest] (no include/exclude)")
+if not re.search(r'(?ms)^    env:\s*\n      HARNESS_PERF_BUDGET_MS: "5000"\s*\n', test_body):
+    fail('test job env must set HARNESS_PERF_BUDGET_MS: "5000"')
+if not re.search(r"(?ms)^      - name: [^\n]+\n        if: runner\.os == 'macOS'\n        run: /bin/bash tests/run-all\.sh\s*$", test_body):
+    fail("test job must run exact '/bin/bash tests/run-all.sh' on macOS")
+if not re.search(r"(?ms)^      - name: [^\n]+\n        if: runner\.os == 'Linux'\n        run: bash tests/run-all\.sh\s*$", test_body):
+    fail("test job must run exact 'bash tests/run-all.sh' on Linux")
 PYEOF
 }
 
