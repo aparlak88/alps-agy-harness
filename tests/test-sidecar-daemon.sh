@@ -1872,7 +1872,7 @@ EOF
   [ -f "$started_flag" ] || { echo "stamp-gate.sh pause --workspace . did not trigger daemon auto-resume" >&2; return 1; }
 
   # I6: Wait deterministically for >=4 completed watcherCycles AND >=0.35s (past 0.3s stale threshold) behind barrier
-  local c0 now_c cur_cyc waited_steps
+  local c0 cur_cyc waited_steps
   c0=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health" | jq -r '.watcherCycles // 0')
   waited_steps=0
   while [ "$waited_steps" -lt 40 ]; do
