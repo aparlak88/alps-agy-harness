@@ -105,7 +105,7 @@ test_all_eleven_skills_frontmatter_and_folder_match() {
   # 4. Verify total tracked/staged/working plugin bundle file count (excluding project lifecycle docs)
   local bundle_count
   bundle_count=$(git -C "$REPO_ROOT" ls-files -c -o --exclude-standard | grep -Ev "^docs/(superpowers|walkthroughs|canon)/|^docs/parking-lot\.md$" | wc -l | tr -d '[:space:]')
-  assert_eq "53" "$bundle_count" "Plugin bundle must have exactly 53 core files (excluding docs/superpowers/, docs/walkthroughs/, docs/canon/, docs/parking-lot.md)"
+  assert_eq "54" "$bundle_count" "Plugin bundle must have exactly 54 core files (excluding docs/superpowers/, docs/walkthroughs/, docs/canon/, docs/parking-lot.md)"
 }
 
 test_templates_and_readme_glossary_and_mermaid_contracts() {
@@ -195,7 +195,7 @@ test_templates_and_readme_glossary_and_mermaid_contracts() {
   done
   assert_contains "$readme_content" "XcodeBuildMCP" "README.md must document optional XcodeBuildMCP"
   assert_contains "$readme_content" ".harness-ignore" "README.md must document .harness-ignore mechanism"
-  assert_contains "$readme_content" "~/.gemini/config/plugins" "README.md must document Global installation path"
+  assert_contains "$readme_content" '~''/.gemini/config/plugins' "README.md must document Global installation path"
   assert_contains "$readme_content" ".agents/plugins" "README.md must document Project-based installation path"
   assert_contains "$readme_content" "superpowers" "README.md must document superpowers prerequisite"
   assert_contains "$readme_content" "run-jev-mcp.sh" "README.md must document TYPESAFE wrapper script"

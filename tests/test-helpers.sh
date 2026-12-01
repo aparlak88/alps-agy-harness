@@ -117,8 +117,12 @@ run_tests() {
   fi
 
   # Sort function names
-  IFS=$'\n' funcs=($(sort <<<"${funcs[*]}"))
-  unset IFS
+  local sorted_funcs=()
+  local fn_line
+  while IFS= read -r fn_line; do
+    [ -n "$fn_line" ] && sorted_funcs+=("$fn_line")
+  done < <(printf '%s\n' "${funcs[@]}" | sort)
+  funcs=("${sorted_funcs[@]}")
 
   local caller_name
   caller_name="$(basename "${BASH_SOURCE[1]:-$0}")"
