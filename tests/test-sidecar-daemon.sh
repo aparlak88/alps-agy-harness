@@ -46,7 +46,7 @@ _wait_for_socket_health() {
       return 0
     fi
     sleep 0.1
-    ((i++))
+    i=$((i + 1))
   done
   return 1
 }
@@ -61,7 +61,7 @@ _wait_for_file_jq() {
       return 0
     fi
     sleep 0.1
-    ((i++))
+    i=$((i + 1))
   done
   return 1
 }
@@ -465,7 +465,7 @@ while True:
   local i=0
   while [ "$i" -lt 30 ] && { [ ! -S "$sock_hang" ] || [ ! -S "$sock_bad" ]; }; do
     sleep 0.05
-    ((i++))
+    i=$((i + 1))
   done
 
   local p_edit_main p_pkg p_start
@@ -899,7 +899,7 @@ test_harness_ignore_and_workspace_ttl_eviction() {
       return 0
     fi
     sleep 0.1
-    ((i++))
+    i=$((i + 1))
   done
   echo "Workspace was not evicted after TTL" >&2
   return 1
@@ -1059,7 +1059,7 @@ while True:
   local i=0
   while [ "$i" -lt 30 ] && [ ! -S "$rogue_sock" ]; do
     sleep 0.05
-    ((i++))
+    i=$((i + 1))
   done
 
   # 1. Unsafe 0755 permissions on socket dir -> client hook and probe_daemon_health must refuse
