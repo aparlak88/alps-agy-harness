@@ -1200,13 +1200,14 @@ EOF
 {"mcpServers":{"jev":{},"context7":{},"csharp-lsp":{},"typescript-lsp":{},"playwright":{},"graphify":{},"revenuecat":{},"filesystem":{}}}
 EOF
   printf '#!/usr/bin/env bash\nexit 0\n' > "$bin_dir/gh"
-  chmod +x "$bin_dir/gh"
+  printf '#!/usr/bin/env bash\necho "uv 0.5.0"\n' > "$bin_dir/uv"
+  chmod +x "$bin_dir/gh" "$bin_dir/uv"
 
   local secret_val="ts_live_super_secret_daemon_999"
 
   local doc_off
   doc_off=$(TYPESAFE_API_KEY="$secret_val" HARNESS_CONFIG_DIR="$cfg_dir" HARNESS_GH_BIN="$bin_dir/gh" \
-    HARNESS_DAEMON_SOCK="$sock_dir/none.sock" "$DOCTOR_SH" --workspace "$repo" --json)
+    PATH="$bin_dir:$PATH" HARNESS_DAEMON_SOCK="$sock_dir/none.sock" "$DOCTOR_SH" --workspace "$repo" --json)
   assert_json_field "$doc_off" ".healthy" "true"
   assert_json_field "$doc_off" '.checks[] | select(.name=="harness_daemon") | .status' "INFO"
   assert_not_contains "$doc_off" "$secret_val" "Doctor output must never leak TYPESAFE_API_KEY"
@@ -1225,7 +1226,7 @@ EOF
 
   local doc_on
   doc_on=$(TYPESAFE_API_KEY="$secret_val" HARNESS_CONFIG_DIR="$cfg_dir" HARNESS_GH_BIN="$bin_dir/gh" \
-    HARNESS_DAEMON_SOCK="$sock_path" "$DOCTOR_SH" --workspace "$repo" --json)
+    PATH="$bin_dir:$PATH" HARNESS_DAEMON_SOCK="$sock_path" "$DOCTOR_SH" --workspace "$repo" --json)
   assert_json_field "$doc_on" ".healthy" "true"
   assert_json_field "$doc_on" '.checks[] | select(.name=="harness_daemon") | .status' "OK"
   assert_not_contains "$doc_on" "$secret_val" "Doctor output must never leak TYPESAFE_API_KEY"

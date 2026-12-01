@@ -617,6 +617,7 @@ test_harness_read_stdin_whitespace_and_large_utf8_on_bin_bash() {
 
   python3 -B - "$COMMON_SH" "$repo" <<'PY'
 import json
+import os
 import subprocess
 import sys
 import time
@@ -657,6 +658,34 @@ assert dt2 < 2.0, f"UTF-8 harness_read_stdin too slow: {dt2:.3f}s"
 lines = p2.stdout.splitlines()
 assert lines[0] == repo, lines
 assert int(lines[1]) == len(payload), (lines[1], len(payload))
+
+# 3. HOOK_INPUT must NOT be exported to child env (prevents Linux E2BIG on >= 128 KiB payloads),
+#    while WORKSPACE_ROOT IS exported and HOOK_INPUT remains set in the current shell.
+clean_env = {k: v for k, v in os.environ.items() if k != "HOOK_INPUT"}
+p3 = subprocess.run(
+    [
+        "/bin/bash",
+        "-c",
+        'set -euo pipefail; source "$1"; harness_read_stdin; '
+        'python3 -c "import os, sys\n'
+        'if \'HOOK_INPUT\' in os.environ:\n'
+        '    raise AssertionError(\'HOOK_INPUT must not be exported\')\n'
+        'if os.environ.get(\'WORKSPACE_ROOT\') != sys.argv[1]:\n'
+        '    raise AssertionError(\'WORKSPACE_ROOT must be exported\')" "$WORKSPACE_ROOT"; '
+        'printf "%s" "${#HOOK_INPUT}"',
+        "_",
+        common_sh,
+    ],
+    input=payload,
+    text=True,
+    capture_output=True,
+    env=clean_env,
+    timeout=5,
+)
+if p3.returncode != 0:
+    raise AssertionError(p3.stderr)
+if int(p3.stdout) != len(payload):
+    raise AssertionError((p3.stdout, len(payload)))
 PY
 }
 

@@ -152,7 +152,8 @@ harness_read_stdin() {
     WORKSPACE_ROOT="$PWD"
   fi
 
-  export HOOK_INPUT WORKSPACE_ROOT
+  # Keep HOOK_INPUT unexported: hooks pipe it via stdin, and exporting >= 128 KiB triggers E2BIG on Linux.
+  export WORKSPACE_ROOT
 }
 
 # Atomically write JSON string content to $state_dir/$filename via a hidden temp file.

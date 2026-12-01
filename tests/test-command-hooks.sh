@@ -2183,20 +2183,52 @@ test_swarm_coordinator_only_command_allowlist_and_bypass_guards() {
     | "$PRE_COMMAND_GUARD")
   assert_json_field "$out_worker" ".decision" "allow" "Swarm worker must be allowed to run tests and normal commands"
 
-  # I3: Trusted bin symlink escaping into /tmp must fail _is_trusted_coordinator_exe
+  # I3: Trusted bin symlink escaping into /tmp must fail _is_trusted_coordinator_exe;
+  #     root-owned /usr/lib/ or /usr/libexec/ target (e.g. Ubuntu uutils-coreutils) is allowed, non-root is denied.
   PYTHONPATH="$REPO_ROOT/scripts/lib" python3 - << 'PYEOF'
 import os
+import types
 import harness_core
 
 orig_lexists = os.path.lexists
 orig_realpath = os.path.realpath
+orig_stat = os.stat
 try:
-    os.path.lexists = lambda p: True if p == "/usr/local/bin/cat" else orig_lexists(p)
+    os.path.lexists = lambda p: True if p in ("/usr/local/bin/cat", "/usr/bin/cat") else orig_lexists(p)
     os.path.realpath = lambda p: "/tmp/evil/cat" if p == "/usr/local/bin/cat" else orig_realpath(p)
-    assert harness_core._is_trusted_coordinator_exe("/usr/local/bin/cat") is False
+    if harness_core._is_trusted_coordinator_exe("/usr/local/bin/cat") is not False:
+        raise AssertionError("Expected /usr/local/bin/cat -> /tmp/evil/cat to be rejected")
+
+    os.path.realpath = lambda p: "/usr/lib/cargo/bin/coreutils/cat" if p == "/usr/bin/cat" else orig_realpath(p)
+    os.stat = lambda p, *a, **kw: types.SimpleNamespace(st_uid=0) if p == "/usr/lib/cargo/bin/coreutils/cat" else orig_stat(p, *a, **kw)
+    if harness_core._is_trusted_coordinator_exe("/usr/bin/cat") is not True:
+        raise AssertionError("Expected root-owned /usr/lib/ target to be allowed")
+
+    os.stat = lambda p, *a, **kw: types.SimpleNamespace(st_uid=1000) if p == "/usr/lib/cargo/bin/coreutils/cat" else orig_stat(p, *a, **kw)
+    if harness_core._is_trusted_coordinator_exe("/usr/bin/cat") is not False:
+        raise AssertionError("Expected non-root /usr/lib/ target to be rejected")
+
+    os.path.lexists = lambda p: True if p in ("/usr/local/bin/cat", "/usr/bin/cat", "/usr/bin/git-helper") else orig_lexists(p)
+    os.path.realpath = lambda p: "/usr/libexec/git-core/git-helper" if p == "/usr/bin/git-helper" else ("/tmp/evil/cat" if p == "/usr/bin/cat" else orig_realpath(p))
+    os.stat = lambda p, *a, **kw: types.SimpleNamespace(st_uid=0) if p == "/usr/libexec/git-core/git-helper" else orig_stat(p, *a, **kw)
+    if harness_core._is_trusted_coordinator_exe("/usr/bin/git-helper") is not True:
+        raise AssertionError("Expected root-owned /usr/libexec/ target to be allowed")
+
+    def _raise_oserror(p, *a, **kw):
+        if p == "/usr/libexec/git-core/git-helper":
+            raise OSError("dangling")
+        return orig_stat(p, *a, **kw)
+
+    os.stat = _raise_oserror
+    if harness_core._is_trusted_coordinator_exe("/usr/bin/git-helper") is not False:
+        raise AssertionError("Expected OSError on /usr/libexec/ stat to fail closed")
+
+    if harness_core._is_trusted_coordinator_exe("/usr/bin/cat") is not False:
+        raise AssertionError("Expected /usr/bin/cat -> /tmp/evil/cat to be rejected")
 finally:
     os.path.lexists = orig_lexists
     os.path.realpath = orig_realpath
+    os.stat = orig_stat
 PYEOF
 }
 

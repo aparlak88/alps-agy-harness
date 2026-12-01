@@ -83,7 +83,7 @@ sequenceDiagram
 
 ## 3. Dosya Bazlı Değişiklik Analizi
 
-`git diff --name-status origin/main..HEAD` çıktısındaki (`docs/walkthroughs/*` ve `docs/parking-lot.md` hariç) **11 üretilen ve güncellenen dosyanın** tamamı aşağıda detaylandırılmıştır:
+`git diff --name-status origin/main..HEAD` çıktısındaki (`docs/walkthroughs/*` ve `docs/parking-lot.md` hariç) **14 üretilen ve güncellenen dosyanın** tamamı aşağıda detaylandırılmıştır:
 
 ### `.github/workflows/test.yml` — [ÜRETİLDİ] (`CI / GitHub Actions İş Akışı`)
 - **Ne Değişti / Ne Üretildi?:** `push` ve `pull_request` olaylarında tetiklenen iki işli (`lint` için `timeout-minutes: 15`, `test` için `timeout-minutes: 30`) ve en az yetki ilkesiyle `permissions: contents: read` tanımlı GitHub Actions iş akışı oluşturuldu. Tüm `actions/checkout` adımları değişken etiket (`@v4`) yerine doğrulanmış 40 karakterlik değişmez commit SHA (`actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4`) ve `persist-credentials: false` ile sabitlendi. `lint` işi `ubuntu-latest` üzerinde `shellcheck` kurup `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh` komutunu hatayı bastırmadan (`|| true` olmadan) çalıştırır; `test` işi ise `fail-fast: false`, `runs-on: ${{ matrix.os }}` ve `HARNESS_PERF_BUDGET_MS: "5000"` ortam değişkeniyle `[macos-latest, ubuntu-latest]` matrisinde macOS'ta `/bin/bash tests/run-all.sh`, Linux'ta ise `jq` kurulumu sonrası `bash tests/run-all.sh` çalıştırır.
@@ -114,6 +114,30 @@ sequenceDiagram
 - **Ne Değişti / Ne Üretildi?:** Faz 1 işini 4 atomik TDD görevine (Task 1: aritmetik düzeltme ve runner meta-testi; Task 2: Darwin/Linux `sun_path`, `HARNESS_PERF_BUDGET_MS` ve root `SKIP` korumaları; Task 3: 6 `shellcheck` uyarısı temizliği; Task 4: `.github/workflows/test.yml` ve `54` paket kilidi) bölen, her adımın `Files`, `Interfaces` ve önce-FAIL doğrulama komutlarını tanımlayan uygulama planı eklendi.
 - **Neden Değişti / Neden Üretildi?:** Paralel Swarm işçilerinin (`impl-daemon` ve `impl-runner-ci`) çakışmasız dosya sahipliğiyle test-güdümlü geliştirme yapabilmesi ve `canon-pass.json` plan referansının bağlanması için PR dalına eklendi.
 
+### `scripts/hooks/common.sh` — [GÜNCELLENDİ] (`Ortak Kanca Altyapısı`)
+- **Ne Değişti / Ne Üretildi?:** `harness_read_stdin()` fonksiyonunun son satırındaki `export HOOK_INPUT WORKSPACE_ROOT` ifadesi `export WORKSPACE_ROOT` olarak güncellendi; `HOOK_INPUT` artık yalnızca çağıran kabuk içinde tanımlı (export edilmemiş) bir değişken olarak tutulur.
+  ```bash
+  # Keep HOOK_INPUT unexported: hooks pipe it via stdin, and exporting >= 128 KiB triggers E2BIG on Linux.
+  export WORKSPACE_ROOT
+  ```
+- **Neden Değişti / Neden Üretildi?:** Tüm kancalar `HOOK_INPUT` değerini ortam değişkeniyle değil `printf '%s' "$HOOK_INPUT" | jq` / `python3` üzerinden stdin ile aktarır; Linux çekirdeğinde tek bir ortam değişkeni `MAX_ARG_STRLEN` (`128 KiB`) sınırını aştığında alt süreç başlatması `E2BIG` (`Argument list too long`) hatasıyla çöktüğünden (`ubuntu-latest` CI'daki `>= 120 KB` UTF-8 yük testi dahil) `HOOK_INPUT` export'u kaldırıldı.
+
+### `scripts/lib/harness_core.py` — [GÜNCELLENDİ] (`Çekirdek Kanca Motoru`)
+- **Ne Değişti / Ne Üretildi?:** `_is_trusted_coordinator_exe(raw_exe: str)` içinde `norm` değeri `COORDINATOR_TRUSTED_BIN_PREFIXES` ile doğrulandıktan sonra `os.path.realpath(norm)` hedefi mevcut `trusted_real` öneklerine ek olarak `("/usr/lib/", "/usr/libexec/")` altındaysa yalnızca `os.stat(real).st_uid == 0` (root sahipli sistem hedefi) olduğunda izin verilir; `st_uid != 0` veya `os.stat` `OSError` fırlattığında fail-closed `False` döner.
+  ```python
+        trusted_real = COORDINATOR_TRUSTED_BIN_PREFIXES + ("/opt/homebrew/Cellar/", "/usr/local/Cellar/", "/System/")
+        if not any(real.startswith(pref) for pref in trusted_real):
+            if any(real.startswith(pref) for pref in ("/usr/lib/", "/usr/libexec/")):
+                try:
+                    if os.stat(real).st_uid != 0:
+                        return False
+                except OSError:
+                    return False
+            else:
+                return False
+  ```
+- **Neden Değişti / Neden Üretildi?:** `ubuntu-latest` CI üzerinde `uutils-coreutils` nedeniyle `/usr/bin/cat` sembolik bağlantısı `/usr/lib/cargo/bin/coreutils/cat` konumuna çözülüyor ve önceki `trusted_real` listesi yalnızca Homebrew `Cellar/` ile macOS `/System/` öneklerini tanıdığı için Swarm Koordinatörü `/usr/bin/cat README.md` komutunda yanlış biçimde engelleniyordu; yalnızca `st_uid == 0` kısıtıyla `/usr/lib/` ve `/usr/libexec/` hedeflerine izin verilerek Ubuntu uyumluluğu sağlanırken kullanıcı-yazılabilir kaçış yolları kapalı tutuldu.
+
 ### `sidecars/harness-daemon/daemon.py` — [GÜNCELLENDİ] (`Sidecar Daemon Altyapısı`)
 - **Ne Değişti / Ne Üretildi?:** Satır 39'daki `MACOS_UNIX_PATH_MAX = 103` sabiti yerine `UNIX_PATH_MAX_DARWIN = 104` ve `UNIX_PATH_MAX_LINUX = 108` sabitleri tanımlandı. `validate_and_prepare_socket_dir(sock_path: Path) -> None` içinde platforma göre `limit = UNIX_PATH_MAX_DARWIN if sys.platform == "darwin" else UNIX_PATH_MAX_LINUX` seçilerek NUL sonlandırıcı dahil `sock_bytes >= limit` durumunda `ValueError(f"AF_UNIX socket path exceeds {sys.platform} {limit}-byte sun_path limit ({sock_bytes} bytes): {sock_path}")` fırlatıldı.
   ```python
@@ -131,6 +155,10 @@ sequenceDiagram
 ### `tests/run-all.sh` — [GÜNCELLENDİ] (`Ana Test Yürütücüsü`)
 - **Ne Değişti / Ne Üretildi?:** Satır 25–26'daki `IFS=$'\n' sorted_files=($(sort <<<"${test_files[*]}"))` (`SC2207`) komutu Bash 3.2 uyumlu `while IFS= read -r line; do [ -n "$line" ] && sorted_files+=("$line"); done < <(printf '%s\n' "${test_files[@]}" | sort)` döngüsüyle değiştirildi. Satır 37, 39 ve 42'deki `((total++))`, `((passed++))` ve `((failed++))` ifadeleri `total=$((total + 1))`, `passed=$((passed + 1))` ve `failed=$((failed + 1))` biçimine dönüştürüldü. Ayrıca satır 40'taki alt suite çalıştırması `if bash "$tf"; then` yerine `if "${BASH:-bash}" "$tf"; then` olarak güncellendi.
 - **Neden Değişti / Neden Üretildi?:** Bash 4.1+ altında `set -euo pipefail` etkinken `total=0` durumunda `((total++))` ifadesinin `exit 1` döndürüp tüm test koşusunu ilk suite'ten önce çökertmesini önlemek, `SC2207` `shellcheck` uyarısını `mapfile` kullanmadan temizlemek ve `/bin/bash tests/run-all.sh` ile başlatılan macOS koşularının alt paketleri `PATH`'teki Homebrew Bash 5 yerine aynı `/bin/bash` `3.2.57` yorumlayıcısıyla yürütmesini garantilemek için güncellendi.
+
+### `tests/test-command-hooks.sh` — [GÜNCELLENDİ] (`Komut Kancası Test Paketi`)
+- **Ne Değişti / Ne Üretildi?:** `test_swarm_coordinator_only_command_allowlist_and_bypass_guards()` sonundaki `_is_trusted_coordinator_exe` birim testi `os.path.lexists`, `os.path.realpath` ve `os.stat` sahtelemeleriyle genişletildi: `/usr/bin/cat -> /usr/lib/cargo/bin/coreutils/cat` (`st_uid=0` -> `True`, `st_uid=1000` -> `False`), `/usr/bin/git-helper -> /usr/libexec/git-core/git-helper` (`st_uid=0` -> `True`, `os.stat` `OSError` -> `False`) ve `/usr/bin/cat -> /tmp/evil/cat` (`False`) durumları `PYTHONOPTIMIZE`'dan bağımsız açık `AssertionError` kontrolleriyle doğrulandı.
+- **Neden Değişti / Neden Üretildi?:** Ubuntu `uutils-coreutils` `/usr/lib/` ve sistem `/usr/libexec/` sembolik bağlantı hedeflerinin yalnızca root sahipliği (`st_uid == 0`) durumunda kabul edildiğini ve `/tmp` kaçışlarının veya `stat` hatalarının reddedildiğini regresyonlara karşı kilitlemek için güncellendi.
 
 ### `tests/test-helpers.sh` — [GÜNCELLENDİ] (`Paylaşımlı Test Çerçevesi`)
 - **Ne Değişti / Ne Üretildi?:** `run_tests()` içindeki `IFS=$'\n' funcs=($(sort <<<"${funcs[*]}"))` sıralama komutu (`SC2207`), `sorted_funcs=()` dizisini `while IFS= read -r fn_line; do [ -n "$fn_line" ] && sorted_funcs+=("$fn_line"); done < <(printf '%s\n' "${funcs[@]}" | sort)` ile doldurup `funcs=("${sorted_funcs[@]}")` ataması yapan Bash 3.2 uyumlu döngüye dönüştürüldü. Ayrıca `status -eq 0` olduğunda test çıktısındaki `SKIP:` satırlarını bastırmayıp doğrudan raporlayan görünürlük bloğu ve `id -u == 0` olduğunda standart `"SKIP: root (uid 0) bypasses non-executable file mode check"` mesajını yazarak `0` dönen (aksi durumda `1` dönen) ortak `_should_skip_nonexec_mode_for_root()` yardımcısı eklendi.
@@ -150,15 +178,16 @@ sequenceDiagram
   2. `_resolve_perf_budget_ms([default_ms])` (önde sıfırlı bütçeleri `10#$budget_ms` ile onluk tabana normalize eden, `"0800"` -> `"800"` ve `799ms` sınırını da test eden) ve girdi doğrulamalı (`10#$elapsed_ms` ile onluk taban + boş/sayısal-dışı `elapsed_ms` durumunda fail-closed `return 1` dönen) `_assert_perf_budget_ms(elapsed_ms, default_ms, label)` yardımcıları eklendi; hem `session-start` (`2000`) hem `post-command-hooks` (`500`) eşiklerinde kullanıldı, `session-start` `subprocess.run(..., timeout=...)` üst sınırı `10#$(_resolve_perf_budget_ms 2000)` değerinden türetildi (`max(5, ceil(budget_ms / 1000) + 2)`) ve satır-başı çıpalı (`^[[:space:]]+_assert_perf_budget_ms`) çağrı noktası sözleşmeleri ile birlikte test edildi.
   3. `tests/test-helpers.sh` içindeki ortak `_should_skip_nonexec_mode_for_root` yardımcısı kullanılarak `chmod 0644 "$mock_graphify"` alt testi `id -u == 0` durumunda korundu; sahte `id` (`echo 0` ve `echo 1000`) ikilileriyle hem root (`rc=0`, `"SKIP: root (uid 0)"`) hem non-root (`rc=1`, boş çıktı) kutupluluğu, `test-helpers.sh` pozitif kontrolüyle birlikte tırnaklı `[ "$(id -u)" -eq 0 ]` / `EUID` tekrarlarının sıfır olduğu ve `fi` sınırına kadar okuyan yapısal denetimle `test-sidecar-daemon.sh` (1 nokta) + `test-stamp-and-common.sh` (2 nokta) bloklarının `then: :` ve siteye özgü `else` gövdelerini (`all(...)`) koruduğu doğrulandı.
   4. `long_dir` uzunluğu Linux `108` bayt sınırını aşacak biçimde `x*110` yapıldı; `daemon.UNIX_PATH_MAX_DARWIN == 104`, `daemon.UNIX_PATH_MAX_LINUX == 108`, tam sınır (`104`/`108` -> platform+bayt içeren `ValueError`), sınır altı (`103`/`107` -> geçer), karakter sayısı `< limit` iken UTF-8 bayt uzunluğu `== limit` olan çok-baytlı (`\u00e9`) yol ve gerçek işletim sistemi `AF_UNIX` `socket.socket().bind()` (`limit - 1` başarılı, `limit` -> `too long` / `ENAMETOOLONG` `OSError`) birim testleri `PYTHONOPTIMIZE`'dan etkilenmeyen `check()` doğrulamalarıyla eklendi.
-- **Neden Değişti / Neden Üretildi?:** Bash 4+ uyumluluğunu sağlamak, Darwin ve Linux `sun_path` bayt uzunluğu sınırlarını çok-baytlı UTF-8 yolları ve gerçek soket bağlama kontrolü dahil kanıtlamak, CI runner süre dalgalanmalarına karşı fail-closed ve çağrı noktası kilitli performans bütçesi sunmak ve `root` konteynerlerinde yalancı test kırılmalarını önlemek için güncellendi.
+  5. `test_harness_doctor_daemon_check_and_zero_secret_leakage()` içinde `$bin_dir/uv` sahte ikilisi (`echo "uv 0.5.0"`) oluşturularak her iki `harness-doctor.sh` çağrısı `PATH="$bin_dir:$PATH"` ile konak sistemdeki `uv` varlığından yalıtıldı.
+- **Neden Değişti / Neden Üretildi?:** Bash 4+ uyumluluğunu sağlamak, Darwin ve Linux `sun_path` bayt uzunluğu sınırlarını çok-baytlı UTF-8 yolları ve gerçek soket bağlama kontrolü dahil kanıtlamak, CI runner süre dalgalanmalarına karşı fail-closed ve çağrı noktası kilitli performans bütçesi sunmak, `harness-doctor` testlerini `uv` bulunmayan CI koşucularından yalıtmak ve `root` konteynerlerinde yalancı test kırılmalarını önlemek için güncellendi.
 
 ### `tests/test-stamp-and-common.sh` — [GÜNCELLENDİ] (`Damga ve Ortak Kanca Testleri`)
-- **Ne Değişti / Ne Üretildi?:** Satır 1008'deki kullanılmayan `partial_err` değişken ataması (`SC2034`) kaldırılarak komut çıktısı `>/dev/null 2>&1` ile doğrudan test edildi; ayrıca yürütülebilir olmayan `.agent/skills/impeccable/scripts/impeccable` ve `chmod 0644 "$nonexec_bin"` (`HARNESS_AGY_BIN`) kontrollerinin her ikisi de `tests/test-helpers.sh` içindeki ortak `_should_skip_nonexec_mode_for_root` korumasına alındı.
-- **Neden Değişti / Neden Üretildi?:** `SC2034` `shellcheck` uyarısını gidermek ve `root` (`uid 0`) kullanıcı olarak çalışan CI/konteyner ortamlarında çekirdeğin dosya çalıştırma izni kontrolünü atlaması nedeniyle oluşacak sahte başarısızlıkları ortak test yardımcısıyla önlemek için güncellendi.
+- **Ne Değişti / Ne Üretildi?:** Satır 1008'deki kullanılmayan `partial_err` değişken ataması (`SC2034`) kaldırılarak komut çıktısı `>/dev/null 2>&1` ile doğrudan test edildi; yürütülebilir olmayan `.agent/skills/impeccable/scripts/impeccable` ve `chmod 0644 "$nonexec_bin"` (`HARNESS_AGY_BIN`) kontrollerinin her ikisi de `tests/test-helpers.sh` içindeki ortak `_should_skip_nonexec_mode_for_root` korumasına alındı. Ayrıca `test_harness_read_stdin_whitespace_and_large_utf8_on_bin_bash()` içinde `HOOK_INPUT` değişkeninin alt süreç `env` ortamına export edilmediğini (`'HOOK_INPUT' not in os.environ`), buna karşılık `WORKSPACE_ROOT` değişkeninin export edildiğini ve `HOOK_INPUT`'un kabukta dolu kaldığını doğrulayan denetim eklendi.
+- **Neden Değişti / Neden Üretildi?:** `SC2034` `shellcheck` uyarısını gidermek, `root` (`uid 0`) kullanıcı olarak çalışan CI/konteyner ortamlarında oluşacak sahte başarısızlıkları ortak test yardımcısıyla önlemek ve `common.sh` içindeki Linux `E2BIG` (`MAX_ARG_STRLEN`) düzeltmesini regresyona karşı kilitlemek için güncellendi.
 
 ### `tests/test-utilities.sh` — [GÜNCELLENDİ] (`Yardımcı Betik Test Paketi`)
-- **Ne Değişti / Ne Üretildi?:** Satır 659'daki `assert_contains "$advisory_msg" "~/.gemini/config/plugins"` çağrısı `assert_contains "$advisory_msg" '~''/.gemini/config/plugins'` biçimine dönüştürüldü (`SC2088`).
-- **Neden Değişti / Neden Üretildi?:** `harness-doctor.sh` (`swarm_install_advisory`) çıktı mesajında literal `~/.gemini/config/plugins` metnini arayan testin `shellcheck -S warning` altında `SC2088` uyarısı üretmesini temizlemek için güncellendi.
+- **Ne Değişti / Ne Üretildi?:** Satır 659'daki `assert_contains "$advisory_msg" "~/.gemini/config/plugins"` çağrısı `assert_contains "$advisory_msg" '~''/.gemini/config/plugins'` biçimine dönüştürüldü (`SC2088`). Ayrıca paylaşımlı `_write_mock_uv()` yardımcısı eklenerek `test_harness_doctor_json_and_zero_secret_leakage`, `test_harness_doctor_mobile_workspace_detection`, `test_harness_doctor_validates_subagent_frontmatter_and_forbids_call_mcp_tool`, `test_harness_doctor_project_install_emits_swarm_advisory_info`, `test_harness_doctor_impeccable_ui_states` ve `test_harness_doctor_plugins_json_entries_schema_and_autodiscovery` testlerindeki tüm `harness-doctor.sh` çağrıları `$mock_bin_dir/uv` + `PATH="$mock_bin_dir:$PATH"` ile konak sistem `uv` kurulumundan yalıtıldı.
+- **Neden Değişti / Neden Üretildi?:** `shellcheck -S warning` altındaki `SC2088` uyarısını temizlemek ve `uv` ikilisinin kurulu olmadığı `macos-latest` / `ubuntu-latest` GitHub Actions koşucularında `harness-doctor.sh` birim testlerinin konak ortama bağımlılık duymadan deterministik geçmesini sağlamak için güncellendi.
 
 ---
 
@@ -171,6 +200,9 @@ sequenceDiagram
 | **Geçersiz / boş `HARNESS_PERF_BUDGET_MS`** | `_resolve_perf_budget_ms([default_ms])` `case "$budget_ms"` ile `''|*[!0-9]*` durumlarını yakalar ve çağrı noktasının `default_ms` değerine (`session-start` için `2000`, `post-command-hooks` için `500`) düşer. | Tamsayı karşılaştırması (`-ge`) sözdizimi hatası vermez |
 | **`root` (`id -u == 0`) konteyner çalıştırması** | `test-sidecar-daemon.sh` ve `test-stamp-and-common.sh` içindeki yürütülebilirlik/izin reddi kontrolleri açık `SKIP` mesajı yazarak atlanır. | `SKIP: root (uid 0) bypasses non-executable file mode check` (`stderr`) |
 | **macOS Bash 3.2 üzerinde sıralama (`mapfile` yokluğu)** | `run-all.sh` ve `test-helpers.sh` `while IFS= read -r` process substitution döngüsü kullanır. | `SC2207` uyarısı sıfırlanır ve Bash 3.2'de hatasız çalışır |
+| **Linux `MAX_ARG_STRLEN` (`128 KiB`) ve `HOOK_INPUT` (`>= 120 KB`)** | `scripts/hooks/common.sh` yalnızca `WORKSPACE_ROOT` değişkenini export eder; `HOOK_INPUT` kabukta tutulup `stdin` ile `jq`/`python3`'e aktarılır. | Alt süreç `E2BIG` (`Argument list too long`) hatası oluşmaz |
+| **Ubuntu `uutils-coreutils` `/usr/bin/*` -> `/usr/lib/*` sembolik bağı** | `_is_trusted_coordinator_exe` `COORDINATOR_TRUSTED_BIN_PREFIXES` kontrolünden sonra `("/usr/lib/", "/usr/libexec/")` hedeflerine yalnızca `os.stat(real).st_uid == 0` ise izin verir; `OSError` veya non-root `st_uid` reddedilir. | Root sahipli `/usr/bin/cat` izinli; kullanıcı-yazılabilir/`/tmp` hedefleri `False` |
+| **CI ortamında konak `uv` yokluğu** | `test-utilities.sh` (`6` test) ve `test-sidecar-daemon.sh` (`1` test) `PATH="$mock_bin_dir:$PATH"` ile sahte `uv 0.5.0` ikilisi enjekte eder. | Konak `uv` olmasa dahi doktor birim testleri deterministik `PASS` verir |
 
 ---
 
@@ -182,19 +214,20 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | `tests/test-manifest.sh` (`test_master_runner_exit_codes_and_bash4_arithmetic`) | Sahte geçen/kalan suite'lerle `run-all.sh` çıkış kodlarını (`0` / `1`) ve repo genelinde `((var++))` yokluğunu kanıtlar (`11/11`). | `PASS` |
 | `tests/test-manifest.sh` (`test_github_actions_ci_workflow_contract`) | `.github/workflows/test.yml` matris (`macos-latest`/`ubuntu-latest`), `HARNESS_PERF_BUDGET_MS`, katı `shellcheck` ve `harness-doctor.sh` yokluğu sözleşmesini kanıtlar. | `PASS` |
-| `tests/test-sidecar-daemon.sh` | Darwin (`104`) / Linux (`108`) tam sınır `sun_path` `ValueError` korumasını, `HARNESS_PERF_BUDGET_MS` yedeklemesini ve sahte `id=0` `SKIP` dalını kanıtlar (`19/19`). | `PASS` |
-| `tests/test-stamp-and-common.sh` | `root` izin kontrolü korumasını ve `SC2034` temizliği sonrası damga/ortak kanca davranışlarını kanıtlar (`18/18`). | `PASS` |
+| `tests/test-sidecar-daemon.sh` | Darwin (`104`) / Linux (`108`) tam sınır `sun_path` `ValueError` korumasını, `HARNESS_PERF_BUDGET_MS` yedeklemesini, sahte `id=0` `SKIP` dalını ve doktor `uv` yalıtımını kanıtlar (`19/19`). | `PASS` |
+| `tests/test-stamp-and-common.sh` | `root` izin kontrolü korumasını, `SC2034` temizliğini ve `HOOK_INPUT` değişkeninin alt süreç `env`'ine export edilmediğini kanıtlar (`18/18`). | `PASS` |
 | `tests/test-plugin-bundle.sh` | `.github/workflows/test.yml` sonrası `54` çekirdek eklenti dosyası kilidini ve `SC2088` düzeltmesini kanıtlar (`3/3`). | `PASS` |
-| `tests/test-utilities.sh` | `SC2088` düzeltmesi sonrası `harness-doctor` ve `run-quiet` sözleşmelerini kanıtlar (`11/11`). | `PASS` |
-| `tests/test-command-hooks.sh`, `tests/test-edit-and-session-hooks.sh`, `tests/test-rules-and-agents.sh`, `tests/test-subagent-and-stop-hooks.sh` | Tüm mevcut kanca, kural ve alt-ajan sözleşmelerinde sıfır regresyon olduğunu kanıtlar (`14/14`, `14/14`, `3/3`, `17/17`). | `PASS` |
+| `tests/test-utilities.sh` | `SC2088` düzeltmesi sonrası `harness-doctor` (`uv` yalıtımlı 6 test) ve `run-quiet` sözleşmelerini kanıtlar (`11/11`). | `PASS` |
+| `tests/test-command-hooks.sh` | `/usr/bin/cat -> /usr/lib/cargo/bin/coreutils/cat` (`st_uid=0` izinli / `1000` reddedilen), `/usr/libexec/` (`st_uid=0` / `OSError`) ve `/tmp` kaçışı koruması dahil komut kancalarını kanıtlar (`14/14`). | `PASS` |
+| `tests/test-edit-and-session-hooks.sh`, `tests/test-rules-and-agents.sh`, `tests/test-subagent-and-stop-hooks.sh` | Tüm mevcut kanca, kural ve alt-ajan sözleşmelerinde sıfır regresyon olduğunu kanıtlar (`14/14`, `3/3`, `17/17`). | `PASS` |
 
 ### Çalıştırılan Komutlar ve Çıktı Özetleri
 - **Statik Analiz (`shellcheck`):**
   - Komut: `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh`
-  - Gerçek Çıktı Özeti: `exit 0` (`SHELLCHECK_OK` — 0 uyarı, 0 hata).
+  - Gerçek Çıktı Özeti: `exit 0` (`0` uyarı, `0` hata).
 - **Tam Depo Test Koşusu (macOS `/bin/bash` `3.2.57`):**
-  - Komut: `./scripts/run-quiet.sh faz1-full-suite -- /bin/bash tests/run-all.sh`
-  - Gerçek Çıktı Özeti: `✅ PASS [faz1-full-suite] (süre: 432.4s, warnings: 0 — log: .harness/logs/last.log)` — **Overall Result: `9 passed, 0 failed, 9 total`** (toplam **110/110** test).
+  - Komut: `./scripts/run-quiet.sh faz1-ci-fix -- /bin/bash tests/run-all.sh`
+  - Gerçek Çıktı Özeti: `✅ PASS [faz1-ci-fix] (süre: 435.3s, warnings: 0 — log: .harness/logs/last.log)` — **Overall Result: `9 passed, 0 failed, 9 total`** (toplam **110/110** test).
 
 ---
 
