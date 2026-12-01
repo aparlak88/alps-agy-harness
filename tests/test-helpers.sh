@@ -103,6 +103,14 @@ make_temp_repo() {
   echo "$tmp_dir"
 }
 
+_should_skip_nonexec_mode_for_root() {
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "SKIP: root (uid 0) bypasses non-executable file mode check" >&2
+    return 0
+  fi
+  return 1
+}
+
 # Standard test runner: discovers and executes all test_* functions in caller script
 run_tests() {
   local pattern="${1:-test_}"

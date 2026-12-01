@@ -46,12 +46,17 @@ _resolve_perf_budget_ms() {
   printf '%s\n' "$budget_ms"
 }
 
-_should_skip_nonexec_mode_for_root() {
-  if [ "$(id -u)" -eq 0 ]; then
-    echo "SKIP: root (uid 0) bypasses non-executable file mode check" >&2
-    return 0
+_assert_perf_budget_ms() {
+  local elapsed_ms="$1"
+  local default_ms="$2"
+  local label="$3"
+  local budget_ms
+  budget_ms=$(_resolve_perf_budget_ms "$default_ms")
+  if [ "$elapsed_ms" -ge "$budget_ms" ]; then
+    echo "${label} took ${elapsed_ms}ms (budget=${budget_ms}ms)" >&2
+    return 1
   fi
-  return 1
+  return 0
 }
 
 _wait_for_socket_health() {
@@ -309,24 +314,46 @@ finally:
     sys.platform = orig_platform
 PYEOF
 
-  # Verify HARNESS_PERF_BUDGET_MS defaults/fallbacks and root uid 0 SKIP guard
+  # Verify HARNESS_PERF_BUDGET_MS defaults/fallbacks, gate helper, and root uid 0 SKIP polarity
   assert_eq "2000" "$( (unset HARNESS_PERF_BUDGET_MS; _resolve_perf_budget_ms) )" "Unset HARNESS_PERF_BUDGET_MS must default to 2000"
   assert_eq "500" "$( (unset HARNESS_PERF_BUDGET_MS; _resolve_perf_budget_ms 500) )" "Unset HARNESS_PERF_BUDGET_MS must honor custom fallback default 500"
   assert_eq "2000" "$(HARNESS_PERF_BUDGET_MS="" _resolve_perf_budget_ms)" "Empty HARNESS_PERF_BUDGET_MS must fall back to 2000"
+  assert_eq "500" "$(HARNESS_PERF_BUDGET_MS="" _resolve_perf_budget_ms 500)" "Empty HARNESS_PERF_BUDGET_MS must fall back to custom default 500"
   assert_eq "2000" "$(HARNESS_PERF_BUDGET_MS="invalid" _resolve_perf_budget_ms)" "Non-numeric HARNESS_PERF_BUDGET_MS must fall back to 2000"
+  assert_eq "500" "$(HARNESS_PERF_BUDGET_MS="invalid" _resolve_perf_budget_ms 500)" "Non-numeric HARNESS_PERF_BUDGET_MS must fall back to custom default 500"
   assert_eq "5000" "$(HARNESS_PERF_BUDGET_MS="5000" _resolve_perf_budget_ms)" "Valid numeric HARNESS_PERF_BUDGET_MS must be honored"
   assert_eq "5000" "$(HARNESS_PERF_BUDGET_MS="5000" _resolve_perf_budget_ms 500)" "Valid numeric HARNESS_PERF_BUDGET_MS must override custom fallback default 500"
+  (unset HARNESS_PERF_BUDGET_MS; _assert_perf_budget_ms 499 500 "hook") || { echo "499ms must pass 500ms default budget" >&2; return 1; }
+  if (unset HARNESS_PERF_BUDGET_MS; _assert_perf_budget_ms 500 500 "hook" >/dev/null 2>&1); then
+    echo "500ms must fail 500ms default budget" >&2
+    return 1
+  fi
+  HARNESS_PERF_BUDGET_MS="5000" _assert_perf_budget_ms 600 500 "hook" || { echo "600ms must pass when HARNESS_PERF_BUDGET_MS=5000" >&2; return 1; }
+  if HARNESS_PERF_BUDGET_MS="invalid" _assert_perf_budget_ms 500 500 "hook" >/dev/null 2>&1; then
+    echo "500ms must fail when HARNESS_PERF_BUDGET_MS=invalid falls back to 500ms" >&2
+    return 1
+  fi
 
-  local fake_id_dir skip_out
+  local fake_id_dir skip_out skip_rc=0 nonroot_dir nonroot_out nonroot_rc=0
   fake_id_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-fakeid.XXXXXX")
-  _TD_DIRS+=("$fake_id_dir")
+  nonroot_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-nonroot.XXXXXX")
+  _TD_DIRS+=("$fake_id_dir" "$nonroot_dir")
   printf '#!/usr/bin/env bash\necho 0\n' > "$fake_id_dir/id"
-  chmod +x "$fake_id_dir/id"
+  printf '#!/usr/bin/env bash\necho 1000\n' > "$nonroot_dir/id"
+  chmod +x "$fake_id_dir/id" "$nonroot_dir/id"
   skip_out=$(
     PATH="$fake_id_dir:$PATH"
-    _should_skip_nonexec_mode_for_root 2>&1 || true
-  )
+    _should_skip_nonexec_mode_for_root 2>&1
+  ) || skip_rc=$?
+  assert_eq "0" "$skip_rc" "Root uid 0 guard must return 0 when uid == 0"
   assert_contains "$skip_out" "SKIP: root (uid 0)" "Root uid 0 guard must emit SKIP message"
+
+  nonroot_out=$(
+    PATH="$nonroot_dir:$PATH"
+    _should_skip_nonexec_mode_for_root 2>&1
+  ) || nonroot_rc=$?
+  assert_eq "1" "$nonroot_rc" "Root uid 0 guard must return 1 when uid != 0"
+  assert_eq "" "$nonroot_out" "Root uid 0 guard must emit nothing when uid != 0"
 
   SEC_DIR="$sym_sock_dir" PYTHONPATH="$REPO_ROOT/sidecars/harness-daemon" python3 - << 'PYEOF'
 import os, pathlib, types
@@ -640,12 +667,7 @@ if proc.returncode != 0 or proc.stdout.strip() != "{}":
 print(dt)
 ' "$POST_COMMAND_HOOKS" "$p_merge") || { echo "post-command-hooks failed" >&2; return 1; }
 
-  local hook_budget_ms
-  hook_budget_ms=$(_resolve_perf_budget_ms 500)
-  if [ "$t_ms" -ge "$hook_budget_ms" ]; then
-    echo "Expected post-command-hooks to return in < ${hook_budget_ms}ms, took ${t_ms}ms" >&2
-    return 1
-  fi
+  _assert_perf_budget_ms "$t_ms" 500 "post-command-hooks" || return 1
 
   # Wait until run 1 is actively running behind release1
   local tries_s=0
@@ -1329,12 +1351,7 @@ print(dt)
   start_out=$(cat "$res_file")
   assert_contains "$(printf '%s' "$start_out" | jq -r '.injectSteps[0].systemMessage.systemMessage')" "Active Git Branch: main"
 
-  local budget_ms
-  budget_ms=$(_resolve_perf_budget_ms)
-  if [ "$t_ms" -ge "$budget_ms" ]; then
-    echo "session-start with daemon auto-start took ${t_ms}ms (budget=${budget_ms}ms, possible FD pipe block)" >&2
-    return 1
-  fi
+  _assert_perf_budget_ms "$t_ms" 2000 "session-start with daemon auto-start (possible FD pipe block)" || return 1
 
   [ -S "$sock_path" ] || { echo "Auto-started daemon socket missing: $sock_path" >&2; return 1; }
   local health_json

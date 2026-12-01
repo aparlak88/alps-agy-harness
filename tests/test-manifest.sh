@@ -187,8 +187,24 @@ EOF
   assert_eq "1" "$rc_fail" "Master runner must exit 1 when any suite fails"
   assert_contains "$fail_out" "1 passed, 1 failed, 2 total" "Master runner must report 1 passed, 1 failed, 2 total"
 
-  local inc_matches
-  inc_matches=$(grep -rnE '\(\([[:space:]]*((\+\+|--)[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*|[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*(\+\+|--))[[:space:]]*\)\)' "$REPO_ROOT/scripts" "$REPO_ROOT/tests" || true)
+  # 4. run_tests() alphabetical sort verification (test_zebra declared before test_alpha)
+  local helper_order_file="$tmp_dir/helper_order.txt"
+  cat <<EOF > "$tmp_dir/helper-sort-test.sh"
+#!/usr/bin/env bash
+source "$REPO_ROOT/tests/test-helpers.sh"
+test_zebra() { printf 'z' >> "$helper_order_file"; }
+test_alpha() { printf 'a' >> "$helper_order_file"; }
+run_tests "\$@"
+EOF
+  chmod +x "$tmp_dir/helper-sort-test.sh"
+  local helper_rc=0
+  bash "$tmp_dir/helper-sort-test.sh" >/dev/null 2>&1 || helper_rc=$?
+  assert_eq "0" "$helper_rc" "run_tests() must exit 0 when sorted helper tests pass"
+  assert_eq "az" "$(cat "$helper_order_file")" "run_tests() must execute test_* functions in alphabetical order"
+
+  local inc_matches="" inc_rc=0
+  inc_matches=$(grep -rnE '\(\([[:space:]]*((\+\+|--)[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*|[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*(\+\+|--))[[:space:]]*\)\)' "$REPO_ROOT/scripts" "$REPO_ROOT/tests") || inc_rc=$?
+  [ "$inc_rc" -eq 0 ] || [ "$inc_rc" -eq 1 ] || { echo "grep arithmetic check failed with exit $inc_rc" >&2; return 1; }
   assert_eq "" "$inc_matches" "scripts/ and tests/ must not contain increment/decrement ((...)) arithmetic (unsafe under set -euo pipefail in Bash 4+)"
 }
 
@@ -205,7 +221,6 @@ text = Path(sys.argv[1]).read_text(encoding="utf-8")
 lines = text.splitlines()
 
 assert "harness-doctor.sh" not in text, "CI workflow must NOT run harness-doctor.sh until Faz 4 tiering"
-assert not re.search(r"actions/checkout@v\d", text), "CI workflow must pin actions/checkout to a 40-char commit SHA, not @vN"
 assert not re.search(r"continue-on-error:\s*true", text), "CI workflow must not set continue-on-error: true"
 
 on_match = re.search(r"(?m)^on:\s*\[([^\]]+)\]", text)
@@ -262,20 +277,23 @@ def parse_steps(job_lines: list[str]) -> list[dict[str, str]]:
         steps.append(cur)
     return steps
 
+sha_pin_re = re.compile(r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+@[0-9a-f]{40}(\s+#.*)?$")
+
 lint_text = "\n".join(jobs["lint"])
 assert re.search(r"(?m)^    runs-on:\s*ubuntu-latest\s*$", lint_text), "lint job must run on ubuntu-latest"
 assert "|| true" not in lint_text, "lint job must not suppress shellcheck failures with || true"
 lint_steps = parse_steps(jobs["lint"])
-assert any(
-    s.get("uses", "").startswith("actions/checkout@11d5960a326750d5838078e36cf38b85af677262")
-    for s in lint_steps
-), "lint job must pin actions/checkout to 40-char commit SHA 11d5960a326750d5838078e36cf38b85af677262"
+lint_uses = [s["uses"] for s in lint_steps if "uses" in s]
+assert lint_uses, "lint job must use actions/checkout"
+for u in lint_uses:
+    assert sha_pin_re.match(u), f"lint job uses unpinned action reference: {u}"
 assert any(
     s.get("run") == "shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh"
     for s in lint_steps
 ), "lint job must have step running exact shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh"
 
 test_text = "\n".join(jobs["test"])
+assert re.search(r"(?m)^    runs-on:\s*\$\{\{\s*matrix\.os\s*\}\}\s*$", test_text), "test job runs-on must use ${{ matrix.os }}"
 assert re.search(r"(?m)^      fail-fast:\s*false\s*$", test_text), "test job strategy must set fail-fast: false"
 os_match = re.search(r"(?m)^        os:\s*\[([^\]]+)\]", test_text)
 assert os_match, "test job must define matrix os list"
@@ -284,10 +302,10 @@ assert "macos-latest" in matrix_oses and "ubuntu-latest" in matrix_oses, f"test 
 assert re.search(r'(?m)^      HARNESS_PERF_BUDGET_MS:\s*"?5000"?\s*$', test_text), "test job env must set HARNESS_PERF_BUDGET_MS: \"5000\""
 
 test_steps = parse_steps(jobs["test"])
-assert any(
-    s.get("uses", "").startswith("actions/checkout@11d5960a326750d5838078e36cf38b85af677262")
-    for s in test_steps
-), "test job must pin actions/checkout to 40-char commit SHA 11d5960a326750d5838078e36cf38b85af677262"
+test_uses = [s["uses"] for s in test_steps if "uses" in s]
+assert test_uses, "test job must use actions/checkout"
+for u in test_uses:
+    assert sha_pin_re.match(u), f"test job uses unpinned action reference: {u}"
 assert any(
     s.get("if") == "runner.os == 'macOS'" and s.get("run") == "/bin/bash tests/run-all.sh"
     for s in test_steps

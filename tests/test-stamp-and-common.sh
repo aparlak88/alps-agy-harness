@@ -1016,8 +1016,8 @@ exit 0
 EOF
   # Deliberately NOT chmod +x: must NOT run via /bin/sh fallback
   echo "# Skill" > "$repo/.agent/skills/impeccable/SKILL.md"
-  if [ "$(id -u)" -eq 0 ]; then
-    echo "SKIP: root (uid 0) bypasses non-executable file mode check" >&2
+  if _should_skip_nonexec_mode_for_root; then
+    :
   else
     if HARNESS_CONFIG_DIR="$mock_cfg" env -u HARNESS_IMPECCABLE_BIN -u HARNESS_IMPECCABLE_SKILL_DIR \
         "$STAMP_GATE" ui --workspace "$repo" --verdict PASS --p0 0 --p1 0 --target README.md >/dev/null 2>&1; then
@@ -1857,8 +1857,8 @@ PYEOF
   assert_json_field "$quota_file" ".conversationId" "conv-explicit" "Explicit --conversation-id must override env fallback"
 
   # (o) Minor: Non-executable HARNESS_AGY_BIN triggers OSError branch safely
-  if [ "$(id -u)" -eq 0 ]; then
-    echo "SKIP: root (uid 0) bypasses non-executable file mode check" >&2
+  if _should_skip_nonexec_mode_for_root; then
+    :
   else
     local nonexec_bin="$mock_dir/not-exec-agy"
     printf '#!/usr/bin/env bash\necho nope\n' > "$nonexec_bin"
