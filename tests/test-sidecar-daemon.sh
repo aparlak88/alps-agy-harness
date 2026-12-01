@@ -43,7 +43,7 @@ _resolve_perf_budget_ms() {
   case "$budget_ms" in
     ''|*[!0-9]*) budget_ms="$default_ms" ;;
   esac
-  printf '%s\n' "$budget_ms"
+  printf '%s\n' "$((10#$budget_ms))"
 }
 
 _assert_perf_budget_ms() {
@@ -56,6 +56,7 @@ _assert_perf_budget_ms() {
       return 1
       ;;
   esac
+  elapsed_ms=$((10#$elapsed_ms))
   local budget_ms
   budget_ms=$(_resolve_perf_budget_ms "$default_ms")
   if [ "$elapsed_ms" -ge "$budget_ms" ]; then
@@ -362,6 +363,8 @@ PYEOF
   assert_eq "500" "$(HARNESS_PERF_BUDGET_MS="invalid" _resolve_perf_budget_ms 500)" "Non-numeric HARNESS_PERF_BUDGET_MS must fall back to custom default 500"
   assert_eq "5000" "$(HARNESS_PERF_BUDGET_MS="5000" _resolve_perf_budget_ms)" "Valid numeric HARNESS_PERF_BUDGET_MS must be honored"
   assert_eq "5000" "$(HARNESS_PERF_BUDGET_MS="5000" _resolve_perf_budget_ms 500)" "Valid numeric HARNESS_PERF_BUDGET_MS must override custom fallback default 500"
+  assert_eq "800" "$(HARNESS_PERF_BUDGET_MS="0800" _resolve_perf_budget_ms)" "Leading-zero HARNESS_PERF_BUDGET_MS must normalize to base-10 (not octal)"
+  HARNESS_PERF_BUDGET_MS="0800" _assert_perf_budget_ms 799 500 "hook" || { echo "799ms must pass base-10 0800ms budget" >&2; return 1; }
   (unset HARNESS_PERF_BUDGET_MS; _assert_perf_budget_ms 499 500 "hook") || { echo "499ms must pass 500ms default budget" >&2; return 1; }
   if (unset HARNESS_PERF_BUDGET_MS; _assert_perf_budget_ms 500 500 "hook" >/dev/null 2>&1); then
     echo "500ms must fail 500ms default budget" >&2
@@ -1440,7 +1443,7 @@ test_workspace_plugin_auto_start_daemon_and_fd_isolation() {
 
   # Run session-start inside $() with HARNESS_AUTO_START_DAEMON=1; verify detached FDs don't hang pipe
   local res_file="$repo/.autostart-out.json" budget_sec
-  budget_sec=$(( ( $(_resolve_perf_budget_ms 2000) + 999 ) / 1000 + 2 ))
+  budget_sec=$(( ( 10#$(_resolve_perf_budget_ms 2000) + 999 ) / 1000 + 2 ))
   [ "$budget_sec" -ge 5 ] || budget_sec=5
   t_ms=$(HARNESS_AUTO_START_DAEMON=1 \
     HARNESS_DAEMON_SOCK="$sock_path" \

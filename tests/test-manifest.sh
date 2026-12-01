@@ -181,7 +181,7 @@ EOF
   local fake_bin_dir="$tmp_dir/fake-bin"
   mkdir -p "$fake_bin_dir"
   cat <<'EOF' > "$fake_bin_dir/bash"
-#!/usr/bin/env bash
+#!/bin/sh
 echo "WRONG_PATH_BASH_INVOKED" >&2
 exit 99
 EOF
@@ -233,11 +233,12 @@ EOF
   assert_eq "0" "$empty_pat_rc" "run_tests '' must default to 'test_' pattern and exit 0"
   assert_eq "abcmyz" "$(cat "$helper_order_file")" "run_tests '' must execute all 6 scrambled test_* functions alphabetically"
 
-  # 5. run_tests() must surface SKIP: messages even when test exits 0
+  # 5. run_tests() must surface SKIP: messages (without leaking non-SKIP stdout/stderr) even when test exits 0
   cat <<'EOF' > "$tmp_dir/helper-skip-test.sh"
 #!/usr/bin/env bash
 source "$HELPER_PATH"
 test_skip_surface() {
+  echo "NORMAL_OUTPUT_SHOULD_STAY_HIDDEN"
   echo "SKIP: root (uid 0) bypasses non-executable file mode check" >&2
   return 0
 }
@@ -248,6 +249,7 @@ EOF
   skip_surface_out=$(HELPER_PATH="$REPO_ROOT/tests/test-helpers.sh" bash "$tmp_dir/helper-skip-test.sh" 2>&1) || skip_surface_rc=$?
   assert_eq "0" "$skip_surface_rc" "run_tests() must exit 0 when skipped test passes"
   assert_contains "$skip_surface_out" "SKIP: root (uid 0)" "run_tests() must surface SKIP: messages on passing runs"
+  assert_not_contains "$skip_surface_out" "NORMAL_OUTPUT_SHOULD_STAY_HIDDEN" "run_tests() must suppress non-SKIP output on passing runs"
 
   local inc_matches="" inc_rc=0
   inc_matches=$(grep -rnE '\(\([[:space:]]*((\+\+|--)[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*|[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*(\+\+|--))[[:space:]]*\)\)' "$REPO_ROOT/scripts" "$REPO_ROOT/tests") || inc_rc=$?
@@ -295,9 +297,10 @@ expected_checkout = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 #
 all_uses = re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*(.+)$", text)
 if len(all_uses) != 2 or any(u.strip() != expected_checkout for u in all_uses):
     fail(f"Every uses entry must equal {expected_checkout!r}, got {all_uses!r}")
-for run_expr in re.findall(r"(?m)^\s+run:\s*(.+)$", text):
-    if "${{" in run_expr:
-        fail(f"CI workflow must not interpolate ${{{{ ... }}}} inside run: ({run_expr})")
+if "${{" in re.sub(r"(?m)^    runs-on:\s*\$\{\{\s*matrix\.os\s*\}\}\s*$", "", text):
+    fail("CI workflow must not contain ${{ ... }} outside test.runs-on (blocks multiline/single-line run: shell injection)")
+if re.search(r"(?m)^[a-zA-Z0-9_-]+:", jobs_m.group(1)):
+    fail("CI workflow must not declare trailing top-level keys after jobs:")
 
 for jname, jbody in jobs.items():
     for forbidden in ("permissions:", "if:", "needs:"):
