@@ -319,8 +319,9 @@ try:
 finally:
     sys.platform = orig_platform
 
-# Cross-check constants against real host kernel AF_UNIX bind() behavior
+# Cross-check constants against host AF_UNIX sun_path pre-check / kernel bind() behavior
 if orig_platform == "darwin" or orig_platform.startswith("linux"):
+    import errno
     host_limit = daemon.UNIX_PATH_MAX_DARWIN if orig_platform == "darwin" else daemon.UNIX_PATH_MAX_LINUX
     with tempfile.TemporaryDirectory(dir="/tmp") as td:
         suffix = "/k.sock"
@@ -341,9 +342,10 @@ if orig_platform == "darwin" or orig_platform.startswith("linux"):
         try:
             try:
                 srv_bad.bind(str(bad_sock))
-                raise AssertionError(f"Host kernel unexpectedly allowed {host_limit}-byte AF_UNIX bind on {orig_platform}")
-            except OSError:
-                pass
+                raise AssertionError(f"Host unexpectedly allowed {host_limit}-byte AF_UNIX bind on {orig_platform}")
+            except OSError as exc:
+                if "too long" not in str(exc).lower() and exc.errno != errno.ENAMETOOLONG:
+                    raise AssertionError(f"Expected AF_UNIX path-too-long OSError, got {exc!r}")
         finally:
             srv_bad.close()
 PYEOF
@@ -391,29 +393,49 @@ import sys
 from pathlib import Path
 
 expectations = [
-    (Path(sys.argv[1]), 1, ("chmod 0644", "graphify")),
-    (Path(sys.argv[2]), 2, ("chmod 0644", "not-exec-agy", "impeccable")),
+    (
+        Path(sys.argv[1]),
+        [("chmod 0644 \"$mock_graphify\"", "http://localhost/event/graphify", "fail-exec", "return 1")],
+    ),
+    (
+        Path(sys.argv[2]),
+        [
+            (".agent/skills/impeccable/scripts/impeccable", "$STAMP_GATE", "--verdict PASS", "return 1"),
+            ("chmod 0644 \"$nonexec_bin\"", "swarm-quota attempt-resume", "Failed to execute agy CLI"),
+        ],
+    ),
 ]
-for path, expected_count, markers in expectations:
+for path, site_markers in expectations:
     lines = path.read_text(encoding="utf-8").splitlines()
     found = 0
     for idx, line in enumerate(lines):
         m = re.match(r"^(\s*)if _should_skip_nonexec_mode_for_root;\s*then\s*$", line)
         if m:
-            found += 1
+            if found >= len(site_markers):
+                raise AssertionError(f"{path}: unexpected extra _should_skip_nonexec_mode_for_root guard at line {idx+1}")
             indent = m.group(1)
             then_line = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
             else_line = lines[idx + 2].strip() if idx + 2 < len(lines) else ""
-            assert then_line == ":", f"{path}:{idx+2} expected ':' pass-through in root-skip then branch, got {then_line!r}"
-            assert else_line == "else", f"{path}:{idx+3} expected 'else' branch, got {else_line!r}"
+            if then_line != ":":
+                raise AssertionError(f"{path}:{idx+2} expected ':' pass-through in root-skip then branch, got {then_line!r}")
+            if else_line != "else":
+                raise AssertionError(f"{path}:{idx+3} expected 'else' branch, got {else_line!r}")
             else_lines = []
+            fi_found = False
             for j in range(idx + 3, min(len(lines), idx + 35)):
                 if lines[j] == f"{indent}fi":
+                    fi_found = True
                     break
                 else_lines.append(lines[j])
+            if not fi_found:
+                raise AssertionError(f"{path}:{idx+1} matching '{indent}fi' not found within 35 lines")
             else_block = "\n".join(else_lines)
-            assert any(mk in else_block for mk in markers), f"{path}:{idx+4} else branch missing non-exec check markers {markers}"
-    assert found == expected_count, f"{path}: expected {expected_count} _should_skip_nonexec_mode_for_root guards, found {found}"
+            required = site_markers[found]
+            if not all(mk in else_block for mk in required):
+                raise AssertionError(f"{path}:{idx+4} else branch missing required markers {required}")
+            found += 1
+    if found != len(site_markers):
+        raise AssertionError(f"{path}: expected {len(site_markers)} _should_skip_nonexec_mode_for_root guards, found {found}")
 PYEOF
 
   local fake_id_dir skip_out skip_rc=0 nonroot_dir nonroot_out nonroot_rc=0

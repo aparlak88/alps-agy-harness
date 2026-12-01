@@ -153,6 +153,9 @@ run_tests() {
     if [ "$status" -eq 0 ]; then
       echo "PASS"
       passed=$((passed + 1))
+      if [ -n "$output" ] && printf '%s\n' "$output" | grep -q 'SKIP:'; then
+        printf '%s\n' "$output" | grep 'SKIP:' | sed 's/^/      /'
+      fi
     else
       echo "FAIL"
       failed=$((failed + 1))

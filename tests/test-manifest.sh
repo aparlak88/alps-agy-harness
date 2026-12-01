@@ -219,6 +219,22 @@ EOF
   assert_eq "0" "$empty_pat_rc" "run_tests '' must default to 'test_' pattern and exit 0"
   assert_eq "abcmyz" "$(cat "$helper_order_file")" "run_tests '' must execute all 6 scrambled test_* functions alphabetically"
 
+  # 5. run_tests() must surface SKIP: messages even when test exits 0
+  cat <<'EOF' > "$tmp_dir/helper-skip-test.sh"
+#!/usr/bin/env bash
+source "$HELPER_PATH"
+test_skip_surface() {
+  echo "SKIP: root (uid 0) bypasses non-executable file mode check" >&2
+  return 0
+}
+run_tests "$@"
+EOF
+  chmod +x "$tmp_dir/helper-skip-test.sh"
+  local skip_surface_out skip_surface_rc=0
+  skip_surface_out=$(HELPER_PATH="$REPO_ROOT/tests/test-helpers.sh" bash "$tmp_dir/helper-skip-test.sh" 2>&1) || skip_surface_rc=$?
+  assert_eq "0" "$skip_surface_rc" "run_tests() must exit 0 when skipped test passes"
+  assert_contains "$skip_surface_out" "SKIP: root (uid 0)" "run_tests() must surface SKIP: messages on passing runs"
+
   local inc_matches="" inc_rc=0
   inc_matches=$(grep -rnE '\(\([[:space:]]*((\+\+|--)[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*|[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*(\+\+|--))[[:space:]]*\)\)' "$REPO_ROOT/scripts" "$REPO_ROOT/tests") || inc_rc=$?
   [ "$inc_rc" -eq 0 ] || [ "$inc_rc" -eq 1 ] || { echo "grep arithmetic check failed with exit $inc_rc" >&2; return 1; }
@@ -229,131 +245,106 @@ test_github_actions_ci_workflow_contract() {
   local wf_file="$REPO_ROOT/.github/workflows/test.yml"
   [ -f "$wf_file" ] || { echo "CI workflow missing: $wf_file" >&2; return 1; }
 
-  python3 - "$wf_file" <<'PYEOF'
+  local wf_json
+  wf_json=$(ruby -ryaml -rjson -e 'puts JSON.generate(YAML.load_file(ARGV[0]))' "$wf_file") || {
+    echo "Failed to parse $wf_file as valid YAML via ruby" >&2
+    return 1
+  }
+
+  WF_JSON="$wf_json" python3 - "$wf_file" <<'PYEOF'
+import json
+import os
 import re
 import sys
 from pathlib import Path
 
 text = Path(sys.argv[1]).read_text(encoding="utf-8")
-lines = text.splitlines()
+data = json.loads(os.environ["WF_JSON"])
 
-assert "harness-doctor.sh" not in text, "CI workflow must NOT run harness-doctor.sh until Faz 4 tiering"
-assert "self-hosted" not in text, "CI workflow must NOT route PR jobs to self-hosted runners"
-assert not re.search(r"continue-on-error:\s*true", text), "CI workflow must not set continue-on-error: true"
+def fail(msg: str) -> None:
+    raise AssertionError(msg)
 
-# Exact top-level permissions allowlist (must equal {'contents': 'read'} and nowhere inside jobs)
-perm_match = re.search(r"(?m)^permissions:\s*\n((?:  [a-zA-Z0-9_-]+:[^\n]*\n?)+)", text)
-assert perm_match, "CI workflow must declare top-level 'permissions:' block"
-perm_entries = [ln.strip() for ln in perm_match.group(1).splitlines() if ln.strip()]
-assert perm_entries == ["contents: read"], f"CI top-level permissions must be strictly ['contents: read'], got {perm_entries}"
+if "harness-doctor.sh" in text:
+    fail("CI workflow must NOT run harness-doctor.sh until Faz 4 tiering")
+if "self-hosted" in text:
+    fail("CI workflow must NOT route PR jobs to self-hosted runners")
+if "continue-on-error" in text:
+    fail("CI workflow must not declare continue-on-error anywhere (raw or templated)")
 
-expected_checkout = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4"
-sha_pin_re = re.compile(r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+@[0-9a-f]{40}(\s+#.*)?$")
-all_uses = re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*(.+)$", text)
-assert len(all_uses) == 2, f"Expected exactly 2 uses entries, got {all_uses}"
+triggers = data.get("on") if "on" in data else data.get("true")
+if not isinstance(triggers, list) or set(triggers) != {"push", "pull_request"} or len(triggers) != 2:
+    fail(f"Expected exact triggers ['push', 'pull_request'], got {triggers!r}")
+
+if data.get("permissions") != {"contents": "read"}:
+    fail(f"Top-level permissions must equal {{'contents': 'read'}}, got {data.get('permissions')!r}")
+
+jobs = data.get("jobs")
+if not isinstance(jobs, dict) or set(jobs.keys()) != {"lint", "test"}:
+    fail(f"Expected exact job set {{'lint', 'test'}}, got {list(jobs.keys()) if isinstance(jobs, dict) else jobs!r}")
+
+expected_checkout = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+sha_pin_re = re.compile(r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+@[0-9a-f]{40}$")
+
+# Scan every uses value in parsed YAML structure (job-level or step-level)
+def collect_uses(node: object) -> list[str]:
+    found: list[str] = []
+    if isinstance(node, dict):
+        if "uses" in node:
+            found.append(str(node["uses"]))
+        for v in node.values():
+            found.extend(collect_uses(v))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(collect_uses(item))
+    return found
+
+all_uses = collect_uses(data)
+if len(all_uses) != 2:
+    fail(f"Expected exactly 2 uses entries across workflow, got {all_uses!r}")
 for u in all_uses:
-    assert sha_pin_re.match(u.strip()), f"Workflow uses unpinned action reference: {u}"
-    assert u.strip() == expected_checkout, f"Expected verified checkout pin {expected_checkout!r}, got {u.strip()!r}"
+    if not sha_pin_re.match(u) or u != expected_checkout:
+        fail(f"Every uses entry must match verified pin {expected_checkout!r}, got {u!r}")
 
-assert len(re.findall(r"(?m)^\s+persist-credentials:\s*false\s*$", text)) == 2, "Both checkout steps must set 'persist-credentials: false'"
+for jname, jcfg in jobs.items():
+    if not isinstance(jcfg, dict):
+        fail(f"Job '{jname}' must be a mapping")
+    for forbidden in ("permissions", "if", "needs", "continue-on-error"):
+        if forbidden in jcfg:
+            fail(f"Job '{jname}' must not declare '{forbidden}'")
+    tm = jcfg.get("timeout-minutes")
+    if type(tm) is not int or not (1 <= tm <= 60):
+        fail(f"Job '{jname}' timeout-minutes must be integer 1..60, got {tm!r}")
 
-on_match = re.search(r"(?m)^on:\s*\[([^\]]+)\]", text)
-assert on_match, "CI workflow must declare top-level 'on: [...]'"
-triggers = [t.strip() for t in on_match.group(1).split(",")]
-assert set(triggers) == {"push", "pull_request"}, f"Expected exact triggers {{'push', 'pull_request'}}, got {triggers}"
-
-# Parse top-level jobs under 'jobs:'
-jobs: dict[str, list[str]] = {}
-in_jobs = False
-cur_job = ""
-for line in lines:
-    if re.match(r"^jobs:\s*$", line):
-        in_jobs = True
-        continue
-    if in_jobs:
-        if line and not line.startswith(" "):
-            break
-        m_job = re.match(r"^  ([a-zA-Z0-9_-]+):\s*$", line)
-        if m_job:
-            cur_job = m_job.group(1)
-            jobs[cur_job] = []
-        elif cur_job:
-            jobs[cur_job].append(line)
-
-assert set(jobs.keys()) == {"lint", "test"}, f"Expected exact job set {{'lint', 'test'}}, got {set(jobs.keys())}"
-for jname, jlines in jobs.items():
-    jbody = "\n".join(jlines)
-    assert not re.search(r"(?m)^    permissions:", jbody), f"Job '{jname}' must not override top-level permissions"
-    assert not re.search(r"(?m)^    if:", jbody), f"Job '{jname}' must not gate execution with job-level if:"
-    assert not re.search(r"(?m)^    needs:", jbody), f"Job '{jname}' must not declare job-level needs:"
-    tm = re.search(r"(?m)^    timeout-minutes:\s*(\d+)\s*$", jbody)
-    assert tm and 1 <= int(tm.group(1)) <= 60, f"Job '{jname}' timeout-minutes must be 1..60, got {tm.group(1) if tm else None}"
-
-def parse_steps(job_lines: list[str]) -> list[dict[str, str]]:
-    steps: list[dict[str, str]] = []
-    cur: dict[str, str] | None = None
-    in_steps = False
-    for raw in job_lines:
-        if re.match(r"^    steps:\s*$", raw):
-            in_steps = True
-            continue
-        if in_steps and re.match(r"^    [a-zA-Z0-9_-]+:", raw):
-            in_steps = False
-        if not in_steps:
-            continue
-        if raw.startswith("      - "):
-            if cur is not None:
-                steps.append(cur)
-            cur = {}
-            rest = raw[8:].strip()
-            if ":" in rest:
-                k, v = rest.split(":", 1)
-                cur[k.strip()] = v.strip()
-        elif cur is not None and raw.startswith("        "):
-            stripped = raw.strip()
-            if ":" in stripped and not stripped.endswith(":"):
-                k, v = stripped.split(":", 1)
-                cur[k.strip()] = v.strip()
-    if cur is not None:
-        steps.append(cur)
-    return steps
-
-lint_text = "\n".join(jobs["lint"])
-assert re.search(r"(?m)^    runs-on:\s*ubuntu-latest\s*$", lint_text), "lint job must run on ubuntu-latest"
-assert "|| true" not in lint_text, "lint job must not suppress shellcheck failures with || true"
-lint_steps = parse_steps(jobs["lint"])
+lint_job = jobs["lint"]
+if lint_job.get("runs-on") != "ubuntu-latest":
+    fail(f"lint job must run on 'ubuntu-latest', got {lint_job.get('runs-on')!r}")
+lint_steps = lint_job.get("steps") or []
 for s in lint_steps:
-    assert "if" not in s, f"lint step must not be conditionally disabled via if: ({s})"
-    assert "continue-on-error" not in s, f"lint step must not set continue-on-error ({s})"
-lint_checkout = [s for s in lint_steps if "uses" in s]
-assert len(lint_checkout) == 1 and lint_checkout[0]["uses"] == expected_checkout
-assert lint_checkout[0].get("persist-credentials") == "false", "lint checkout step must set persist-credentials: false"
-assert any(
-    s.get("run") == "shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh"
-    for s in lint_steps
-), "lint job must have step running exact shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh"
+    if "if" in s or "continue-on-error" in s:
+        fail(f"lint step must not declare 'if' or 'continue-on-error': {s!r}")
+    if "|| true" in str(s.get("run", "")):
+        fail(f"lint step must not suppress failures with || true: {s!r}")
+if lint_steps[0] != {"uses": expected_checkout, "with": {"persist-credentials": False}}:
+    fail(f"lint checkout step mismatch: {lint_steps[0]!r}")
+if not any(s.get("run") == "shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh" for s in lint_steps):
+    fail("lint job must run exact 'shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh'")
 
-test_text = "\n".join(jobs["test"])
-assert re.search(r"(?m)^    runs-on:\s*\$\{\{\s*matrix\.os\s*\}\}\s*$", test_text), "test job runs-on must use ${{ matrix.os }}"
-assert re.search(r"(?m)^      fail-fast:\s*false\s*$", test_text), "test job strategy must set fail-fast: false"
-os_match = re.search(r"(?m)^        os:\s*\[([^\]]+)\]", test_text)
-assert os_match, "test job must define matrix os list"
-matrix_oses = [o.strip() for o in os_match.group(1).split(",")]
-assert set(matrix_oses) == {"macos-latest", "ubuntu-latest"}, f"test matrix.os must equal {{'macos-latest', 'ubuntu-latest'}}, got {matrix_oses}"
-assert re.search(r'(?m)^      HARNESS_PERF_BUDGET_MS:\s*"?5000"?\s*$', test_text), "test job env must set HARNESS_PERF_BUDGET_MS: \"5000\""
+test_job = jobs["test"]
+if test_job.get("runs-on") != "${{ matrix.os }}":
+    fail(f"test job runs-on must be '${{{{ matrix.os }}}}', got {test_job.get('runs-on')!r}")
+expected_strategy = {"fail-fast": False, "matrix": {"os": ["macos-latest", "ubuntu-latest"]}}
+if test_job.get("strategy") != expected_strategy:
+    fail(f"test job strategy must equal {expected_strategy!r}, got {test_job.get('strategy')!r}")
+if test_job.get("env") != {"HARNESS_PERF_BUDGET_MS": "5000"}:
+    fail(f"test job env must equal {{'HARNESS_PERF_BUDGET_MS': '5000'}}, got {test_job.get('env')!r}")
 
-test_steps = parse_steps(jobs["test"])
-test_checkout = [s for s in test_steps if "uses" in s]
-assert len(test_checkout) == 1 and test_checkout[0]["uses"] == expected_checkout
-assert test_checkout[0].get("persist-credentials") == "false", "test checkout step must set persist-credentials: false"
-assert any(
-    s.get("if") == "runner.os == 'macOS'" and s.get("run") == "/bin/bash tests/run-all.sh"
-    for s in test_steps
-), "test job must have macOS step running exact '/bin/bash tests/run-all.sh'"
-assert any(
-    s.get("if") == "runner.os == 'Linux'" and s.get("run") == "bash tests/run-all.sh"
-    for s in test_steps
-), "test job must have Linux step running exact 'bash tests/run-all.sh'"
+test_steps = test_job.get("steps") or []
+if test_steps[0] != {"uses": expected_checkout, "with": {"persist-credentials": False}}:
+    fail(f"test checkout step mismatch: {test_steps[0]!r}")
+if not any(s.get("if") == "runner.os == 'macOS'" and s.get("run") == "/bin/bash tests/run-all.sh" for s in test_steps):
+    fail("test job must have macOS step running exact '/bin/bash tests/run-all.sh'")
+if not any(s.get("if") == "runner.os == 'Linux'" and s.get("run") == "bash tests/run-all.sh" for s in test_steps):
+    fail("test job must have Linux step running exact 'bash tests/run-all.sh'")
 PYEOF
 }
 
