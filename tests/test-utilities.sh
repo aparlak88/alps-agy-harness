@@ -656,7 +656,7 @@ EOF
   advisory_msg=$(printf '%s\n' "$proj_json" | jq -r '.checks[] | select(.name=="swarm_install_advisory") | "\(.message) \(.fix // "")"')
   assert_contains "$advisory_msg" "Swarm" "swarm_install_advisory must mention Swarm"
   assert_contains "$advisory_msg" "--recurse-submodules" "swarm_install_advisory must mention --recurse-submodules"
-  assert_contains "$advisory_msg" "~/.gemini/config/plugins" "swarm_install_advisory must recommend global install path"
+  assert_contains "$advisory_msg" '~''/.gemini/config/plugins' "swarm_install_advisory must recommend global install path"
 
   local proj_text
   proj_text=$(TYPESAFE_API_KEY="test_key" \

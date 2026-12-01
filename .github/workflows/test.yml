@@ -1,0 +1,32 @@
+name: Harness Test Suite & Lint
+on: [push, pull_request]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Run shellcheck
+        run: shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      HARNESS_PERF_BUDGET_MS: "5000"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install jq on Ubuntu
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y jq
+      - name: Run test suite (macOS /bin/bash 3.2)
+        if: runner.os == 'macOS'
+        run: /bin/bash tests/run-all.sh
+      - name: Run test suite (Linux)
+        if: runner.os == 'Linux'
+        run: bash tests/run-all.sh

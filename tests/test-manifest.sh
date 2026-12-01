@@ -132,4 +132,61 @@ test_helpers_temp_repo_cleanup_on_process_exit() {
   fi
 }
 
+test_master_runner_exit_codes_and_bash4_arithmetic() {
+  local tmp_dir
+  tmp_dir=$(make_temp_repo)
+  mkdir -p "$tmp_dir/tests"
+  cp "$REPO_ROOT/tests/run-all.sh" "$tmp_dir/tests/run-all.sh"
+  cp "$REPO_ROOT/tests/test-helpers.sh" "$tmp_dir/tests/test-helpers.sh"
+  chmod +x "$tmp_dir/tests/run-all.sh"
+
+  cat <<'EOF' > "$tmp_dir/tests/test-pass.sh"
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$tmp_dir/tests/test-pass.sh"
+
+  local pass_out rc_pass=0
+  pass_out=$(bash "$tmp_dir/tests/run-all.sh" 2>&1) || rc_pass=$?
+  assert_eq "0" "$rc_pass" "Master runner must exit 0 when all suites pass"
+  assert_contains "$pass_out" "1 passed, 0 failed, 1 total" "Master runner must report 1 passed, 0 failed, 1 total"
+
+  cat <<'EOF' > "$tmp_dir/tests/test-fail.sh"
+#!/usr/bin/env bash
+exit 1
+EOF
+  chmod +x "$tmp_dir/tests/test-fail.sh"
+
+  local fail_out rc_fail=0
+  fail_out=$(bash "$tmp_dir/tests/run-all.sh" 2>&1) || rc_fail=$?
+  assert_eq "1" "$rc_fail" "Master runner must exit 1 when any suite fails"
+  assert_contains "$fail_out" "1 passed, 1 failed, 2 total" "Master runner must report 1 passed, 1 failed, 2 total"
+
+  local post_inc_matches
+  post_inc_matches=$(grep -rnE '\(\([a-zA-Z_][a-zA-Z0-9_]*(\+\+|--)\)\)' "$REPO_ROOT/scripts" "$REPO_ROOT/tests" || true)
+  assert_eq "" "$post_inc_matches" "scripts/ and tests/ must not contain post-increment/decrement arithmetic (unsafe under set -euo pipefail in Bash 4+)"
+}
+
+test_github_actions_ci_workflow_contract() {
+  local wf_file="$REPO_ROOT/.github/workflows/test.yml"
+  [ -f "$wf_file" ] || { echo "CI workflow missing: $wf_file" >&2; return 1; }
+
+  local wf_content
+  wf_content=$(cat "$wf_file")
+
+  assert_contains "$wf_content" "push" "CI workflow must trigger on push"
+  assert_contains "$wf_content" "pull_request" "CI workflow must trigger on pull_request"
+  assert_contains "$wf_content" "macos-latest" "CI workflow must test on macos-latest"
+  assert_contains "$wf_content" "ubuntu-latest" "CI workflow must test on ubuntu-latest"
+  assert_contains "$wf_content" "/bin/bash tests/run-all.sh" "CI workflow must run /bin/bash tests/run-all.sh on macOS"
+  assert_contains "$wf_content" "bash tests/run-all.sh" "CI workflow must run bash tests/run-all.sh on Linux"
+  assert_contains "$wf_content" "HARNESS_PERF_BUDGET_MS" "CI workflow must configure HARNESS_PERF_BUDGET_MS"
+  assert_contains "$wf_content" "shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh" "CI workflow must run shellcheck -S warning across scripts and tests"
+  assert_not_contains "$wf_content" "harness-doctor.sh" "CI workflow must NOT run harness-doctor.sh until Faz 4 tiering"
+
+  local shellcheck_line
+  shellcheck_line=$(grep "shellcheck -S warning" "$wf_file" || true)
+  assert_not_contains "$shellcheck_line" "|| true" "CI workflow must not suppress shellcheck failures with || true"
+}
+
 run_tests "$@"
