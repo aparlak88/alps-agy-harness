@@ -37,6 +37,22 @@ _td_cleanup() {
   _cleanup_harness_temp_dirs
 }
 
+_resolve_perf_budget_ms() {
+  local budget_ms="${HARNESS_PERF_BUDGET_MS:-2000}"
+  case "$budget_ms" in
+    ''|*[!0-9]*) budget_ms=2000 ;;
+  esac
+  printf '%s\n' "$budget_ms"
+}
+
+_should_skip_nonexec_mode_for_root() {
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "SKIP: root (uid 0) bypasses non-executable file mode check" >&2
+    return 0
+  fi
+  return 1
+}
+
 _wait_for_socket_health() {
   local sock="$1"
   local max_tries="${2:-40}"
@@ -46,7 +62,7 @@ _wait_for_socket_health() {
       return 0
     fi
     sleep 0.1
-    ((i++))
+    i=$((i + 1))
   done
   return 1
 }
@@ -61,7 +77,7 @@ _wait_for_file_jq() {
       return 0
     fi
     sleep 0.1
-    ((i++))
+    i=$((i + 1))
   done
   return 1
 }
@@ -236,16 +252,66 @@ PYEOF
     return 1
   fi
 
-  long_dir="/tmp/hd-long-$(python3 -c 'print("x"*105)')"
+  long_dir="/tmp/hd-long-$(python3 -c 'print("x"*110)')"
   local long_err
   long_err=$(HARNESS_DAEMON_SOCK="$long_dir/d.sock" HARNESS_DAEMON_DATA_DIR="$data_dir" HARNESS_SKIP_SHELL_PATH_SYNC="1" \
     python3 -B "$DAEMON_PY" 2>&1 || true)
   assert_contains "$long_err" "sun_path limit" "Over-long socket path must fail with explicit sun_path limit guard"
   if HARNESS_DAEMON_SOCK="$long_dir/d.sock" HARNESS_DAEMON_DATA_DIR="$data_dir" HARNESS_SKIP_SHELL_PATH_SYNC="1" \
     python3 -B "$DAEMON_PY" >/dev/null 2>&1; then
-    echo "Daemon must refuse over-long Unix socket path on macOS" >&2
+    echo "Daemon must refuse over-long Unix socket path on Darwin/Linux" >&2
     return 1
   fi
+
+  PYTHONPATH="$REPO_ROOT/sidecars/harness-daemon" python3 - << 'PYEOF'
+import pathlib, sys, tempfile
+import daemon
+
+assert daemon.UNIX_PATH_MAX_DARWIN == 104, f"Expected 104, got {daemon.UNIX_PATH_MAX_DARWIN}"
+assert daemon.UNIX_PATH_MAX_LINUX == 108, f"Expected 108, got {daemon.UNIX_PATH_MAX_LINUX}"
+
+orig_platform = sys.platform
+try:
+    for plat, limit in (("darwin", 104), ("linux", 108)):
+        sys.platform = plat
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            suffix = "/d.sock"
+            base = len(td) + 1 + len(suffix)
+            # Exact boundary (limit bytes): must fail with ValueError("... sun_path limit ...")
+            bad_pad = "a" * (limit - base)
+            bad_sock = pathlib.Path(td) / bad_pad / "d.sock"
+            assert len(str(bad_sock).encode("utf-8")) == limit
+            try:
+                daemon.validate_and_prepare_socket_dir(bad_sock)
+                raise AssertionError(f"Expected ValueError at exact {limit}-byte boundary on {plat}")
+            except ValueError as exc:
+                assert "sun_path limit" in str(exc), f"Unexpected ValueError message: {exc}"
+
+            # One byte below limit (limit - 1 bytes): must pass length check
+            ok_pad = "b" * (limit - 1 - base)
+            ok_sock = pathlib.Path(td) / ok_pad / "d.sock"
+            assert len(str(ok_sock).encode("utf-8")) == limit - 1
+            daemon.validate_and_prepare_socket_dir(ok_sock)
+finally:
+    sys.platform = orig_platform
+PYEOF
+
+  # Verify HARNESS_PERF_BUDGET_MS defaults/fallbacks and root uid 0 SKIP guard
+  assert_eq "2000" "$( (unset HARNESS_PERF_BUDGET_MS; _resolve_perf_budget_ms) )" "Unset HARNESS_PERF_BUDGET_MS must default to 2000"
+  assert_eq "2000" "$(HARNESS_PERF_BUDGET_MS="" _resolve_perf_budget_ms)" "Empty HARNESS_PERF_BUDGET_MS must fall back to 2000"
+  assert_eq "2000" "$(HARNESS_PERF_BUDGET_MS="invalid" _resolve_perf_budget_ms)" "Non-numeric HARNESS_PERF_BUDGET_MS must fall back to 2000"
+  assert_eq "5000" "$(HARNESS_PERF_BUDGET_MS="5000" _resolve_perf_budget_ms)" "Valid numeric HARNESS_PERF_BUDGET_MS must be honored"
+
+  local fake_id_dir skip_out
+  fake_id_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-fakeid.XXXXXX")
+  _TD_DIRS+=("$fake_id_dir")
+  printf '#!/usr/bin/env bash\necho 0\n' > "$fake_id_dir/id"
+  chmod +x "$fake_id_dir/id"
+  skip_out=$(
+    PATH="$fake_id_dir:$PATH"
+    _should_skip_nonexec_mode_for_root 2>&1 || true
+  )
+  assert_contains "$skip_out" "SKIP: root (uid 0)" "Root uid 0 guard must emit SKIP message"
 
   SEC_DIR="$sym_sock_dir" PYTHONPATH="$REPO_ROOT/sidecars/harness-daemon" python3 - << 'PYEOF'
 import os, pathlib, types
@@ -465,7 +531,7 @@ while True:
   local i=0
   while [ "$i" -lt 30 ] && { [ ! -S "$sock_hang" ] || [ ! -S "$sock_bad" ]; }; do
     sleep 0.05
-    ((i++))
+    i=$((i + 1))
   done
 
   local p_edit_main p_pkg p_start
@@ -627,18 +693,22 @@ EOF
     return 1
   }
 
-  chmod 0644 "$mock_graphify"
-  curl -fsS --unix-socket "$sock_path" -H "Content-Type: application/json" -X POST \
-    --data-binary "$(jq -nc --arg ws "$repo" '{workspace: $ws, reason: "fail-exec"}')" \
-    "http://localhost/event/graphify" >/dev/null
-  _wait_for_file_jq "$repo/.harness/cache/graphify-status.json" '.reason == "fail-exec" and .state == "failed" and .exitCode == 1' 60 || {
-    echo "Expected failed state with exitCode 1 on non-executable graphify mock" >&2
-    return 1
-  }
-  grep -q "graphify invocation failed:" "$repo/.harness/logs/graphify-hook.log" || {
-    echo "Expected graphify invocation failed error in graphify-hook.log" >&2
-    return 1
-  }
+  if _should_skip_nonexec_mode_for_root; then
+    :
+  else
+    chmod 0644 "$mock_graphify"
+    curl -fsS --unix-socket "$sock_path" -H "Content-Type: application/json" -X POST \
+      --data-binary "$(jq -nc --arg ws "$repo" '{workspace: $ws, reason: "fail-exec"}')" \
+      "http://localhost/event/graphify" >/dev/null
+    _wait_for_file_jq "$repo/.harness/cache/graphify-status.json" '.reason == "fail-exec" and .state == "failed" and .exitCode == 1' 60 || {
+      echo "Expected failed state with exitCode 1 on non-executable graphify mock" >&2
+      return 1
+    }
+    grep -q "graphify invocation failed:" "$repo/.harness/logs/graphify-hook.log" || {
+      echo "Expected graphify invocation failed error in graphify-hook.log" >&2
+      return 1
+    }
+  fi
 
   PYTHONPATH="$REPO_ROOT/sidecars/harness-daemon:$REPO_ROOT/scripts/lib" DAEMON_DATA="$data_dir" python3 - << 'PYEOF'
 import os, pathlib
@@ -899,7 +969,7 @@ test_harness_ignore_and_workspace_ttl_eviction() {
       return 0
     fi
     sleep 0.1
-    ((i++))
+    i=$((i + 1))
   done
   echo "Workspace was not evicted after TTL" >&2
   return 1
@@ -1059,7 +1129,7 @@ while True:
   local i=0
   while [ "$i" -lt 30 ] && [ ! -S "$rogue_sock" ]; do
     sleep 0.05
-    ((i++))
+    i=$((i + 1))
   done
 
   # 1. Unsafe 0755 permissions on socket dir -> client hook and probe_daemon_health must refuse
@@ -1242,8 +1312,10 @@ print(dt)
   start_out=$(cat "$res_file")
   assert_contains "$(printf '%s' "$start_out" | jq -r '.injectSteps[0].systemMessage.systemMessage')" "Active Git Branch: main"
 
-  if [ "$t_ms" -ge 2000 ]; then
-    echo "session-start with daemon auto-start took ${t_ms}ms (possible FD pipe block)" >&2
+  local budget_ms
+  budget_ms=$(_resolve_perf_budget_ms)
+  if [ "$t_ms" -ge "$budget_ms" ]; then
+    echo "session-start with daemon auto-start took ${t_ms}ms (budget=${budget_ms}ms, possible FD pipe block)" >&2
     return 1
   fi
 
@@ -1800,7 +1872,7 @@ EOF
   [ -f "$started_flag" ] || { echo "stamp-gate.sh pause --workspace . did not trigger daemon auto-resume" >&2; return 1; }
 
   # I6: Wait deterministically for >=4 completed watcherCycles AND >=0.35s (past 0.3s stale threshold) behind barrier
-  local c0 now_c cur_cyc waited_steps
+  local c0 cur_cyc waited_steps
   c0=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health" | jq -r '.watcherCycles // 0')
   waited_steps=0
   while [ "$waited_steps" -lt 40 ]; do
