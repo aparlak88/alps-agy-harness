@@ -37,7 +37,7 @@ for tf in "${sorted_files[@]}"; do
   echo ""
   echo ">>> [SUITE] $rel_path"
   total=$((total + 1))
-  if bash "$tf"; then
+  if "${BASH:-bash}" "$tf"; then
     passed=$((passed + 1))
     echo ">>> [PASS] $rel_path"
   else

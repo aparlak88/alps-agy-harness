@@ -183,8 +183,8 @@ Expected: FAIL (`exit 1`) — Tam olarak şu 6 uyarı basılır:
   done < <(printf '%s\n' "${funcs[@]}" | sort)
   funcs=("${sorted_funcs[@]}")
   ```
-- `tests/test-plugin-bundle.sh:198`: `"~/.gemini/config/plugins"` -> `'~/.gemini/config/plugins'`
-- `tests/test-utilities.sh:659`: `"~/.gemini/config/plugins"` -> `'~/.gemini/config/plugins'`
+- `tests/test-plugin-bundle.sh:198`: `"~/.gemini/config/plugins"` -> `'~''/.gemini/config/plugins'`
+- `tests/test-utilities.sh:659`: `"~/.gemini/config/plugins"` -> `'~''/.gemini/config/plugins'`
 - `tests/test-sidecar-daemon.sh:1803`: `local c0 now_c cur_cyc waited_steps` -> `local c0 cur_cyc waited_steps`
 - `tests/test-stamp-and-common.sh:1008`: `if partial_err=$(...)` -> `if HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$repo/.missing-bin" "$STAMP_GATE" ui --workspace "$repo" --verdict PASS --p0 0 --p1 0 --target README.md >/dev/null 2>&1; then`
 
@@ -240,11 +240,17 @@ Expected: FAIL — `.github/workflows/test.yml` henüz mevcut değil.
   name: Harness Test Suite & Lint
   on: [push, pull_request]
 
+  permissions:
+    contents: read
+
   jobs:
     lint:
       runs-on: ubuntu-latest
+      timeout-minutes: 15
       steps:
-        - uses: actions/checkout@v4
+        - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+          with:
+            persist-credentials: false
         - name: Install shellcheck
           run: sudo apt-get update && sudo apt-get install -y shellcheck
         - name: Run shellcheck
@@ -256,10 +262,13 @@ Expected: FAIL — `.github/workflows/test.yml` henüz mevcut değil.
         matrix:
           os: [macos-latest, ubuntu-latest]
       runs-on: ${{ matrix.os }}
+      timeout-minutes: 30
       env:
         HARNESS_PERF_BUDGET_MS: "5000"
       steps:
-        - uses: actions/checkout@v4
+        - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+          with:
+            persist-credentials: false
         - name: Install jq on Ubuntu
           if: runner.os == 'Linux'
           run: sudo apt-get update && sudo apt-get install -y jq

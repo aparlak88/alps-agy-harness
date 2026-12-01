@@ -276,11 +276,15 @@ PYEOF
   fi
 
   PYTHONPATH="$REPO_ROOT/sidecars/harness-daemon" python3 - << 'PYEOF'
-import pathlib, socket, sys, tempfile
+import errno, pathlib, socket, sys, tempfile
 import daemon
 
-assert daemon.UNIX_PATH_MAX_DARWIN == 104, f"Expected 104, got {daemon.UNIX_PATH_MAX_DARWIN}"
-assert daemon.UNIX_PATH_MAX_LINUX == 108, f"Expected 108, got {daemon.UNIX_PATH_MAX_LINUX}"
+def check(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+check(daemon.UNIX_PATH_MAX_DARWIN == 104, f"Expected 104, got {daemon.UNIX_PATH_MAX_DARWIN}")
+check(daemon.UNIX_PATH_MAX_LINUX == 108, f"Expected 108, got {daemon.UNIX_PATH_MAX_LINUX}")
 
 orig_platform = sys.platform
 try:
@@ -292,43 +296,42 @@ try:
             # Exact boundary (limit bytes): must fail with ValueError("... sun_path limit ...")
             bad_pad = "a" * (limit - base)
             bad_sock = pathlib.Path(td) / bad_pad / "d.sock"
-            assert len(str(bad_sock).encode("utf-8")) == limit
+            check(len(str(bad_sock).encode("utf-8")) == limit, "bad_sock byte length mismatch")
             try:
                 daemon.validate_and_prepare_socket_dir(bad_sock)
                 raise AssertionError(f"Expected ValueError at exact {limit}-byte boundary on {plat}")
             except ValueError as exc:
-                assert f"{plat} {limit}-byte sun_path limit ({limit} bytes)" in str(exc), f"Unexpected ValueError message: {exc}"
+                check(f"{plat} {limit}-byte sun_path limit ({limit} bytes)" in str(exc), f"Unexpected ValueError message: {exc}")
 
             # One byte below limit (limit - 1 bytes): must pass length check
             ok_pad = "b" * (limit - 1 - base)
             ok_sock = pathlib.Path(td) / ok_pad / "d.sock"
-            assert len(str(ok_sock).encode("utf-8")) == limit - 1
+            check(len(str(ok_sock).encode("utf-8")) == limit - 1, "ok_sock byte length mismatch")
             daemon.validate_and_prepare_socket_dir(ok_sock)
 
             # Multibyte UTF-8 path: char length < limit while UTF-8 byte length == limit must fail
             rem = limit - base
             mb_pad = ("\u00e9" * (rem // 2)) + ("a" * (rem % 2))
             mb_sock = pathlib.Path(td) / mb_pad / "d.sock"
-            assert len(str(mb_sock)) < limit, f"Expected char len < {limit}, got {len(str(mb_sock))}"
-            assert len(str(mb_sock).encode("utf-8")) == limit
+            check(len(str(mb_sock)) < limit, f"Expected char len < {limit}, got {len(str(mb_sock))}")
+            check(len(str(mb_sock).encode("utf-8")) == limit, "mb_sock byte length mismatch")
             try:
                 daemon.validate_and_prepare_socket_dir(mb_sock)
                 raise AssertionError(f"Expected ValueError for multibyte UTF-8 {limit}-byte socket on {plat}")
             except ValueError as exc:
-                assert f"{plat} {limit}-byte sun_path limit ({limit} bytes)" in str(exc), f"Unexpected ValueError message: {exc}"
+                check(f"{plat} {limit}-byte sun_path limit ({limit} bytes)" in str(exc), f"Unexpected ValueError message: {exc}")
 finally:
     sys.platform = orig_platform
 
 # Cross-check constants against host AF_UNIX sun_path pre-check / kernel bind() behavior
 if orig_platform == "darwin" or orig_platform.startswith("linux"):
-    import errno
     host_limit = daemon.UNIX_PATH_MAX_DARWIN if orig_platform == "darwin" else daemon.UNIX_PATH_MAX_LINUX
     with tempfile.TemporaryDirectory(dir="/tmp") as td:
         suffix = "/k.sock"
         base = len(td.encode("utf-8")) + 1 + len(suffix.encode("utf-8"))
         ok_sock = pathlib.Path(td) / ("k" * (host_limit - 1 - base)) / "k.sock"
         ok_sock.parent.mkdir(parents=True, exist_ok=True)
-        assert len(str(ok_sock).encode("utf-8")) == host_limit - 1
+        check(len(str(ok_sock).encode("utf-8")) == host_limit - 1, "kernel ok_sock byte length mismatch")
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             srv.bind(str(ok_sock))
@@ -337,7 +340,7 @@ if orig_platform == "darwin" or orig_platform.startswith("linux"):
 
         bad_sock = pathlib.Path(td) / ("k" * (host_limit - base)) / "k.sock"
         bad_sock.parent.mkdir(parents=True, exist_ok=True)
-        assert len(str(bad_sock).encode("utf-8")) == host_limit
+        check(len(str(bad_sock).encode("utf-8")) == host_limit, "kernel bad_sock byte length mismatch")
         srv_bad = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             try:

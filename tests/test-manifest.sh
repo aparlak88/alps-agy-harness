@@ -177,6 +177,20 @@ EOF
   assert_eq "0" "$rc_pass" "Master runner must exit 0 when all suites pass"
   assert_contains "$pass_out" "1 passed, 0 failed, 1 total" "Master runner must report 1 passed, 0 failed, 1 total"
 
+  # 3b. Interpreter propagation: /bin/bash run-all.sh must execute child suites via $BASH, not PATH bash
+  local fake_bin_dir="$tmp_dir/fake-bin"
+  mkdir -p "$fake_bin_dir"
+  cat <<'EOF' > "$fake_bin_dir/bash"
+#!/usr/bin/env bash
+echo "WRONG_PATH_BASH_INVOKED" >&2
+exit 99
+EOF
+  chmod +x "$fake_bin_dir/bash"
+  local prop_out prop_rc=0
+  prop_out=$(PATH="$fake_bin_dir:$PATH" /bin/bash "$tmp_dir/tests/run-all.sh" 2>&1) || prop_rc=$?
+  assert_eq "0" "$prop_rc" "Master runner invoked via /bin/bash must propagate /bin/bash to child suites rather than PATH bash"
+  assert_not_contains "$prop_out" "WRONG_PATH_BASH_INVOKED" "run-all.sh must not resolve child bash via PATH"
+
   cat <<'EOF' > "$tmp_dir/tests/test-fail.sh"
 #!/usr/bin/env bash
 exit 1
@@ -245,21 +259,12 @@ test_github_actions_ci_workflow_contract() {
   local wf_file="$REPO_ROOT/.github/workflows/test.yml"
   [ -f "$wf_file" ] || { echo "CI workflow missing: $wf_file" >&2; return 1; }
 
-  local wf_json
-  wf_json=$(ruby -ryaml -rjson -e 'puts JSON.generate(YAML.load_file(ARGV[0]))' "$wf_file") || {
-    echo "Failed to parse $wf_file as valid YAML via ruby" >&2
-    return 1
-  }
-
-  WF_JSON="$wf_json" python3 - "$wf_file" <<'PYEOF'
-import json
-import os
+  python3 - "$wf_file" <<'PYEOF'
 import re
 import sys
 from pathlib import Path
 
 text = Path(sys.argv[1]).read_text(encoding="utf-8")
-data = json.loads(os.environ["WF_JSON"])
 
 def fail(msg: str) -> None:
     raise AssertionError(msg)
@@ -271,7 +276,125 @@ if "self-hosted" in text:
 if "continue-on-error" in text:
     fail("CI workflow must not declare continue-on-error anywhere (raw or templated)")
 
-triggers = data.get("on") if "on" in data else data.get("true")
+def strip_comment(line: str) -> str:
+    in_sq = False
+    in_dq = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            if i == 0 or line[i - 1] != "\\":
+                in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            if i == 0 or line[i - 1].isspace():
+                return line[:i].rstrip()
+        i += 1
+    if in_sq or in_dq:
+        fail(f"Unbalanced quote in YAML line: {line!r}")
+    return line.rstrip()
+
+def parse_scalar(val: str) -> object:
+    v = val.strip()
+    if v.startswith("[") and v.endswith("]"):
+        inner = v[1:-1].strip()
+        if not inner:
+            return []
+        return [parse_scalar(part) for part in inner.split(",")]
+    if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+        if len(v) < 2:
+            fail(f"Malformed quoted YAML scalar: {val!r}")
+        if v[0] == '"':
+            return v[1:-1].replace('\\"', '"')
+        return v[1:-1]
+    if v == "true":
+        return True
+    if v == "false":
+        return False
+    if re.fullmatch(r"-?\d+", v):
+        return int(v)
+    return v
+
+raw_tokens: list[tuple[int, str]] = []
+for raw_line in text.splitlines():
+    cleaned = strip_comment(raw_line)
+    if not cleaned.strip():
+        continue
+    indent = len(cleaned) - len(cleaned.lstrip(" "))
+    raw_tokens.append((indent, cleaned.lstrip(" ")))
+
+def parse_block(idx: int, min_indent: int) -> tuple[object, int]:
+    if idx >= len(raw_tokens):
+        return {}, idx
+    first_indent, first_txt = raw_tokens[idx]
+    if first_txt.startswith("- "):
+        items: list[object] = []
+        list_indent = first_indent
+        while idx < len(raw_tokens):
+            ind, txt = raw_tokens[idx]
+            if ind < list_indent or (ind == list_indent and not txt.startswith("- ")):
+                break
+            if ind != list_indent:
+                fail(f"Invalid list indentation at line: {txt!r}")
+            rest = txt[2:].lstrip(" ")
+            if ":" in rest and (rest.endswith(":") or ": " in rest):
+                k, v = rest.split(":", 1)
+                item_map: dict[str, object] = {}
+                key = k.strip()
+                if v.strip():
+                    item_map[key] = parse_scalar(v)
+                    idx += 1
+                else:
+                    sub, idx = parse_block(idx + 1, ind + 1)
+                    item_map[key] = sub
+                while idx < len(raw_tokens):
+                    n_ind, n_txt = raw_tokens[idx]
+                    if n_ind <= ind:
+                        break
+                    if n_txt.startswith("- ") or ":" not in n_txt:
+                        fail(f"Malformed mapping inside list item: {n_txt!r}")
+                    nk, nv = n_txt.split(":", 1)
+                    nkey = nk.strip()
+                    if nkey in item_map:
+                        fail(f"Duplicate key {nkey!r} inside list item")
+                    if nv.strip():
+                        item_map[nkey] = parse_scalar(nv)
+                        idx += 1
+                    else:
+                        sub, idx = parse_block(idx + 1, n_ind + 1)
+                        item_map[nkey] = sub
+                items.append(item_map)
+            else:
+                items.append(parse_scalar(rest))
+                idx += 1
+        return items, idx
+
+    mapping: dict[str, object] = {}
+    map_indent = first_indent
+    while idx < len(raw_tokens):
+        ind, txt = raw_tokens[idx]
+        if ind < min_indent or ind < map_indent:
+            break
+        if ind != map_indent or txt.startswith("- ") or ":" not in txt:
+            fail(f"Malformed mapping line at indent {ind}: {txt!r}")
+        k, v = txt.split(":", 1)
+        key = k.strip()
+        if key in mapping:
+            fail(f"Duplicate YAML mapping key: {key!r}")
+        if v.strip():
+            mapping[key] = parse_scalar(v)
+            idx += 1
+        else:
+            sub, idx = parse_block(idx + 1, ind + 1)
+            mapping[key] = sub
+    return mapping, idx
+
+data, end_idx = parse_block(0, 0)
+if end_idx != len(raw_tokens) or not isinstance(data, dict):
+    fail("Workflow YAML did not parse completely to a mapping")
+
+triggers = data.get("on")
 if not isinstance(triggers, list) or set(triggers) != {"push", "pull_request"} or len(triggers) != 2:
     fail(f"Expected exact triggers ['push', 'pull_request'], got {triggers!r}")
 
@@ -285,7 +408,6 @@ if not isinstance(jobs, dict) or set(jobs.keys()) != {"lint", "test"}:
 expected_checkout = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
 sha_pin_re = re.compile(r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+@[0-9a-f]{40}$")
 
-# Scan every uses value in parsed YAML structure (job-level or step-level)
 def collect_uses(node: object) -> list[str]:
     found: list[str] = []
     if isinstance(node, dict):

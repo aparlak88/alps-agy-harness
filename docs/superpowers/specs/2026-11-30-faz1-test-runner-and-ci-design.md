@@ -1,9 +1,9 @@
 # Tasarım Spesifikasyonu: Faz 1 — Test Runner Sağlamlaştırma ve Çapraz Platform CI
 
 **Tarih:** 2026-11-30  
-**Dal:** `feat/faz1-test-runner-and-ci` *(onay sonrası)*  
-**Durum:** Taslak — Onay Bekliyor  
-**Kapsam:** `tests/run-all.sh`, `tests/test-sidecar-daemon.sh`, `tests/test-manifest.sh`, `tests/test-plugin-bundle.sh`, `tests/test-stamp-and-common.sh`, `tests/test-utilities.sh`, `sidecars/harness-daemon/daemon.py`, `.github/workflows/test.yml`
+**Dal:** `feat/faz1-test-runner-and-ci`  
+**Durum:** Onaylandı ve Uygulandı  
+**Kapsam:** `tests/run-all.sh`, `tests/test-helpers.sh`, `tests/test-sidecar-daemon.sh`, `tests/test-manifest.sh`, `tests/test-plugin-bundle.sh`, `tests/test-stamp-and-common.sh`, `tests/test-utilities.sh`, `sidecars/harness-daemon/daemon.py`, `.github/workflows/test.yml`
 
 ---
 
