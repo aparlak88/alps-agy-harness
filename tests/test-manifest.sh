@@ -140,6 +140,31 @@ test_master_runner_exit_codes_and_bash4_arithmetic() {
   cp "$REPO_ROOT/tests/test-helpers.sh" "$tmp_dir/tests/test-helpers.sh"
   chmod +x "$tmp_dir/tests/run-all.sh"
 
+  # 1. Fail-closed guard when 0 test-*.sh suites exist
+  local empty_out rc_empty=0
+  empty_out=$(bash "$tmp_dir/tests/run-all.sh" 2>&1) || rc_empty=$?
+  assert_eq "1" "$rc_empty" "Master runner must exit 1 when no test-*.sh suites exist"
+  assert_contains "$empty_out" "No test suites found" "Master runner must emit clear message when no test suites exist"
+
+  # 2. Alphabetical execution order (test-a.sh must execute before test-b.sh)
+  local order_file="$tmp_dir/order.txt"
+  cat <<EOF > "$tmp_dir/tests/test-b.sh"
+#!/usr/bin/env bash
+printf 'b' >> "$order_file"
+EOF
+  cat <<EOF > "$tmp_dir/tests/test-a.sh"
+#!/usr/bin/env bash
+printf 'a' >> "$order_file"
+EOF
+  chmod +x "$tmp_dir/tests/test-b.sh" "$tmp_dir/tests/test-a.sh"
+
+  local order_rc=0
+  bash "$tmp_dir/tests/run-all.sh" >/dev/null 2>&1 || order_rc=$?
+  assert_eq "0" "$order_rc" "Master runner must exit 0 when alphabetical suites pass"
+  assert_eq "ab" "$(cat "$order_file")" "Master runner must execute test suites in alphabetical order"
+  rm -f "$tmp_dir/tests/test-a.sh" "$tmp_dir/tests/test-b.sh" "$order_file"
+
+  # 3. Pass/fail exit codes and summary counts
   cat <<'EOF' > "$tmp_dir/tests/test-pass.sh"
 #!/usr/bin/env bash
 exit 0
@@ -162,31 +187,116 @@ EOF
   assert_eq "1" "$rc_fail" "Master runner must exit 1 when any suite fails"
   assert_contains "$fail_out" "1 passed, 1 failed, 2 total" "Master runner must report 1 passed, 1 failed, 2 total"
 
-  local post_inc_matches
-  post_inc_matches=$(grep -rnE '\(\([a-zA-Z_][a-zA-Z0-9_]*(\+\+|--)\)\)' "$REPO_ROOT/scripts" "$REPO_ROOT/tests" || true)
-  assert_eq "" "$post_inc_matches" "scripts/ and tests/ must not contain post-increment/decrement arithmetic (unsafe under set -euo pipefail in Bash 4+)"
+  local inc_matches
+  inc_matches=$(grep -rnE '\(\([[:space:]]*((\+\+|--)[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*|[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*(\+\+|--))[[:space:]]*\)\)' "$REPO_ROOT/scripts" "$REPO_ROOT/tests" || true)
+  assert_eq "" "$inc_matches" "scripts/ and tests/ must not contain increment/decrement ((...)) arithmetic (unsafe under set -euo pipefail in Bash 4+)"
 }
 
 test_github_actions_ci_workflow_contract() {
   local wf_file="$REPO_ROOT/.github/workflows/test.yml"
   [ -f "$wf_file" ] || { echo "CI workflow missing: $wf_file" >&2; return 1; }
 
-  local wf_content
-  wf_content=$(cat "$wf_file")
+  python3 - "$wf_file" <<'PYEOF'
+import re
+import sys
+from pathlib import Path
 
-  assert_contains "$wf_content" "push" "CI workflow must trigger on push"
-  assert_contains "$wf_content" "pull_request" "CI workflow must trigger on pull_request"
-  assert_contains "$wf_content" "macos-latest" "CI workflow must test on macos-latest"
-  assert_contains "$wf_content" "ubuntu-latest" "CI workflow must test on ubuntu-latest"
-  assert_contains "$wf_content" "/bin/bash tests/run-all.sh" "CI workflow must run /bin/bash tests/run-all.sh on macOS"
-  assert_contains "$wf_content" "bash tests/run-all.sh" "CI workflow must run bash tests/run-all.sh on Linux"
-  assert_contains "$wf_content" "HARNESS_PERF_BUDGET_MS" "CI workflow must configure HARNESS_PERF_BUDGET_MS"
-  assert_contains "$wf_content" "shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh" "CI workflow must run shellcheck -S warning across scripts and tests"
-  assert_not_contains "$wf_content" "harness-doctor.sh" "CI workflow must NOT run harness-doctor.sh until Faz 4 tiering"
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+lines = text.splitlines()
 
-  local shellcheck_line
-  shellcheck_line=$(grep "shellcheck -S warning" "$wf_file" || true)
-  assert_not_contains "$shellcheck_line" "|| true" "CI workflow must not suppress shellcheck failures with || true"
+assert "harness-doctor.sh" not in text, "CI workflow must NOT run harness-doctor.sh until Faz 4 tiering"
+assert not re.search(r"actions/checkout@v\d", text), "CI workflow must pin actions/checkout to a 40-char commit SHA, not @vN"
+assert not re.search(r"continue-on-error:\s*true", text), "CI workflow must not set continue-on-error: true"
+
+on_match = re.search(r"(?m)^on:\s*\[([^\]]+)\]", text)
+assert on_match, "CI workflow must declare top-level 'on: [...]'"
+triggers = [t.strip() for t in on_match.group(1).split(",")]
+assert "push" in triggers and "pull_request" in triggers, f"Expected push and pull_request triggers, got {triggers}"
+
+# Parse top-level jobs under 'jobs:'
+jobs: dict[str, list[str]] = {}
+in_jobs = False
+cur_job = ""
+for line in lines:
+    if re.match(r"^jobs:\s*$", line):
+        in_jobs = True
+        continue
+    if in_jobs:
+        if line and not line.startswith(" "):
+            break
+        m_job = re.match(r"^  ([a-zA-Z0-9_-]+):\s*$", line)
+        if m_job:
+            cur_job = m_job.group(1)
+            jobs[cur_job] = []
+        elif cur_job:
+            jobs[cur_job].append(line)
+
+assert "lint" in jobs and "test" in jobs, f"Expected 'lint' and 'test' jobs, got {list(jobs.keys())}"
+
+def parse_steps(job_lines: list[str]) -> list[dict[str, str]]:
+    steps: list[dict[str, str]] = []
+    cur: dict[str, str] | None = None
+    in_steps = False
+    for raw in job_lines:
+        if re.match(r"^    steps:\s*$", raw):
+            in_steps = True
+            continue
+        if in_steps and re.match(r"^    [a-zA-Z0-9_-]+:", raw):
+            in_steps = False
+        if not in_steps:
+            continue
+        if raw.startswith("      - "):
+            if cur is not None:
+                steps.append(cur)
+            cur = {}
+            rest = raw[8:].strip()
+            if ":" in rest:
+                k, v = rest.split(":", 1)
+                cur[k.strip()] = v.strip()
+        elif cur is not None and raw.startswith("        "):
+            stripped = raw.strip()
+            if ":" in stripped:
+                k, v = stripped.split(":", 1)
+                cur[k.strip()] = v.strip()
+    if cur is not None:
+        steps.append(cur)
+    return steps
+
+lint_text = "\n".join(jobs["lint"])
+assert re.search(r"(?m)^    runs-on:\s*ubuntu-latest\s*$", lint_text), "lint job must run on ubuntu-latest"
+assert "|| true" not in lint_text, "lint job must not suppress shellcheck failures with || true"
+lint_steps = parse_steps(jobs["lint"])
+assert any(
+    s.get("uses", "").startswith("actions/checkout@11d5960a326750d5838078e36cf38b85af677262")
+    for s in lint_steps
+), "lint job must pin actions/checkout to 40-char commit SHA 11d5960a326750d5838078e36cf38b85af677262"
+assert any(
+    s.get("run") == "shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh"
+    for s in lint_steps
+), "lint job must have step running exact shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh"
+
+test_text = "\n".join(jobs["test"])
+assert re.search(r"(?m)^      fail-fast:\s*false\s*$", test_text), "test job strategy must set fail-fast: false"
+os_match = re.search(r"(?m)^        os:\s*\[([^\]]+)\]", test_text)
+assert os_match, "test job must define matrix os list"
+matrix_oses = [o.strip() for o in os_match.group(1).split(",")]
+assert "macos-latest" in matrix_oses and "ubuntu-latest" in matrix_oses, f"test matrix.os must include macos-latest and ubuntu-latest, got {matrix_oses}"
+assert re.search(r'(?m)^      HARNESS_PERF_BUDGET_MS:\s*"?5000"?\s*$', test_text), "test job env must set HARNESS_PERF_BUDGET_MS: \"5000\""
+
+test_steps = parse_steps(jobs["test"])
+assert any(
+    s.get("uses", "").startswith("actions/checkout@11d5960a326750d5838078e36cf38b85af677262")
+    for s in test_steps
+), "test job must pin actions/checkout to 40-char commit SHA 11d5960a326750d5838078e36cf38b85af677262"
+assert any(
+    s.get("if") == "runner.os == 'macOS'" and s.get("run") == "/bin/bash tests/run-all.sh"
+    for s in test_steps
+), "test job must have macOS step running exact '/bin/bash tests/run-all.sh'"
+assert any(
+    s.get("if") == "runner.os == 'Linux'" and s.get("run") == "bash tests/run-all.sh"
+    for s in test_steps
+), "test job must have Linux step running exact 'bash tests/run-all.sh'"
+PYEOF
 }
 
 run_tests "$@"

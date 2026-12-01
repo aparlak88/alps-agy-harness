@@ -38,9 +38,10 @@ _td_cleanup() {
 }
 
 _resolve_perf_budget_ms() {
-  local budget_ms="${HARNESS_PERF_BUDGET_MS:-2000}"
+  local default_ms="${1:-2000}"
+  local budget_ms="${HARNESS_PERF_BUDGET_MS:-$default_ms}"
   case "$budget_ms" in
-    ''|*[!0-9]*) budget_ms=2000 ;;
+    ''|*[!0-9]*) budget_ms="$default_ms" ;;
   esac
   printf '%s\n' "$budget_ms"
 }
@@ -292,15 +293,29 @@ try:
             ok_sock = pathlib.Path(td) / ok_pad / "d.sock"
             assert len(str(ok_sock).encode("utf-8")) == limit - 1
             daemon.validate_and_prepare_socket_dir(ok_sock)
+
+            # Multibyte UTF-8 path: char length < limit while UTF-8 byte length == limit must fail
+            rem = limit - base
+            mb_pad = ("\u00e9" * (rem // 2)) + ("a" * (rem % 2))
+            mb_sock = pathlib.Path(td) / mb_pad / "d.sock"
+            assert len(str(mb_sock)) < limit, f"Expected char len < {limit}, got {len(str(mb_sock))}"
+            assert len(str(mb_sock).encode("utf-8")) == limit
+            try:
+                daemon.validate_and_prepare_socket_dir(mb_sock)
+                raise AssertionError(f"Expected ValueError for multibyte UTF-8 {limit}-byte socket on {plat}")
+            except ValueError as exc:
+                assert "sun_path limit" in str(exc), f"Unexpected ValueError message: {exc}"
 finally:
     sys.platform = orig_platform
 PYEOF
 
   # Verify HARNESS_PERF_BUDGET_MS defaults/fallbacks and root uid 0 SKIP guard
   assert_eq "2000" "$( (unset HARNESS_PERF_BUDGET_MS; _resolve_perf_budget_ms) )" "Unset HARNESS_PERF_BUDGET_MS must default to 2000"
+  assert_eq "500" "$( (unset HARNESS_PERF_BUDGET_MS; _resolve_perf_budget_ms 500) )" "Unset HARNESS_PERF_BUDGET_MS must honor custom fallback default 500"
   assert_eq "2000" "$(HARNESS_PERF_BUDGET_MS="" _resolve_perf_budget_ms)" "Empty HARNESS_PERF_BUDGET_MS must fall back to 2000"
   assert_eq "2000" "$(HARNESS_PERF_BUDGET_MS="invalid" _resolve_perf_budget_ms)" "Non-numeric HARNESS_PERF_BUDGET_MS must fall back to 2000"
   assert_eq "5000" "$(HARNESS_PERF_BUDGET_MS="5000" _resolve_perf_budget_ms)" "Valid numeric HARNESS_PERF_BUDGET_MS must be honored"
+  assert_eq "5000" "$(HARNESS_PERF_BUDGET_MS="5000" _resolve_perf_budget_ms 500)" "Valid numeric HARNESS_PERF_BUDGET_MS must override custom fallback default 500"
 
   local fake_id_dir skip_out
   fake_id_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-fakeid.XXXXXX")
@@ -625,8 +640,10 @@ if proc.returncode != 0 or proc.stdout.strip() != "{}":
 print(dt)
 ' "$POST_COMMAND_HOOKS" "$p_merge") || { echo "post-command-hooks failed" >&2; return 1; }
 
-  if [ "$t_ms" -ge 500 ]; then
-    echo "Expected post-command-hooks to return in < 500ms, took ${t_ms}ms" >&2
+  local hook_budget_ms
+  hook_budget_ms=$(_resolve_perf_budget_ms 500)
+  if [ "$t_ms" -ge "$hook_budget_ms" ]; then
+    echo "Expected post-command-hooks to return in < ${hook_budget_ms}ms, took ${t_ms}ms" >&2
     return 1
   fi
 

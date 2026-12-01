@@ -86,11 +86,12 @@ sequenceDiagram
 `git diff --name-status origin/main..HEAD` çıktısındaki (`docs/walkthroughs/*` ve `docs/parking-lot.md` hariç) **11 üretilen ve güncellenen dosyanın** tamamı aşağıda detaylandırılmıştır:
 
 ### `.github/workflows/test.yml` — [ÜRETİLDİ] (`CI / GitHub Actions İş Akışı`)
-- **Ne Değişti / Ne Üretildi?:** `push` ve `pull_request` olaylarında tetiklenen iki işli (`lint` ve `test`) GitHub Actions iş akışı oluşturuldu. `lint` işi `ubuntu-latest` üzerinde `shellcheck` kurup `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh` komutunu hatayı bastırmadan (`|| true` olmadan) çalıştırır; `test` işi ise `fail-fast: false` ve `HARNESS_PERF_BUDGET_MS: "5000"` ortam değişkeniyle `[macos-latest, ubuntu-latest]` matrisinde macOS'ta `/bin/bash tests/run-all.sh`, Linux'ta ise `jq` kurulumu sonrası `bash tests/run-all.sh` çalıştırır.
+- **Ne Değişti / Ne Üretildi?:** `push` ve `pull_request` olaylarında tetiklenen iki işli (`lint` ve `test`) GitHub Actions iş akışı oluşturuldu. Tüm `actions/checkout` adımları değişken etiket (`@v4`) yerine doğrulanmış 40 karakterlik değişmez commit SHA (`actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4`) ile sabitlendi. `lint` işi `ubuntu-latest` üzerinde `shellcheck` kurup `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh` komutunu hatayı bastırmadan (`|| true` olmadan) çalıştırır; `test` işi ise `fail-fast: false` ve `HARNESS_PERF_BUDGET_MS: "5000"` ortam değişkeniyle `[macos-latest, ubuntu-latest]` matrisinde macOS'ta `/bin/bash tests/run-all.sh`, Linux'ta ise `jq` kurulumu sonrası `bash tests/run-all.sh` çalıştırır.
   ```yaml
   env:
     HARNESS_PERF_BUDGET_MS: "5000"
   steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
     - name: Run test suite (macOS /bin/bash 3.2)
       if: runner.os == 'macOS'
       run: /bin/bash tests/run-all.sh
@@ -98,7 +99,7 @@ sequenceDiagram
       if: runner.os == 'Linux'
       run: bash tests/run-all.sh
   ```
-- **Neden Değişti / Neden Üretildi?:** Her PR ve push işleminde hem macOS sistem `/bin/bash` `3.2.57` hem Ubuntu `bash 5.x` uyumluluğunu ve katı `shellcheck` kapısını otomatik doğrulamak için üretildi; temiz CI runner'da yerel eklenti/araç eksikliklerinden beklenen başarısızlıklar üreten `harness-doctor.sh` Faz 4'e kadar kapsam dışında bırakıldı.
+- **Neden Değişti / Neden Üretildi?:** Her PR ve push işleminde hem macOS sistem `/bin/bash` `3.2.57` hem Ubuntu `bash 5.x` uyumluluğunu ve katı `shellcheck` kapısını otomatik doğrulamak, aynı zamanda üçüncü parti CI eylemlerinde tedarik zinciri etiket değişimine karşı değişmez SHA sabitlemesi (`security-reviewer` Kural 7b) sağlamak için üretildi; temiz CI runner'da yerel eklenti/araç eksikliklerinden beklenen başarısızlıklar üreten `harness-doctor.sh` Faz 4'e kadar kapsam dışında bırakıldı.
 
 ### `docs/superpowers/specs/2026-11-30-faz1-test-runner-and-ci-design.md` — [ÜRETİLDİ] (`Tasarım Spesifikasyonu`)
 - **Ne Değişti / Ne Üretildi?:** Faz 1 kapsamındaki Bash 3.2/4+ aritmetik tuzağı, platform-duyarlı `sun_path` limiti, `HARNESS_PERF_BUDGET_MS`, `id -u == 0` koruma dalları, 6 `shellcheck` uyarısı ve `.github/workflows/test.yml` tasarım kararlarını (`ADR-01`–`ADR-03`), kapsam dışı/anti-hedefleri ve TDD kabul kriterlerini belgeleyen spesifikasyon dosyası eklendi ve sonuna `## Teknik Terimler Sözlüğü` konuldu.
@@ -131,8 +132,8 @@ sequenceDiagram
 - **Neden Değişti / Neden Üretildi?:** Tüm 9 test paketinin ortak giriş noktası olan `run_tests()` içinde `shellcheck` `SC2207` uyarısını macOS `/bin/bash` `3.2.57` uyumluluğunu bozmadan (`mapfile` kullanmadan) sıfırlamak için güncellendi.
 
 ### `tests/test-manifest.sh` — [GÜNCELLENDİ] (`Manifest ve Sözleşme Test Paketi`)
-- **Ne Değişti / Ne Üretildi?:** İki yeni regresyon/sözleşme testi eklendi: (1) `test_master_runner_exit_codes_and_bash4_arithmetic()` geçici bir test deposunda `run-all.sh` ve `test-helpers.sh` kopyalarıyla `test-pass.sh` (`exit 0`, `"1 passed, 0 failed, 1 total"`) ve `test-fail.sh` (`exit 1`, `"1 passed, 1 failed, 2 total"`) davranışını doğrular, ayrıca `scripts/` ve `tests/` içinde `((var++))`/`((var--))` kalıbının bulunmadığını `grep -rnE` ile sabitler; (2) `test_github_actions_ci_workflow_contract()` `.github/workflows/test.yml` içinde `push`, `pull_request`, `macos-latest` (`/bin/bash tests/run-all.sh`), `ubuntu-latest` (`bash tests/run-all.sh`), `HARNESS_PERF_BUDGET_MS`, `|| true` içermeyen `shellcheck -S warning` ve `harness-doctor.sh` yokluğunu doğrular.
-- **Neden Değişti / Neden Üretildi?:** `run-all.sh` çıkış kodu semantiğinin, Bash 4+ aritmetik güvenliğinin ve `.github/workflows/test.yml` CI sözleşmesinin gelecekteki değişikliklerde sessizce bozulmasını engellemek için eklendi.
+- **Ne Değişti / Ne Üretildi?:** İki yeni regresyon/sözleşme testi eklendi: (1) `test_master_runner_exit_codes_and_bash4_arithmetic()` geçici bir test deposunda `run-all.sh` ve `test-helpers.sh` kopyalarıyla boş `tests/` dizini (`exit 1` ve `"No test suites found"`), alfabetik yürütme sırası (`test-a.sh` sonra `test-b.sh` -> `"ab"`), `test-pass.sh` (`exit 0`, `"1 passed, 0 failed, 1 total"`) ve `test-fail.sh` (`exit 1`, `"1 passed, 1 failed, 2 total"`) davranışını doğrular, ayrıca `scripts/` ve `tests/` içinde boşluklu ve ön-artırmalı `((++i))`/`(( i++ ))` kalıplarını da yakalayan `grep -rnE` kilidini uygular; (2) `test_github_actions_ci_workflow_contract()` `.github/workflows/test.yml` dosyasını Python 3 standart kütüphanesiyle yapısal olarak ayrıştırıp `push`/`pull_request` tetiklerini, 40 karakterlik `actions/checkout@11d5960a326750d5838078e36cf38b85af677262` SHA sabitlemesini, `lint` işindeki `ubuntu-latest` + tam `shellcheck -S warning` komutunu (`|| true` ve `continue-on-error: true` olmadan), `test` işindeki `fail-fast: false`, `[macos-latest, ubuntu-latest]` matrisini, `HARNESS_PERF_BUDGET_MS: "5000"` env değerini, `if: runner.os == 'macOS'` (`/bin/bash tests/run-all.sh`) ve `if: runner.os == 'Linux'` (tam satır `bash tests/run-all.sh`) adımlarını ve `harness-doctor.sh` yokluğunu doğrular.
+- **Neden Değişti / Neden Üretildi?:** `run-all.sh` boş-dizin/sıralama/çıkış kodu semantiğinin, Bash 4+ aritmetik güvenliğinin ve `.github/workflows/test.yml` CI sözleşmesinin alt-dize çakışması veya sessiz mutasyonlarla bozulmasını engellemek için eklendi.
 
 ### `tests/test-plugin-bundle.sh` — [GÜNCELLENDİ] (`Eklenti Paketi Doğrulama Testleri`)
 - **Ne Değişti / Ne Üretildi?:** Satır 108'deki çekirdek dosya sayısı kilidi `assert_eq "53" "$bundle_count" ...` ifadesinden `assert_eq "54" "$bundle_count" ...` değerine yükseltildi; satır 198'deki `"~/.gemini/config/plugins"` metni tırnak içinde tilde açılımı yapılmadığını açık kılan `'~''/.gemini/config/plugins'` biçimine çevrildi (`SC2088`).
@@ -141,10 +142,10 @@ sequenceDiagram
 ### `tests/test-sidecar-daemon.sh` — [GÜNCELLENDİ] (`Sidecar Daemon Test Paketi`)
 - **Ne Değişti / Ne Üretildi?:**
   1. 5 ayrı noktadaki `((i++))` ifadeleri (orijinal satırlar 49, 64, 468, 902, 1062) `i=$((i + 1))` ile değiştirildi ve kullanılmayan `now_c` değişkeni (`SC2034`) kaldırıldı.
-  2. `_resolve_perf_budget_ms()` yardımcısı eklendi (boş, tanımsız veya sayısal olmayan `HARNESS_PERF_BUDGET_MS` girdilerinde `2000`e düşer; geçerli tamsayıyı onurlandırır) ve sabit `2000` eşiği yerine kullanıldı; 4 alt doğrulamayla (`unset`, `""`, `"invalid"`, `"5000"`) test edildi.
+  2. `_resolve_perf_budget_ms([default_ms])` yardımcısı eklendi (boş, tanımsız veya sayısal olmayan `HARNESS_PERF_BUDGET_MS` girdilerinde varsayılan değere (`2000` veya `500`) düşer; geçerli tamsayıyı onurlandırır) ve hem `session-start` (`2000`) hem `post-command-hooks` (`500`) eşiklerinde kullanıldı; 6 alt doğrulamayla (`unset`, `unset 500`, `""`, `"invalid"`, `"5000"`, `"5000 500"`) test edildi.
   3. `_should_skip_nonexec_mode_for_root()` yardımcısı eklenerek `chmod 0644 "$mock_graphify"` alt testi `id -u == 0` durumunda `SKIP: root (uid 0)` ile korundu ve `PATH` önüne sahte `id` (`echo 0`) konulan alt kabukla bu dal doğrulandı.
-  4. `long_dir` uzunluğu Linux `108` bayt sınırını aşacak biçimde `x*110` yapıldı ve `daemon.UNIX_PATH_MAX_DARWIN == 104`, `daemon.UNIX_PATH_MAX_LINUX == 108`, tam sınır (`104`/`108` -> `ValueError`) ve sınır altı (`103`/`107` -> geçer) birim testleri eklendi.
-- **Neden Değişti / Neden Üretildi?:** Bash 4+ uyumluluğunu sağlamak, Darwin ve Linux `sun_path` sınırlarını tekil testle kanıtlamak, CI runner süre dalgalanmalarına karşı yapılandırılabilir performans bütçesi sunmak ve `root` konteynerlerinde yalancı test kırılmalarını önlemek için güncellendi.
+  4. `long_dir` uzunluğu Linux `108` bayt sınırını aşacak biçimde `x*110` yapıldı ve `daemon.UNIX_PATH_MAX_DARWIN == 104`, `daemon.UNIX_PATH_MAX_LINUX == 108`, tam sınır (`104`/`108` -> `ValueError`), sınır altı (`103`/`107` -> geçer) ve karakter sayısı `< limit` iken UTF-8 bayt uzunluğu `== limit` olan çok-baytlı (`\u00e9`) yol birim testleri eklendi.
+- **Neden Değişti / Neden Üretildi?:** Bash 4+ uyumluluğunu sağlamak, Darwin ve Linux `sun_path` bayt uzunluğu sınırlarını çok-baytlı UTF-8 yolları dahil kanıtlamak, CI runner süre dalgalanmalarına karşı yapılandırılabilir performans bütçesi sunmak ve `root` konteynerlerinde yalancı test kırılmalarını önlemek için güncellendi.
 
 ### `tests/test-stamp-and-common.sh` — [GÜNCELLENDİ] (`Damga ve Ortak Kanca Testleri`)
 - **Ne Değişti / Ne Üretildi?:** Satır 1008'deki kullanılmayan `partial_err` değişken ataması (`SC2034`) kaldırılarak komut çıktısı `>/dev/null 2>&1` ile doğrudan test edildi; ayrıca yürütülebilir olmayan `.agent/skills/impeccable/scripts/impeccable` ve `chmod 0644 "$nonexec_bin"` (`HARNESS_AGY_BIN`) kontrollerinin her ikisi de `if [ "$(id -u)" -eq 0 ]; then echo "SKIP: root (uid 0) bypasses non-executable file mode check" >&2; else ... fi` korumasına alındı.
@@ -188,16 +189,19 @@ sequenceDiagram
   - Gerçek Çıktı Özeti: `exit 0` (`SHELLCHECK_OK` — 0 uyarı, 0 hata).
 - **Tam Depo Test Koşusu (macOS `/bin/bash` `3.2.57`):**
   - Komut: `./scripts/run-quiet.sh faz1-full-suite -- /bin/bash tests/run-all.sh`
-  - Gerçek Çıktı Özeti: `✅ PASS [faz1-full-suite] (süre: 458.3s, warnings: 0 — log: .harness/logs/last.log)` — **Overall Result: `9 passed, 0 failed, 9 total`** (toplam **110/110** test).
+  - Gerçek Çıktı Özeti: `✅ PASS [faz1-full-suite] (süre: 466.2s, warnings: 0 — log: .harness/logs/last.log)` — **Overall Result: `9 passed, 0 failed, 9 total`** (toplam **110/110** test).
 
 ---
 
 ## 6. Kapsam Dışı (`docs/parking-lot.md`) ve Operasyonel Notlar
 
-- **Kapsam Dışı Bırakılanlar (`docs/parking-lot.md`):** Yok (`docs/parking-lot.md` dosyası mevcut değil; Faz 2–6 işleri ayrı faz spesifikasyonları altında yürütülmektedir).
+- **Kapsam Dışı Bırakılanlar (`docs/parking-lot.md`):**
+  - `tests/test-sidecar-daemon.sh` içindeki Faz 1 öncesi uyku-tabanlı eşzamanlılık/TTL döngüleri (`:649-659`, `:946`, `:962`, `:1874-1890`, `:2055-2062`) ile ayırt edici olmayan iOS crash-watcher testi (`:996-1021`).
+  - `sidecars/harness-daemon/daemon.py` ve `tests/test-helpers.sh` içindeki Faz 1 öncesi test edilmemiş dallar (`envKeyPresent`, `health_ttl_sec`, `git_head_changed`, tam `MAX_REQUEST_BYTES` sınırı, yardımcı doğrulama negatif testleri).
+  - `scripts/lib/harness_core.py` (`_build_external_review_prompt`, satır 5725) dış TDD denetim isteminin tüm dosya listesi yerine yalnızca `git diff <base>..HEAD` farkına odaklanması.
 - **Operasyonel ve Dağıtım Notları:**
   - `.github/workflows/test.yml` eklendiği için Ubuntu üzerinde çalışacak CI koşucularının `jq` ve `shellcheck` paketlerini kurması iş akışı adımlarına dahil edilmiştir.
-  - Yavaş paylaşımlı CI makineleri için `HARNESS_PERF_BUDGET_MS` ortam değişkeni CI iş akışında `"5000"` olarak ayarlanırken yerel varsayılan değer `2000` ms olarak korunmuştur.
+  - Yavaş paylaşımlı CI makineleri için `HARNESS_PERF_BUDGET_MS` ortam değişkeni CI iş akışında `"5000"` olarak ayarlanırken yerel varsayılan değerler (`session-start` için `2000` ms, `post-command-hooks` için `500` ms) korunmuştur.
 
 ---
 
