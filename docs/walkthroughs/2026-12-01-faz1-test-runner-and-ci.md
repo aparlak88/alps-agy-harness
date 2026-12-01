@@ -1,0 +1,214 @@
+# Pull Request Mühendislik Rehberi: Faz 1 — Test Runner Sağlamlaştırma ve Çapraz Platform CI
+
+---
+
+## 1. Problem Bağlamı ve Mimari Kararlar
+
+### Çözülen Gerçek Problem ve Kök Bağlam
+`alps-agy-harness` deposunda mevcut 9 test paketini yürüten `tests/run-all.sh` ve yardımcı test betikleri yalnızca yerel macOS `/bin/bash` (`3.2.57`) üzerinde manuel olarak koşulabiliyordu ve hem çapraz platform uyumluluğu hem de sürekli entegrasyon (CI) otomasyonu açısından 5 kritik kırılganlık taşıyordu:
+1. **Bash 4+ `set -euo pipefail` Altında `((x++))` Çökmesi:** `tests/run-all.sh` (satır 37, 39, 42) ve `tests/test-sidecar-daemon.sh` (satır 49, 64, 468, 902, 1062) `set -euo pipefail` etkinken `total=0`, `passed=0`, `failed=0`, `i=0` gibi sıfır değerli sayaçlarda `((var++))` ifadesini kullanıyordu. macOS sistem `/bin/bash` `3.2.57` bu ifadeden `exit 1` döndürmesine rağmen tarihsel bir Bash 3.2 davranışı (*quirk*) nedeniyle betiği sonlandırmazken, **Bash 4.1+ (`ubuntu-latest` CI dahil)** üzerinde `((total++))` ifadesi ilk paketten önce betiği anında `exit 1` ile durduruyordu.
+2. **Eksik Linux `AF_UNIX` `sun_path` Sınır Koruması:** `sidecars/harness-daemon/daemon.py` içindeki `validate_and_prepare_socket_dir()` fonksiyonu yalnızca `sys.platform == "darwin"` durumunda `MACOS_UNIX_PATH_MAX = 103` (`> 103`) kontrolü yapıyordu; Linux (`sun_path` sınırı `108` bayt, NUL sonlandırıcı dahil) üzerinde soket yolu uzunluğu denetlenmiyor ve `tests/test-sidecar-daemon.sh` içindeki `long_dir` kontrolü Linux'ta başarısız oluyordu.
+3. **Sabit Performans Bütçesi ve `root` (`uid 0`) İzin Testi Kırılganlığı:** `tests/test-sidecar-daemon.sh` `session-start` otomatik başlatma süresini sabit `2000` ms eşiğiyle doğruluyordu; paylaşımlı CI runner'larında bu değer yalancı başarısızlık üretme riski taşıyordu. Ayrıca `chmod 0644` veya yürütülebilir olmayan betik testleri (`tests/test-sidecar-daemon.sh` ve `tests/test-stamp-and-common.sh`) konteyner içinde `id -u == 0` (`root`) olarak çalışırken çekirdeğin dosya modu kısıtını atlaması nedeniyle başarısız olabiliyordu.
+4. **6 Statik Analiz (`shellcheck`) Uyarısı:** `tests/run-all.sh`, `tests/test-helpers.sh`, `tests/test-plugin-bundle.sh`, `tests/test-sidecar-daemon.sh`, `tests/test-stamp-and-common.sh` ve `tests/test-utilities.sh` dosyalarında `SC2207`, `SC2088` ve `SC2034` olmak üzere toplam 6 `shellcheck -S warning` uyarısı vardı.
+5. **Eksik GitHub Actions CI İş Akışı:** Depoda `.github/workflows/` dizini bulunmadığı için `push` ve `pull_request` olaylarında `shellcheck` ve macOS/Ubuntu test matrisi otomatik koşulmuyordu.
+
+### Seçilen Mimari Yaklaşım ve Gerekçesi
+- **Taşınabilir Bash 3.2 Aritmetik ve Dizi Kalıpları (`ADR-01`):** Tüm sayaç artışları `var=$((var + 1))` biçimine dönüştürüldü ve `SC2207` dizi bölme uyarıları Bash 3.2'de bulunmayan `mapfile`/`readarray` yerine `while IFS= read -r ...; do ... done < <(printf '%s\n' ... | sort)` kalıbıyla giderildi. Böylece hem macOS `/bin/bash` `3.2.57` hem Ubuntu `bash 5.x` üzerinde sıfır sözdizimi farklılığı sağlandı.
+- **Platform-Duyarlı `sun_path` NUL-Bayt Koruması (`ADR-02`):** `sidecars/harness-daemon/daemon.py` içinde `UNIX_PATH_MAX_DARWIN = 104` ve `UNIX_PATH_MAX_LINUX = 108` tanımlanarak `sock_bytes >= limit` (`darwin` için `<= 103`, diğer POSIX/Linux için `<= 107` bayt izinli) koşuluyla `ValueError` fırlatılması sağlandı.
+- **Çekirdek Paket Sayısı Kilidinin Güncellenmesi (`ADR-03`) ve Kademeli CI:** `.github/workflows/test.yml` eklendiğinde `tests/test-plugin-bundle.sh` içindeki çekirdek dosya kilidi `53` değerinden `54` değerine güncellendi; `harness-doctor.sh` ise temiz CI runner'ında beklenen yerel araç eksiklikleri nedeniyle Faz 4 doktor katmanlaştırmasına kadar CI dışında bırakıldı.
+
+### Değerlendirilen Alternatifler ve Ödünleşimler (Trade-offs)
+
+| Yaklaşım / Seçenek | Avantajlar | Dezavantajlar / Riskler | Karar |
+| :--- | :--- | :--- | :--- |
+| **Seçenek A (Uygulanan):** `var=$((var + 1))`, `while IFS= read -r` sıralama, platform `sun_path` sabitleri ve `54` paket kilidi | macOS Bash 3.2 ve Linux Bash 5.x ile %100 uyumlu; `shellcheck -S warning` sıfır uyarı; `.github/workflows/test.yml` de korunan paket kapsamında kalır | Yeni bir CI dosyası eklendiğinde `test-plugin-bundle.sh` kilidinin güncellenmesini gerektirir | **Seçildi** |
+| **Seçenek B:** `SC2207` için `mapfile -t` kullanmak ve `.github/` dizinini `test-plugin-bundle.sh` sayımından hariç tutmak | Ubuntu üzerinde biraz daha kısa kod | `mapfile` macOS `/bin/bash` (`3.2.57`) üzerinde `command not found` hatasıyla çöker; `.github/` hariç tutulursa workflow silinmesi fark edilmez | Elendi |
+| **Seçenek C:** `shellcheck` hatalarını CI'da `|| true` ile bastırmak | İlk aşamada hızlı yeşil CI | Gerçek regresyonları gizler ve Faz 1 Anti-Hedef kuralını doğrudan ihlal eder | Elendi |
+
+---
+
+## 2. Mimari ve Veri Akışı Diyagramları
+
+### Çapraz Platform CI ve Test Yürütücü Mimarisi
+```mermaid
+flowchart LR
+    Trigger["GitHub Event (push / pull_request)"] --> Workflow[".github/workflows/test.yml"]
+
+    subgraph LintJob ["lint Job (ubuntu-latest)"]
+        SC["shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh"]
+    end
+
+    subgraph TestMatrix ["test Matrix Job (HARNESS_PERF_BUDGET_MS=5000)"]
+        MacRunner["macos-latest: /bin/bash tests/run-all.sh (Bash 3.2.57)"]
+        LinuxRunner["ubuntu-latest: bash tests/run-all.sh (Bash 5.x)"]
+    end
+
+    Workflow --> LintJob
+    Workflow --> TestMatrix
+
+    MacRunner --> RunAll["tests/run-all.sh (sorted_files loop & $((... + 1)))"]
+    LinuxRunner --> RunAll
+    RunAll --> Helpers["tests/test-helpers.sh (run_tests & while read sort)"]
+    Helpers --> Suites["9 Test Suites (test-manifest.sh, test-sidecar-daemon.sh, test-plugin-bundle.sh ...)"]
+```
+
+### Daemon `sun_path`, Performans Bütçesi ve Root `uid 0` Doğrulama Akışı
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CI as tests/test-sidecar-daemon.sh
+    participant Helpers as _resolve_perf_budget_ms / _should_skip_nonexec_mode_for_root
+    participant Daemon as sidecars/harness-daemon/daemon.py
+
+    CI->>Daemon: validate_and_prepare_socket_dir(sock_path)
+    Daemon->>Daemon: limit = UNIX_PATH_MAX_DARWIN (104) if darwin else UNIX_PATH_MAX_LINUX (108)
+    alt len(sock_path.encode("utf-8")) >= limit
+        Daemon-->>CI: ValueError("AF_UNIX socket path exceeds ... sun_path limit")
+    else len < limit
+        Daemon-->>CI: Dizin gerçekliği, UID ve 0700 izin kontrolüne devam eder
+    end
+
+    CI->>Helpers: _should_skip_nonexec_mode_for_root()
+    alt id -u == 0 (root konteyner)
+        Helpers-->>CI: stderr: "SKIP: root (uid 0) ..." (alt izin testi güvenle atlanır)
+    else non-root kullanıcı
+        Helpers-->>CI: chmod 0644 sonrası gerçek hata/exitCode 1 doğrulanır
+    end
+
+    CI->>Helpers: _resolve_perf_budget_ms()
+    Helpers-->>CI: HARNESS_PERF_BUDGET_MS sayısal ise onu, boş/geçersizse 2000 döndürür
+```
+
+---
+
+## 3. Dosya Bazlı Değişiklik Analizi
+
+`git diff --name-status origin/main..HEAD` çıktısındaki (`docs/walkthroughs/*` ve `docs/parking-lot.md` hariç) **11 üretilen ve güncellenen dosyanın** tamamı aşağıda detaylandırılmıştır:
+
+### `.github/workflows/test.yml` — [ÜRETİLDİ] (`CI / GitHub Actions İş Akışı`)
+- **Ne Değişti / Ne Üretildi?:** `push` ve `pull_request` olaylarında tetiklenen iki işli (`lint` ve `test`) GitHub Actions iş akışı oluşturuldu. `lint` işi `ubuntu-latest` üzerinde `shellcheck` kurup `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh` komutunu hatayı bastırmadan (`|| true` olmadan) çalıştırır; `test` işi ise `fail-fast: false` ve `HARNESS_PERF_BUDGET_MS: "5000"` ortam değişkeniyle `[macos-latest, ubuntu-latest]` matrisinde macOS'ta `/bin/bash tests/run-all.sh`, Linux'ta ise `jq` kurulumu sonrası `bash tests/run-all.sh` çalıştırır.
+  ```yaml
+  env:
+    HARNESS_PERF_BUDGET_MS: "5000"
+  steps:
+    - name: Run test suite (macOS /bin/bash 3.2)
+      if: runner.os == 'macOS'
+      run: /bin/bash tests/run-all.sh
+    - name: Run test suite (Linux)
+      if: runner.os == 'Linux'
+      run: bash tests/run-all.sh
+  ```
+- **Neden Değişti / Neden Üretildi?:** Her PR ve push işleminde hem macOS sistem `/bin/bash` `3.2.57` hem Ubuntu `bash 5.x` uyumluluğunu ve katı `shellcheck` kapısını otomatik doğrulamak için üretildi; temiz CI runner'da yerel eklenti/araç eksikliklerinden beklenen başarısızlıklar üreten `harness-doctor.sh` Faz 4'e kadar kapsam dışında bırakıldı.
+
+### `docs/superpowers/specs/2026-11-30-faz1-test-runner-and-ci-design.md` — [ÜRETİLDİ] (`Tasarım Spesifikasyonu`)
+- **Ne Değişti / Ne Üretildi?:** Faz 1 kapsamındaki Bash 3.2/4+ aritmetik tuzağı, platform-duyarlı `sun_path` limiti, `HARNESS_PERF_BUDGET_MS`, `id -u == 0` koruma dalları, 6 `shellcheck` uyarısı ve `.github/workflows/test.yml` tasarım kararlarını (`ADR-01`–`ADR-03`), kapsam dışı/anti-hedefleri ve TDD kabul kriterlerini belgeleyen spesifikasyon dosyası eklendi ve sonuna `## Teknik Terimler Sözlüğü` konuldu.
+- **Neden Değişti / Neden Üretildi?:** Faz 1 uygulama dalında tekil kaynak gerçeği (*single source of truth*) oluşturmak ve `canon-auditor` niyet çapası denetiminde teknik gereksinimleri kanıtlamak için PR dalına dahil edildi.
+
+### `docs/superpowers/plans/2026-12-01-faz1-test-runner-and-ci.md` — [ÜRETİLDİ] (`Uygulama Planı`)
+- **Ne Değişti / Ne Üretildi?:** Faz 1 işini 4 atomik TDD görevine (Task 1: aritmetik düzeltme ve runner meta-testi; Task 2: Darwin/Linux `sun_path`, `HARNESS_PERF_BUDGET_MS` ve root `SKIP` korumaları; Task 3: 6 `shellcheck` uyarısı temizliği; Task 4: `.github/workflows/test.yml` ve `54` paket kilidi) bölen, her adımın `Files`, `Interfaces` ve önce-FAIL doğrulama komutlarını tanımlayan uygulama planı eklendi.
+- **Neden Değişti / Neden Üretildi?:** Paralel Swarm işçilerinin (`impl-daemon` ve `impl-runner-ci`) çakışmasız dosya sahipliğiyle test-güdümlü geliştirme yapabilmesi ve `canon-pass.json` plan referansının bağlanması için PR dalına eklendi.
+
+### `sidecars/harness-daemon/daemon.py` — [GÜNCELLENDİ] (`Sidecar Daemon Altyapısı`)
+- **Ne Değişti / Ne Üretildi?:** Satır 39'daki `MACOS_UNIX_PATH_MAX = 103` sabiti yerine `UNIX_PATH_MAX_DARWIN = 104` ve `UNIX_PATH_MAX_LINUX = 108` sabitleri tanımlandı. `validate_and_prepare_socket_dir(sock_path: Path) -> None` içinde platforma göre `limit = UNIX_PATH_MAX_DARWIN if sys.platform == "darwin" else UNIX_PATH_MAX_LINUX` seçilerek NUL sonlandırıcı dahil `sock_bytes >= limit` durumunda `ValueError(f"AF_UNIX socket path exceeds {sys.platform} {limit}-byte sun_path limit ({sock_bytes} bytes): {sock_path}")` fırlatıldı.
+  ```python
+  UNIX_PATH_MAX_DARWIN = 104
+  UNIX_PATH_MAX_LINUX = 108
+  ...
+  limit = UNIX_PATH_MAX_DARWIN if sys.platform == "darwin" else UNIX_PATH_MAX_LINUX
+  if sock_bytes >= limit:
+      raise ValueError(
+          f"AF_UNIX socket path exceeds {sys.platform} {limit}-byte sun_path limit ({sock_bytes} bytes): {sock_path}"
+      )
+  ```
+- **Neden Değişti / Neden Üretildi?:** Önceki `sys.platform == "darwin" and sock_bytes > 103` koşulu Linux'ta hiç çalışmıyor ve `sockaddr_un.sun_path` yapısındaki NUL sonlandırıcı baytı platformdan bağımsız modellemiyordu; `>= 104` (Darwin) ve `>= 108` (Linux) sınırı her iki işletim sisteminde `bind()` aşamasından önce deterministik hata üretmek için güncellendi.
+
+### `tests/run-all.sh` — [GÜNCELLENDİ] (`Ana Test Yürütücüsü`)
+- **Ne Değişti / Ne Üretildi?:** Satır 25–26'daki `IFS=$'\n' sorted_files=($(sort <<<"${test_files[*]}"))` (`SC2207`) komutu Bash 3.2 uyumlu `while IFS= read -r line; do [ -n "$line" ] && sorted_files+=("$line"); done < <(printf '%s\n' "${test_files[@]}" | sort)` döngüsüyle değiştirildi. Satır 37, 39 ve 42'deki `((total++))`, `((passed++))` ve `((failed++))` ifadeleri `total=$((total + 1))`, `passed=$((passed + 1))` ve `failed=$((failed + 1))` biçimine dönüştürüldü.
+- **Neden Değişti / Neden Üretildi?:** Bash 4.1+ altında `set -euo pipefail` etkinken `total=0` durumunda `((total++))` ifadesinin `exit 1` döndürüp tüm test koşusunu ilk suite'ten önce çökertmesini önlemek ve `SC2207` `shellcheck` uyarısını `mapfile` kullanmadan temizlemek için güncellendi.
+
+### `tests/test-helpers.sh` — [GÜNCELLENDİ] (`Paylaşımlı Test Çerçevesi`)
+- **Ne Değişti / Ne Üretildi?:** `run_tests()` içindeki `IFS=$'\n' funcs=($(sort <<<"${funcs[*]}"))` sıralama komutu (`SC2207`), `sorted_funcs=()` dizisini `while IFS= read -r fn_line; do [ -n "$fn_line" ] && sorted_funcs+=("$fn_line"); done < <(printf '%s\n' "${funcs[@]}" | sort)` ile doldurup `funcs=("${sorted_funcs[@]}")` ataması yapan Bash 3.2 uyumlu döngüye dönüştürüldü.
+- **Neden Değişti / Neden Üretildi?:** Tüm 9 test paketinin ortak giriş noktası olan `run_tests()` içinde `shellcheck` `SC2207` uyarısını macOS `/bin/bash` `3.2.57` uyumluluğunu bozmadan (`mapfile` kullanmadan) sıfırlamak için güncellendi.
+
+### `tests/test-manifest.sh` — [GÜNCELLENDİ] (`Manifest ve Sözleşme Test Paketi`)
+- **Ne Değişti / Ne Üretildi?:** İki yeni regresyon/sözleşme testi eklendi: (1) `test_master_runner_exit_codes_and_bash4_arithmetic()` geçici bir test deposunda `run-all.sh` ve `test-helpers.sh` kopyalarıyla `test-pass.sh` (`exit 0`, `"1 passed, 0 failed, 1 total"`) ve `test-fail.sh` (`exit 1`, `"1 passed, 1 failed, 2 total"`) davranışını doğrular, ayrıca `scripts/` ve `tests/` içinde `((var++))`/`((var--))` kalıbının bulunmadığını `grep -rnE` ile sabitler; (2) `test_github_actions_ci_workflow_contract()` `.github/workflows/test.yml` içinde `push`, `pull_request`, `macos-latest` (`/bin/bash tests/run-all.sh`), `ubuntu-latest` (`bash tests/run-all.sh`), `HARNESS_PERF_BUDGET_MS`, `|| true` içermeyen `shellcheck -S warning` ve `harness-doctor.sh` yokluğunu doğrular.
+- **Neden Değişti / Neden Üretildi?:** `run-all.sh` çıkış kodu semantiğinin, Bash 4+ aritmetik güvenliğinin ve `.github/workflows/test.yml` CI sözleşmesinin gelecekteki değişikliklerde sessizce bozulmasını engellemek için eklendi.
+
+### `tests/test-plugin-bundle.sh` — [GÜNCELLENDİ] (`Eklenti Paketi Doğrulama Testleri`)
+- **Ne Değişti / Ne Üretildi?:** Satır 108'deki çekirdek dosya sayısı kilidi `assert_eq "53" "$bundle_count" ...` ifadesinden `assert_eq "54" "$bundle_count" ...` değerine yükseltildi; satır 198'deki `"~/.gemini/config/plugins"` metni tırnak içinde tilde açılımı yapılmadığını açık kılan `'~''/.gemini/config/plugins'` biçimine çevrildi (`SC2088`).
+- **Neden Değişti / Neden Üretildi?:** Yeni izlenen `.github/workflows/test.yml` dosyası `docs/{superpowers,walkthroughs,canon}` dışındaki çekirdek repo dosyası sayısını `53`'ten `54`'e çıkardığı ve `shellcheck` satır 198'de `SC2088` uyarısı verdiği için güncellendi.
+
+### `tests/test-sidecar-daemon.sh` — [GÜNCELLENDİ] (`Sidecar Daemon Test Paketi`)
+- **Ne Değişti / Ne Üretildi?:**
+  1. 5 ayrı noktadaki `((i++))` ifadeleri (orijinal satırlar 49, 64, 468, 902, 1062) `i=$((i + 1))` ile değiştirildi ve kullanılmayan `now_c` değişkeni (`SC2034`) kaldırıldı.
+  2. `_resolve_perf_budget_ms()` yardımcısı eklendi (boş, tanımsız veya sayısal olmayan `HARNESS_PERF_BUDGET_MS` girdilerinde `2000`e düşer; geçerli tamsayıyı onurlandırır) ve sabit `2000` eşiği yerine kullanıldı; 4 alt doğrulamayla (`unset`, `""`, `"invalid"`, `"5000"`) test edildi.
+  3. `_should_skip_nonexec_mode_for_root()` yardımcısı eklenerek `chmod 0644 "$mock_graphify"` alt testi `id -u == 0` durumunda `SKIP: root (uid 0)` ile korundu ve `PATH` önüne sahte `id` (`echo 0`) konulan alt kabukla bu dal doğrulandı.
+  4. `long_dir` uzunluğu Linux `108` bayt sınırını aşacak biçimde `x*110` yapıldı ve `daemon.UNIX_PATH_MAX_DARWIN == 104`, `daemon.UNIX_PATH_MAX_LINUX == 108`, tam sınır (`104`/`108` -> `ValueError`) ve sınır altı (`103`/`107` -> geçer) birim testleri eklendi.
+- **Neden Değişti / Neden Üretildi?:** Bash 4+ uyumluluğunu sağlamak, Darwin ve Linux `sun_path` sınırlarını tekil testle kanıtlamak, CI runner süre dalgalanmalarına karşı yapılandırılabilir performans bütçesi sunmak ve `root` konteynerlerinde yalancı test kırılmalarını önlemek için güncellendi.
+
+### `tests/test-stamp-and-common.sh` — [GÜNCELLENDİ] (`Damga ve Ortak Kanca Testleri`)
+- **Ne Değişti / Ne Üretildi?:** Satır 1008'deki kullanılmayan `partial_err` değişken ataması (`SC2034`) kaldırılarak komut çıktısı `>/dev/null 2>&1` ile doğrudan test edildi; ayrıca yürütülebilir olmayan `.agent/skills/impeccable/scripts/impeccable` ve `chmod 0644 "$nonexec_bin"` (`HARNESS_AGY_BIN`) kontrollerinin her ikisi de `if [ "$(id -u)" -eq 0 ]; then echo "SKIP: root (uid 0) bypasses non-executable file mode check" >&2; else ... fi` korumasına alındı.
+- **Neden Değişti / Neden Üretildi?:** `SC2034` `shellcheck` uyarısını gidermek ve `root` (`uid 0`) kullanıcı olarak çalışan CI/konteyner ortamlarında çekirdeğin dosya çalıştırma izni kontrolünü atlaması nedeniyle oluşacak sahte başarısızlıkları önlemek için güncellendi.
+
+### `tests/test-utilities.sh` — [GÜNCELLENDİ] (`Yardımcı Betik Test Paketi`)
+- **Ne Değişti / Ne Üretildi?:** Satır 659'daki `assert_contains "$advisory_msg" "~/.gemini/config/plugins"` çağrısı `assert_contains "$advisory_msg" '~''/.gemini/config/plugins'` biçimine dönüştürüldü (`SC2088`).
+- **Neden Değişti / Neden Üretildi?:** `README.md` ve `harness-doctor.sh` çıktı mesajında literal `~/.gemini/config/plugins` metnini arayan testin `shellcheck -S warning` altında `SC2088` uyarısı üretmesini temizlemek için güncellendi.
+
+---
+
+## 4. Kritik İş Mantığı, Kenar Durumlar (Edge Cases) ve Hata Yönetimi
+
+| Senaryo / Kenar Durum | Sistemin Davranışı ve Korunan Kural (*Invariant*) | Üretilen Hata / Yanıt Sözleşmesi |
+| :--- | :--- | :--- |
+| **`set -euo pipefail` altında sıfır değerli sayaç (`total=0`, `i=0`)** | `((var++))` yerine `var=$((var + 1))` kullanılır; aritmetik atama her zaman çıkış kodu `0` verir. | Bash 3.2 ve Bash 4.1+/5.x üzerinde erken `exit 1` oluşmaz |
+| **Tam sınır uzunlukta `AF_UNIX` socket yolu (`104` Darwin / `108` Linux)** | `validate_and_prepare_socket_dir()` `sock_bytes >= limit` ile NUL baytını hesaba katar; `103` (Darwin) ve `107` (Linux) geçer, `104`/`108` reddedilir. | `ValueError("AF_UNIX socket path exceeds <platform> <limit>-byte sun_path limit ...")` |
+| **Geçersiz / boş `HARNESS_PERF_BUDGET_MS`** | `_resolve_perf_budget_ms()` `case "$budget_ms"` ile `''|*[!0-9]*` durumlarını yakalar ve güvenli varsayılan `2000` değerine düşer. | Tamsayı karşılaştırması (`-ge`) sözdizimi hatası vermez |
+| **`root` (`id -u == 0`) konteyner çalıştırması** | `test-sidecar-daemon.sh` ve `test-stamp-and-common.sh` içindeki yürütülebilirlik/izin reddi kontrolleri açık `SKIP` mesajı yazarak atlanır. | `SKIP: root (uid 0) bypasses non-executable file mode check` (`stderr`) |
+| **macOS Bash 3.2 üzerinde sıralama (`mapfile` yokluğu)** | `run-all.sh` ve `test-helpers.sh` `while IFS= read -r` process substitution döngüsü kullanır. | `SC2207` uyarısı sıfırlanır ve Bash 3.2'de hatasız çalışır |
+
+---
+
+## 5. Somut Doğrulama Kanıtları
+
+### Test Senaryoları ve Kanıtlanan Davranışlar
+
+| Test Dosyası / Senaryo | Kanıtladığı İş Kuralı veya Mimari Sınır | Sonuç |
+| :--- | :--- | :--- |
+| `tests/test-manifest.sh` (`test_master_runner_exit_codes_and_bash4_arithmetic`) | Sahte geçen/kalan suite'lerle `run-all.sh` çıkış kodlarını (`0` / `1`) ve repo genelinde `((var++))` yokluğunu kanıtlar (`11/11`). | `PASS` |
+| `tests/test-manifest.sh` (`test_github_actions_ci_workflow_contract`) | `.github/workflows/test.yml` matris (`macos-latest`/`ubuntu-latest`), `HARNESS_PERF_BUDGET_MS`, katı `shellcheck` ve `harness-doctor.sh` yokluğu sözleşmesini kanıtlar. | `PASS` |
+| `tests/test-sidecar-daemon.sh` | Darwin (`104`) / Linux (`108`) tam sınır `sun_path` `ValueError` korumasını, `HARNESS_PERF_BUDGET_MS` yedeklemesini ve sahte `id=0` `SKIP` dalını kanıtlar (`19/19`). | `PASS` |
+| `tests/test-stamp-and-common.sh` | `root` izin kontrolü korumasını ve `SC2034` temizliği sonrası damga/ortak kanca davranışlarını kanıtlar (`18/18`). | `PASS` |
+| `tests/test-plugin-bundle.sh` | `.github/workflows/test.yml` sonrası `54` çekirdek eklenti dosyası kilidini ve `SC2088` düzeltmesini kanıtlar (`3/3`). | `PASS` |
+| `tests/test-utilities.sh` | `SC2088` düzeltmesi sonrası `harness-doctor` ve `run-quiet` sözleşmelerini kanıtlar (`11/11`). | `PASS` |
+| `tests/test-command-hooks.sh`, `tests/test-edit-and-session-hooks.sh`, `tests/test-rules-and-agents.sh`, `tests/test-subagent-and-stop-hooks.sh` | Tüm mevcut kanca, kural ve alt-ajan sözleşmelerinde sıfır regresyon olduğunu kanıtlar (`14/14`, `14/14`, `3/3`, `17/17`). | `PASS` |
+
+### Çalıştırılan Komutlar ve Çıktı Özetleri
+- **Statik Analiz (`shellcheck`):**
+  - Komut: `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh`
+  - Gerçek Çıktı Özeti: `exit 0` (`SHELLCHECK_OK` — 0 uyarı, 0 hata).
+- **Tam Depo Test Koşusu (macOS `/bin/bash` `3.2.57`):**
+  - Komut: `./scripts/run-quiet.sh faz1-full-suite -- /bin/bash tests/run-all.sh`
+  - Gerçek Çıktı Özeti: `✅ PASS [faz1-full-suite] (süre: 458.3s, warnings: 0 — log: .harness/logs/last.log)` — **Overall Result: `9 passed, 0 failed, 9 total`** (toplam **110/110** test).
+
+---
+
+## 6. Kapsam Dışı (`docs/parking-lot.md`) ve Operasyonel Notlar
+
+- **Kapsam Dışı Bırakılanlar (`docs/parking-lot.md`):** Yok (`docs/parking-lot.md` dosyası mevcut değil; Faz 2–6 işleri ayrı faz spesifikasyonları altında yürütülmektedir).
+- **Operasyonel ve Dağıtım Notları:**
+  - `.github/workflows/test.yml` eklendiği için Ubuntu üzerinde çalışacak CI koşucularının `jq` ve `shellcheck` paketlerini kurması iş akışı adımlarına dahil edilmiştir.
+  - Yavaş paylaşımlı CI makineleri için `HARNESS_PERF_BUDGET_MS` ortam değişkeni CI iş akışında `"5000"` olarak ayarlanırken yerel varsayılan değer `2000` ms olarak korunmuştur.
+
+---
+
+## Teknik Terimler Sözlüğü
+
+| Terim | Açıklama |
+| :--- | :--- |
+| **`set -euo pipefail`** | Bash betiklerinde herhangi bir komut sıfır dışı döndüğünde, tanımsız değişken okunduğunda veya pipe hatası oluştuğunda yürütmeyi durduran katı güvenlik modu. |
+| **Bash 3.2 Quirk** | macOS `/bin/bash` `3.2.57` sürümünün değeri `0` olan `((var++))` ifadesinde `set -e` tetiklemeyip Bash 4.1+ sürümlerinin `exit 1` ile sonlanması uyumsuzluğu. |
+| **Meta-Test** | Doğrudan üretim kodunu değil, `tests/run-all.sh` test çalıştırıcısının kendi çıkış kodu ve sayım davranışını doğrulayan test. |
+| **ShellCheck (`SC2207`, `SC2088`, `SC2034`)** | Kabuk betiklerindeki dizi bölme, tırnak içinde tilde açılımı ve kullanılmayan değişken hatalarını yakalayan statik analiz aracı. |
+| **`sun_path`** | `AF_UNIX` socket adres yapısında dosya yolunu tutan sabit boyutlu alan (NUL sonlandırıcı dahil Darwin üzerinde `104`, Linux üzerinde `108` bayt). |
+| **Core Bundle Count** | `tests/test-plugin-bundle.sh` tarafından korunan ve `docs/superpowers/`, `docs/walkthroughs/`, `docs/canon/`, `docs/parking-lot.md` dışındaki izlenen çekirdek eklenti dosyalarının toplam sayısı (`53` -> `54`). |
+| **Walkthrough** | Bir PR'ın mimari kararlarını, diff içindeki tüm dosyaların *Ne*/*Neden* analizlerini ve somut doğrulama kanıtlarını sunan mühendislik rehberi. |
