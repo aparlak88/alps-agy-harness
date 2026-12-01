@@ -36,7 +36,8 @@ import harness_core  # noqa: E402
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 LOG_MAX_BYTES = 1024 * 1024
-MACOS_UNIX_PATH_MAX = 103
+UNIX_PATH_MAX_DARWIN = 104
+UNIX_PATH_MAX_LINUX = 108
 
 
 class DaemonLogger:
@@ -136,9 +137,10 @@ def enrich_startup_path() -> None:
 def validate_and_prepare_socket_dir(sock_path: Path) -> None:
     """Validate socket path length, real-dir status, UID ownership, and 0700 mode."""
     sock_bytes = len(str(sock_path).encode("utf-8"))
-    if sys.platform == "darwin" and sock_bytes > MACOS_UNIX_PATH_MAX:
+    limit = UNIX_PATH_MAX_DARWIN if sys.platform == "darwin" else UNIX_PATH_MAX_LINUX
+    if sock_bytes >= limit:
         raise ValueError(
-            f"AF_UNIX socket path exceeds macOS {MACOS_UNIX_PATH_MAX}-byte sun_path limit ({sock_bytes} bytes): {sock_path}"
+            f"AF_UNIX socket path exceeds {sys.platform} {limit}-byte sun_path limit ({sock_bytes} bytes): {sock_path}"
         )
 
     sock_dir = sock_path.parent
