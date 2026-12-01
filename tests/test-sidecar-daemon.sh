@@ -344,17 +344,39 @@ PYEOF
     return 1
   fi
 
-  # Verify call-site wiring for perf budget and shared root skip guard across test suites
-  grep -Fq '_assert_perf_budget_ms "$t_ms" 500 "post-command-hooks" || return 1' "$REPO_ROOT/tests/test-sidecar-daemon.sh" || {
-    echo "Missing _assert_perf_budget_ms 500 call site in test-sidecar-daemon.sh" >&2; return 1;
-  }
-  grep -Fq '_assert_perf_budget_ms "$t_ms" 2000 "session-start with daemon auto-start (possible FD pipe block)" || return 1' "$REPO_ROOT/tests/test-sidecar-daemon.sh" || {
-    echo "Missing _assert_perf_budget_ms 2000 call site in test-sidecar-daemon.sh" >&2; return 1;
-  }
-  assert_eq "1" "$(grep -cE '^[[:space:]]*if _should_skip_nonexec_mode_for_root;' "$REPO_ROOT/tests/test-sidecar-daemon.sh")" "test-sidecar-daemon.sh must guard 1 non-exec test via _should_skip_nonexec_mode_for_root"
-  assert_eq "2" "$(grep -cE '^[[:space:]]*if _should_skip_nonexec_mode_for_root;' "$REPO_ROOT/tests/test-stamp-and-common.sh")" "test-stamp-and-common.sh must guard 2 non-exec tests via _should_skip_nonexec_mode_for_root"
+  # Verify call-site wiring for perf budget and shared root skip guard across test suites (anchored to prevent self-match)
+  assert_eq "1" "$(grep -cE '^[[:space:]]+_assert_perf_budget_ms "\$t_ms" 500 "post-command-hooks" \|\| return 1$' "$REPO_ROOT/tests/test-sidecar-daemon.sh")" \
+    "test-sidecar-daemon.sh must call _assert_perf_budget_ms 500 at post-command-hooks site"
+  assert_eq "1" "$(grep -cE '^[[:space:]]+_assert_perf_budget_ms "\$t_ms" 2000 "session-start with daemon auto-start \(possible FD pipe block\)" \|\| return 1$' "$REPO_ROOT/tests/test-sidecar-daemon.sh")" \
+    "test-sidecar-daemon.sh must call _assert_perf_budget_ms 2000 at session-start site"
+  assert_eq "0" "$(grep -cE '^[[:space:]]+if \[ "\$t_ms" -ge ' "$REPO_ROOT/tests/test-sidecar-daemon.sh" || true)" \
+    "test-sidecar-daemon.sh must not regress to inline t_ms -ge threshold checks"
   assert_eq "0" "$(grep -cE '\$\(id -u\)[[:space:]]*-eq[[:space:]]*0' "$REPO_ROOT/tests/test-sidecar-daemon.sh" || true)" "test-sidecar-daemon.sh must not duplicate inline id -u == 0 guards"
   assert_eq "0" "$(grep -cE '\$\(id -u\)[[:space:]]*-eq[[:space:]]*0' "$REPO_ROOT/tests/test-stamp-and-common.sh" || true)" "test-stamp-and-common.sh must not duplicate inline id -u == 0 guards"
+
+  python3 - "$REPO_ROOT/tests/test-sidecar-daemon.sh" "$REPO_ROOT/tests/test-stamp-and-common.sh" << 'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+expectations = [
+    (Path(sys.argv[1]), 1, ("chmod 0644", "graphify")),
+    (Path(sys.argv[2]), 2, ("chmod 0644", "impeccable")),
+]
+for path, expected_count, markers in expectations:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    found = 0
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s*if _should_skip_nonexec_mode_for_root;\s*then\s*$", line):
+            found += 1
+            then_line = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+            else_line = lines[idx + 2].strip() if idx + 2 < len(lines) else ""
+            assert then_line == ":", f"{path}:{idx+2} expected ':' pass-through in root-skip then branch, got {then_line!r}"
+            assert else_line == "else", f"{path}:{idx+3} expected 'else' branch, got {else_line!r}"
+            else_block = "\n".join(lines[idx + 3 : idx + 22])
+            assert any(m in else_block for m in markers), f"{path}:{idx+4} else branch missing non-exec check markers {markers}"
+    assert found == expected_count, f"{path}: expected {expected_count} _should_skip_nonexec_mode_for_root guards, found {found}"
+PYEOF
 
   local fake_id_dir skip_out skip_rc=0 nonroot_dir nonroot_out nonroot_rc=0
   fake_id_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-fakeid.XXXXXX")

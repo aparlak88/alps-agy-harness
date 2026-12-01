@@ -232,14 +232,27 @@ text = Path(sys.argv[1]).read_text(encoding="utf-8")
 lines = text.splitlines()
 
 assert "harness-doctor.sh" not in text, "CI workflow must NOT run harness-doctor.sh until Faz 4 tiering"
+assert "self-hosted" not in text, "CI workflow must NOT route PR jobs to self-hosted runners"
 assert not re.search(r"continue-on-error:\s*true", text), "CI workflow must not set continue-on-error: true"
-assert re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", text), "CI workflow must declare least-privilege top-level 'permissions: contents: read'"
+
+# Exact top-level permissions allowlist (must equal {'contents': 'read'} and nowhere inside jobs)
+perm_match = re.search(r"(?m)^permissions:\s*\n((?:  [a-zA-Z0-9_-]+:[^\n]*\n?)+)", text)
+assert perm_match, "CI workflow must declare top-level 'permissions:' block"
+perm_entries = [ln.strip() for ln in perm_match.group(1).splitlines() if ln.strip()]
+assert perm_entries == ["contents: read"], f"CI top-level permissions must be strictly ['contents: read'], got {perm_entries}"
+
+sha_pin_re = re.compile(r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+@[0-9a-f]{40}(\s+#.*)?$")
+all_uses = re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*(.+)$", text)
+assert len(all_uses) >= 2, f"Expected >=2 uses entries, got {all_uses}"
+for u in all_uses:
+    assert sha_pin_re.match(u.strip()), f"Workflow uses unpinned action reference: {u}"
+
 assert len(re.findall(r"(?m)^\s+persist-credentials:\s*false\s*$", text)) == 2, "Both checkout steps must set 'persist-credentials: false'"
 
 on_match = re.search(r"(?m)^on:\s*\[([^\]]+)\]", text)
 assert on_match, "CI workflow must declare top-level 'on: [...]'"
 triggers = [t.strip() for t in on_match.group(1).split(",")]
-assert "push" in triggers and "pull_request" in triggers, f"Expected push and pull_request triggers, got {triggers}"
+assert set(triggers) == {"push", "pull_request"}, f"Expected exact triggers {{'push', 'pull_request'}}, got {triggers}"
 
 # Parse top-level jobs under 'jobs:'
 jobs: dict[str, list[str]] = {}
@@ -259,7 +272,11 @@ for line in lines:
         elif cur_job:
             jobs[cur_job].append(line)
 
-assert "lint" in jobs and "test" in jobs, f"Expected 'lint' and 'test' jobs, got {list(jobs.keys())}"
+assert set(jobs.keys()) == {"lint", "test"}, f"Expected exact job set {{'lint', 'test'}}, got {set(jobs.keys())}"
+for jname, jlines in jobs.items():
+    jbody = "\n".join(jlines)
+    assert not re.search(r"(?m)^\s+permissions:", jbody), f"Job '{jname}' must not override top-level permissions"
+    assert re.search(r"(?m)^    timeout-minutes:\s*\d+\s*$", jbody), f"Job '{jname}' must declare explicit timeout-minutes"
 
 def parse_steps(job_lines: list[str]) -> list[dict[str, str]]:
     steps: list[dict[str, str]] = []
