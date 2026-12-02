@@ -2211,15 +2211,19 @@ PYEOF
 
 test_faz2_bypass_and_virtual_branch_daemon_parity() {
   trap _td_cleanup EXIT INT TERM
-  local bare_remote repo sock_dir data_dir sock_path dpid
+  local parent_dir bare_remote repo other_repo sock_dir data_dir sock_path dpid
+  parent_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-f2-ws.XXXXXX")
   bare_remote=$(mktemp -d "${TMPDIR:-/tmp}/hd-f2-bare.XXXXXX")
   sock_dir=$(mktemp -d "/tmp/hd-f2.XXXXXX")
   data_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-f2d.XXXXXX")
-  _TD_DIRS+=("$bare_remote" "$sock_dir" "$data_dir")
+  _TD_DIRS+=("$parent_dir" "$bare_remote" "$sock_dir" "$data_dir")
   sock_path="$sock_dir/d.sock"
 
   git init --bare --quiet "$bare_remote"
-  repo=$(make_temp_repo)
+  repo="$parent_dir/repo"
+  git init --quiet -b main "$repo" 2>/dev/null || (git init --quiet "$repo" && git -C "$repo" checkout -b main --quiet)
+  git -C "$repo" config user.name "Harness Test"
+  git -C "$repo" config user.email "harness@test.local"
   echo "init" > "$repo/README.md"
   git -C "$repo" add README.md
   git -C "$repo" commit -m "chore: init" --quiet
@@ -2230,6 +2234,12 @@ test_faz2_bypass_and_virtual_branch_daemon_parity() {
   git -C "$repo" add feat.txt
   git -C "$repo" commit -m "feat: x" --quiet
 
+  other_repo="$parent_dir/other-repo"
+  git clone --quiet "$bare_remote" "$other_repo"
+  git -C "$other_repo" config user.name "Harness Test"
+  git -C "$other_repo" config user.email "harness@test.local"
+  git -C "$other_repo" checkout -B main origin/main --quiet
+
   HARNESS_DAEMON_SOCK="$sock_path" \
   HARNESS_DAEMON_DATA_DIR="$data_dir" \
   HARNESS_SKIP_SHELL_PATH_SYNC="1" \
@@ -2238,6 +2248,11 @@ test_faz2_bypass_and_virtual_branch_daemon_parity() {
   dpid=$!
   _TD_PIDS+=("$dpid")
   _wait_for_socket_health "$sock_path" 50 || { echo "Daemon did not start" >&2; return 1; }
+
+  # Prove daemon actually serves requests (activeWorkspaces rises from 0 to >= 1)
+  local pre_ws post_ws
+  pre_ws=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health" | jq -r '.activeWorkspaces')
+  assert_eq "0" "$pre_ws" "Daemon must start with 0 registered workspaces before parity checks"
 
   local cmd payload on_out off_out
   for cmd in \
@@ -2248,10 +2263,12 @@ test_faz2_bypass_and_virtual_branch_daemon_parity() {
     "bash -c -- 'gh pr create --fill'" \
     "bash -O extglob -c 'gh pr create --fill'" \
     "git -c core.hooksPath=/tmp/empty commit -m x" \
+    "git config alias.p '!gh pr create'" \
     "gh api repos/o/r/pulls -X POST -f head=feat/x -f base=main" \
     "curl -X POST https://api.github.com/repos/o/r/pulls" \
     "git checkout main && git merge feat/x" \
-    "git checkout -t origin/main && git merge feat/x"
+    "git checkout -t origin/main && git merge feat/x" \
+    "pushd ../other-repo && git push"
   do
     payload=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" \
       '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}')
@@ -2262,12 +2279,46 @@ test_faz2_bypass_and_virtual_branch_daemon_parity() {
     assert_eq "$off_out" "$on_out" "Daemon and cold fallback JSON must match for: $cmd"
   done
 
-  payload=$(jq -nc --arg ws "$repo" --arg cmd "bash -c 'git status'" \
+  post_ws=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health" | jq -r '.activeWorkspaces')
+  [ "$post_ws" -ge 1 ] || { echo "Expected daemon activeWorkspaces >= 1 after live handling (got $post_ws)" >&2; return 1; }
+
+  # Daemon vs fallback parity for -ec merge on main (other_repo)
+  payload=$(jq -nc --arg ws "$other_repo" --arg cmd "/bin/bash -ec 'git merge feat/x'" \
     '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}')
   on_out=$(printf '%s' "$payload" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD" | jq -c .)
   off_out=$(printf '%s' "$payload" | HARNESS_DISABLE_DAEMON=1 "$PRE_COMMAND_GUARD" | jq -c .)
-  assert_json_field "$on_out" ".decision" "allow" "Daemon must allow benign bash -c 'git status'"
-  assert_eq "$off_out" "$on_out" "Daemon and cold fallback JSON must match for benign bash -c 'git status'"
+  assert_json_field "$on_out" ".decision" "deny" "Daemon must deny /bin/bash -ec merge on main"
+  assert_eq "$off_out" "$on_out" "Daemon and cold fallback JSON must match for -ec merge"
+
+  # Allow-side parity cases (virtual branch file checkout, pushd+popd, feature switch, read-only API)
+  for cmd in \
+    "bash -c 'git status'" \
+    "git checkout -- README.md && git push origin HEAD:feat/x" \
+    "pushd ../other-repo && popd && git push origin HEAD:feat/x" \
+    "git switch -c feat/ok && git push origin HEAD:feat/ok" \
+    "gh api repos/o/r/pulls" \
+    "curl https://api.github.com/zen"
+  do
+    payload=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" \
+      '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}')
+    on_out=$(printf '%s' "$payload" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD" | jq -c .)
+    off_out=$(printf '%s' "$payload" | HARNESS_DISABLE_DAEMON=1 "$PRE_COMMAND_GUARD" | jq -c .)
+    assert_json_field "$on_out" ".decision" "allow" "Daemon must allow benign command: $cmd"
+    assert_eq "$off_out" "$on_out" "Daemon and cold fallback JSON must match for allow command: $cmd"
+  done
+
+  # Session-start through daemon installs reference-transaction hook & swallows OSError gracefully on read-only hooks dir
+  local ss_script="$REPO_ROOT/scripts/hooks/session-start.sh"
+  jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | HARNESS_DAEMON_SOCK="$sock_path" "$ss_script" >/dev/null
+  [ -x "$repo/.git/hooks/reference-transaction" ] || { echo "Daemon session-start must install reference-transaction hook" >&2; return 1; }
+
+  if ! _should_skip_nonexec_mode_for_root; then
+    local ro_repo
+    ro_repo=$(make_temp_repo)
+    chmod 0555 "$ro_repo/.git/hooks"
+    jq -nc --arg ws "$ro_repo" '{workspacePaths: [$ws]}' | HARNESS_DAEMON_SOCK="$sock_path" "$ss_script" >/dev/null
+    chmod 0755 "$ro_repo/.git/hooks"
+  fi
 }
 
 run_tests "$@"

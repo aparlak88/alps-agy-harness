@@ -1757,6 +1757,15 @@ def _detect_direct_shell_bypass(raw_seg: str, tokens: list[str], delim: str = ""
                 return f"Blocked 'xargs' targeting restricted command '{target_base}'."
 
     if cmd_base == "git":
+        for wtok, _, wlhs_quoted, _ in _scan_words_with_expansion(raw_seg):
+            if wtok == "--":
+                break
+            if not wlhs_quoted and "=" in wtok:
+                ekey = wtok.split("=", 1)[0].strip()
+                if ekey in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT") or ekey.startswith("GIT_CONFIG_KEY_"):
+                    return f"Blocked '{ekey}' GIT_CONFIG environment config override on git invocation."
+            elif os.path.basename(wtok) == "git":
+                break
         i = 1
         n = len(tokens)
         subcmd = ""
@@ -1839,8 +1848,10 @@ def _detect_direct_shell_bypass(raw_seg: str, tokens: list[str], delim: str = ""
                 j += 1
             if not has_read_flag and pos_args:
                 cfg_key = pos_args[0].split("=", 1)[0].strip().lower()
-                if cfg_key == "core.hookspath" and (has_write_flag or len(pos_args) >= 2 or "=" in pos_args[0]):
-                    return "Blocked 'git config' modifying or unsetting core.hooksPath."
+                if (cfg_key == "core.hookspath" or cfg_key.startswith(("core.hookspath.", "alias."))) and (
+                    has_write_flag or len(pos_args) >= 2 or "=" in pos_args[0]
+                ):
+                    return "Blocked 'git config' modifying or unsetting core.hooksPath or alias.*."
 
     if cmd_base == "gh" and len(tokens) >= 2 and tokens[1] == "api":
         method: Optional[str] = None
@@ -7887,16 +7898,45 @@ def run_doctor_checks(
                         "Fix: run scripts/hooks/session-start.sh to install reference-transaction hook",
                     )
                 else:
+                    try:
+                        is_exec = bool(ref_tx.stat().st_mode & 0o111)
+                    except OSError:
+                        is_exec = False
                     hook_text = ref_tx.read_text(encoding="utf-8", errors="replace")
-                    if REFERENCE_TRANSACTION_START_MARKER in hook_text and _REFERENCE_TRANSACTION_USER_CHAIN_MARKER in hook_text:
+                    if not is_exec:
                         add_check(
                             "git_hooks",
                             "workspace",
-                            "INFO",
-                            "Git reference-transaction hook active (chained with existing user hook)",
+                            "WARN",
+                            "Git reference-transaction hook is not executable",
+                            "Fix: chmod +x or run scripts/hooks/session-start.sh",
                         )
                     elif REFERENCE_TRANSACTION_START_MARKER in hook_text:
-                        add_check("git_hooks", "workspace", "OK", "Git reference-transaction hook installed")
+                        expected_block = _build_reference_transaction_harness_block()
+                        has_current_block = False
+                        if REFERENCE_TRANSACTION_END_MARKER in hook_text:
+                            s_idx = hook_text.index(REFERENCE_TRANSACTION_START_MARKER)
+                            e_idx = hook_text.index(REFERENCE_TRANSACTION_END_MARKER, s_idx) + len(
+                                REFERENCE_TRANSACTION_END_MARKER
+                            )
+                            has_current_block = hook_text[s_idx:e_idx] == expected_block
+                        if not has_current_block:
+                            add_check(
+                                "git_hooks",
+                                "workspace",
+                                "WARN",
+                                "Git reference-transaction hook is outdated",
+                                "Fix: run scripts/hooks/session-start.sh to update reference-transaction hook",
+                            )
+                        elif _REFERENCE_TRANSACTION_USER_CHAIN_MARKER in hook_text:
+                            add_check(
+                                "git_hooks",
+                                "workspace",
+                                "INFO",
+                                "Git reference-transaction hook active (chained with existing user hook)",
+                            )
+                        else:
+                            add_check("git_hooks", "workspace", "OK", "Git reference-transaction hook installed")
                     else:
                         add_check(
                             "git_hooks",
