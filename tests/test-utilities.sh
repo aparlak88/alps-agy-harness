@@ -1082,6 +1082,25 @@ EOF
   assert_contains "$(printf '%s' "$warn_sym_json" | jq -r '.checks[] | select(.name=="git_hooks") | .message')" "symlink"
   rm -f "$tmp_repo/.git/hooks/reference-transaction"
 
+  # 5c. Symlinked .git/hooks directory -> WARN, healthy: true
+  local sym_hooks_dir="$tmp_repo/../sym-hooks-dir"
+  echo "$sym_hooks_dir" >> "$_HARNESS_TEMP_TRACKER"
+  mkdir -p "$sym_hooks_dir"
+  rm -rf "$tmp_repo/.git/hooks"
+  ln -s "$sym_hooks_dir" "$tmp_repo/.git/hooks"
+  local warn_symdir_json rc_symdir=0
+  warn_symdir_json=$(TYPESAFE_API_KEY="test_key" \
+                     HARNESS_CONFIG_DIR="$mock_cfg" \
+                     HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                     PATH="$mock_bin_dir:$PATH" \
+                     "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json) || rc_symdir=$?
+  assert_eq "0" "$rc_symdir" "Doctor must exit 0 with WARN on symlinked .git/hooks dir"
+  assert_json_field "$warn_symdir_json" ".healthy" "true"
+  assert_json_field "$warn_symdir_json" '.checks[] | select(.name=="git_hooks") | .status' "WARN"
+  assert_contains "$(printf '%s' "$warn_symdir_json" | jq -r '.checks[] | select(.name=="git_hooks") | .message')" "symlink"
+  rm -f "$tmp_repo/.git/hooks"
+  mkdir -p "$tmp_repo/.git/hooks"
+
   # 6. Non-git directory -> INFO, healthy: true
   local non_git_dir non_git_json rc_ng=0
   non_git_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-doc-nongit.XXXXXX")

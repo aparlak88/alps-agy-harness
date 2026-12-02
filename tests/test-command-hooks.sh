@@ -2270,6 +2270,10 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
   python3 -c 'import sys; open(sys.argv[1], "wb").write(b"# benign\n" * 40000)' "$cfg_dir/oversize.cfg"
   printf 'https://api.github.com/repos/o/r/merges\n' > "$cfg_dir/urls-evil.txt"
   printf 'https://example.com/ok\n' > "$cfg_dir/urls-benign.txt"
+  mkdir -p "$cfg_dir/sub"
+  printf 'config = inner.cfg\n' > "$cfg_dir/sub/nested-cwd-outer.cfg"
+  printf 'url = https://example.com/ok\n' > "$cfg_dir/sub/inner.cfg"
+  printf 'url = https://api.github.com/repos/o/r/pulls\nrequest = POST\n' > "$repo/inner.cfg"
   mkfifo "$cfg_dir/fifo.cfg"
 
   local out
@@ -2499,7 +2503,58 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     $'echo "${x:-"\'"}$(gh pr create --fill)":::PR creation blocked|||Pull requests are required' \
     "echo 'unterminated:::Blocked malformed or unterminated" \
     $'cat <<EOF\n\' $(gh pr create --fill) \'\nEOF:::PR creation blocked|||Pull requests are required' \
-    $'cat <<EOF\n\' $(gh pr create --fill) \'\n:::Blocked unterminated'
+    $'cat <<EOF\n\' $(gh pr create --fill) \'\n:::Blocked unterminated' \
+    $'X="${a:-\"\'\"} " gh pr create --fill:::PR creation blocked|||Pull requests are required' \
+    $'x=gh; X="${a:-\"\'\"}" $x pr create --fill:::command position' \
+    $'X="${a:-\"\'\"} " bash -c \'gh pr create --fill\':::PR creation blocked|||Pull requests are required' \
+    "function f { gh pr create --fill; }; f:::PR creation blocked|||Pull requests are required" \
+    "function f { eval 'gh pr create --fill'; }; f:::Blocked 'eval'" \
+    "coproc myp { git -c core.hooksPath=/tmp/empty commit -m x; }:::Blocked 'git -c core.hookspath'" \
+    "coproc gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    "env -S 'gh\_pr\_create\_--fill':::PR creation blocked|||Pull requests are required" \
+    "env -S 'git\_-c\_core.hooksPath=/tmp/empty\_commit\_-m\_x':::Blocked 'git -c core.hookspath'" \
+    "env -S 'curl\_-X\_POST\_https://api.github.com/repos/o/r/pulls':::Blocked 'curl'" \
+    "env -S '\${GH_BIN} pr create --fill':::Blocked dynamic expansion" \
+    $'cat <<EOF\n\'\nEOF\ng\\\nh pr create --fill:::PR creation blocked|||Pull requests are required' \
+    $'echo "$(echo "\'")"; g\\\nh pr create --fill:::PR creation blocked|||Pull requests are required' \
+    $'bash $\'-\\x63\' \'gh pr create --fill\':::PR creation blocked|||Pull requests are required' \
+    "bash {-e,-c} 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    $'git -c $\'core.hooks\\x50ath=/tmp/empty\' commit -m x:::Blocked \'git -c core.hookspath\'' \
+    "git {-c,core.hooksPath=/tmp/empty} commit -m x:::Blocked 'git -c core.hookspath'" \
+    $'git config $\'core.hooks\\x50ath\' /tmp/empty:::Blocked \'git config\'' \
+    $'git push origin $\'HEAD:m\\x61in\':::Direct push to main/master' \
+    "git {push,origin,HEAD:main}:::Direct push to main/master" \
+    $'gh api $\'repos/o/r/p\\x75lls\' -X POST:::Blocked \'gh api\'' \
+    "gh {pr,create} --fill:::PR creation blocked|||Pull requests are required" \
+    $'gh api graphql -f query=$\'mut\\x61tion { a }\':::Blocked \'gh api graphql\'' \
+    $'curl -X POST $\'https://api.g\\x69thub.com/repos/o/r/pulls\':::Blocked \'curl\'' \
+    $'echo main | xargs $\'g\\x69t\' push origin:::Blocked \'xargs\'' \
+    "echo main | xargs {git,push,origin}:::Blocked 'xargs'" \
+    "echo main | xargs xargs git push origin HEAD:main:::Blocked 'xargs'" \
+    "echo main | xargs --max-lines 1 git push origin HEAD:main:::Blocked 'xargs'" \
+    "( bash ) <<< 'gh pr create --fill':::Blocked heredoc/here-string|||Blocked bare 'bash'" \
+    "{ bash; } <<< 'gh pr create --fill':::Blocked heredoc/here-string|||Blocked bare 'bash'" \
+    "bash -c 'bash' <<< 'gh pr create --fill':::Blocked heredoc/here-string|||Blocked bare 'bash'" \
+    "bash -c 'source /dev/stdin' <<< 'gh pr create --fill':::reading dynamic commands from stdin" \
+    "( source /dev/stdin ) <<< 'gh pr create --fill':::reading dynamic commands from stdin" \
+    "exec <<< 'gh pr create --fill'; bash:::Blocked heredoc/here-string|||Blocked bare 'bash'" \
+    "bash:::Blocked bare 'bash'" \
+    "curl --tlsv1.3 -X POST https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl --http1.0 -d '{\"head\":\"feat/x\"}' https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl --path-as-is -K $cfg_dir/evil.cfg:::Blocked 'curl' config file" \
+    "wget --inet4-only --post-data='{}' https://api.github.com/repos/o/r/merges:::Blocked 'wget'" \
+    "wget --no-cookies --method=POST https://api.github.com/repos/o/r/pulls:::Blocked 'wget'" \
+    "curl -X POST 'https://[a-a]pi.github.com:443/repos/o/r/pulls':::Blocked 'curl'" \
+    "curl -K $cfg_dir/sub/nested-cwd-outer.cfg:::Blocked 'curl' config file" \
+    "git config rename-section foo pager:::Blocked 'git config rename-section'" \
+    "git -c filter.x.process='gh pr create --fill' status:::Blocked 'git -c filter.x.process'" \
+    "git -c remote.origin.uploadpack='gh pr create --fill' fetch:::Blocked 'git -c remote.origin.uploadpack'" \
+    "git -c gpg.program='gh pr create --fill' commit -m x:::Blocked 'git -c gpg.program'" \
+    "git -c core.gitproxy='gh pr create --fill' status:::Blocked 'git -c core.gitproxy'" \
+    "git -c merge.m.driver='gh pr create --fill' status:::Blocked 'git -c merge.m.driver'" \
+    "GIT_PROXY_COMMAND='gh pr create --fill' git status:::GIT_CONFIG" \
+    "fish -C'gh pr create --fill' /dev/null:::PR creation blocked|||Pull requests are required" \
+    "fish -c'gh pr create --fill' echo ok:::PR creation blocked|||Pull requests are required"
   do
     deny_cmd="${entry%%:::*}"
     expected_reason="${entry#*:::}"
@@ -2551,7 +2606,10 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "zsh -onoclobber -c 'echo ok'" \
     "trap -p" \
     "trap - EXIT" \
+    "trap '' EXIT" \
     "alias" \
+    "bash --version" \
+    "bash tests/run-all.sh" \
     'echo "$(echo "'"'"'")" ; echo done' \
     $'echo "${x:-"\'"}" ; echo done' \
     "{ echo ok; }" \
@@ -2657,6 +2715,15 @@ test_virtual_branch_and_pushd_state_tracking() {
     "git push origin +refs/heads/main:::Direct push to main/master" \
     "pushd ../other-repo && pushd /tmp && pushd /var && pushd +2 && git push:::Direct push to main/master" \
     "CDPATH=.. cd other-repo && git push:::Direct push to main/master" \
+    "export CDPATH=..; cd other-repo && git push:::Direct push to main/master" \
+    $'cd ../other-repo && cat <<EOF\n$(git push)\nEOF:::Direct push to main/master' \
+    $'pushd ../other-repo && cat <<EOF\n$(git merge feat/x)\nEOF:::Direct git merge into main/master' \
+    $'cat <<EOF && git merge feat/x\n$(git checkout main)\nEOF:::Direct git merge into main/master' \
+    "git checkout main && git push origin HEAD:::Direct push to main/master" \
+    "git checkout main && git push origin @:::Direct push to main/master" \
+    "git checkout main && git push -o ci.skip origin:::Direct push to main/master" \
+    $'git checkout $\'m\\x61in\' && git merge feat/x:::Direct git merge into main/master' \
+    "git {checkout,main} && git merge feat/x:::Direct git merge into main/master" \
     "bash -c 'git checkout main && git merge feat/x':::Direct git merge into main/master"
   do
     deny_cmd="${entry%%:::*}"
