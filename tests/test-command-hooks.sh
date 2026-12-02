@@ -2380,6 +2380,8 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
   printf 'url=api.github.c{o,o}m/repos/o/r/pulls\n' > "$cfg_dir/nospace-glob.cfg"
   printf 'url="https://api.g\\ithub.com/repos/o/r/pulls"\n' > "$cfg_dir/bslash-url.cfg"
   printf 'url="api.github.c\\{o,o\\}m/repos/o/r/pulls"\n' > "$cfg_dir/bslash-glob.cfg"
+  printf '# "\nurl="https://api.g\\ithub.com/repos/o/r/pulls"\n' > "$cfg_dir/bslash-comment-quote.cfg"
+  printf 'url="https://api.g\\ithub.com/repos/o/r/pulls\n' > "$cfg_dir/bslash-unclosed.cfg"
   mkfifo "$cfg_dir/fifo.cfg"
 
   local out
@@ -2897,7 +2899,17 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "dash -c '!((gh pr create --fill 2>&1))':::PR creation blocked" \
     "sh -c '((gh pr create --fill >/dev/null))':::PR creation blocked" \
     "curl -K $cfg_dir/bslash-url.cfg -X POST:::Blocked 'curl' config file" \
-    "curl -K $cfg_dir/bslash-glob.cfg -X POST:::Blocked 'curl' config file"
+    "curl -K $cfg_dir/bslash-glob.cfg -X POST:::Blocked 'curl' config file" \
+    'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; function f { ((s)); }; f'\'':::arithmetic evaluation' \
+    'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; function f {((s));}; f'\'':::arithmetic evaluation' \
+    'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; coproc myp ((s))'\'':::arithmetic evaluation' \
+    'zsh -c '\''s='\''"'\''a[$(id)]'\''"'\''; repeat 1 ((s))'\'':::arithmetic evaluation' \
+    'bash -O extglob -c '\''s='\''"'\''a[$(id)]'\''"'\''; >/tmp/@(1)((s))'\'':::arithmetic evaluation' \
+    "dash -c '((true >/dev/null;gh pr create --fill))':::PR creation blocked" \
+    "dash -c '((true >/dev/null|gh pr create --fill))':::PR creation blocked" \
+    "dash -c '((true >/dev/null&gh pr create --fill))':::PR creation blocked" \
+    "curl -K $cfg_dir/bslash-comment-quote.cfg -X POST:::Blocked 'curl' config file" \
+    "curl -K $cfg_dir/bslash-unclosed.cfg -X POST:::Blocked 'curl' config file"
   do
     deny_cmd="${entry%:::*}"
     expected_reason="${entry##*:::}"

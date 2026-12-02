@@ -1456,7 +1456,7 @@ def _advance_shell_expansion(s: str, i: int, in_double: bool) -> Optional[tuple[
 
 
 _ARITH_PREFIX_STRIP_RE = re.compile(
-    r"^(?:!+\s*|\{\s*|time\b(?:\s+(?:-[a-zA-Z]+|--))*\s*|coproc\b(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*|repeat\b\s+\S+\s*|(?:if|elif|while|until|then|else|do|for)\b\s*)+"
+    r"^(?:!+\s*|\{\s*|function\b\s+[^\s;|&(){}<>]+\s*(?:\(\s*\)\s*)?|time\b(?:\s+(?:-[a-zA-Z]+|--))*\s*|coproc\b(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*|repeat\b\s+\S+\s*|(?:if|elif|while|until|then|else|do|for)\b\s*)+"
 )
 
 
@@ -3960,11 +3960,18 @@ def _inspect_url_file(
             os.close(fd)
 
         found_readable = True
-        unescaped_text = re.sub(
-            r'"((?:[^"\\]|\\.)*)"',
-            lambda m: re.sub(r"\\(.)", r"\1", m.group(1)),
-            text,
-        )
+        unesc_lines: list[str] = []
+        for ln in text.splitlines():
+            if ln.lstrip().startswith("#"):
+                continue
+            unesc_lines.append(
+                re.sub(
+                    r"'[^']*'|\"((?:[^\"\\]|\\.)*)(?:\"|$)",
+                    lambda m: m.group(0) if m.group(1) is None else ('"' + re.sub(r"\\(.)", r"\1", m.group(1)) + '"'),
+                    ln,
+                )
+            )
+        unescaped_text = "\n".join(unesc_lines)
         for scan_text in (text, unescaped_text):
             low = scan_text.lower()
             if "api.github.com" in low or "github.com" in low:
@@ -5446,7 +5453,7 @@ def _expand_shell_c_segments(
         if (
             "$((" in raw_seg
             or _ARITH_PREFIX_STRIP_RE.sub("", _strip_unquoted_redirections(raw_seg).lstrip()).startswith("((")
-            or re.search(r"(?:^|[\s;|&({!])(?:for|if|elif|while|until|then|else|do|time|coproc)\b[^{;\n]*\(\(", raw_seg)
+            or re.search(r"(?:^|[\s;|&({!])(?:for|if|elif|while|until|then|else|do|time|coproc|function)\b[^\n;]*\(\(", raw_seg)
             or re.search(r"\[\[[^\]]+\s-(?:eq|ne|lt|le|gt|ge)\s", raw_seg)
             or re.search(r"\$\{[A-Za-z_][A-Za-z_0-9]*\[[^\]]+\]", raw_seg)
             or re.search(r"\$\{(?:[A-Za-z_][A-Za-z_0-9]*|[@*]|[0-9]+):(?![-=+?])[^}]+\}", raw_seg)
