@@ -390,6 +390,156 @@ def ensure_harness_git_exclude(workspace: Path) -> None:
             fh.write(f"{prefix}.harness/\n")
 
 
+REFERENCE_TRANSACTION_START_MARKER = "# >>> ALPS-AGY-HARNESS-REF-TX-START"
+REFERENCE_TRANSACTION_END_MARKER = "# <<< ALPS-AGY-HARNESS-REF-TX-END"
+_REFERENCE_TRANSACTION_USER_CHAIN_MARKER = "# ALPS-AGY-HARNESS-USER-CHAIN"
+
+
+def _build_reference_transaction_harness_block() -> str:
+    """Return the Bash 3.2-compatible harness block for Git's ``reference-transaction`` hook."""
+    return "\n".join(
+        [
+            REFERENCE_TRANSACTION_START_MARKER,
+            'if [ "${1:-}" = "prepared" ]; then',
+            '  if [ "${_HARNESS_REF_TX_BUFFERED:-0}" = "1" ]; then',
+            '    _harness_tx_lines="${_HARNESS_REF_TX_INPUT:-}"',
+            "  else",
+            '    _harness_tx_lines="$(cat)"',
+            "  fi",
+            '  if [ -n "$(git remote 2>/dev/null || true)" ]; then',
+            '    while IFS=\' \' read -r _harness_old_oid _harness_new_oid _harness_ref_name || [ -n "${_harness_ref_name:-}" ]; do',
+            '      [ -z "$_harness_ref_name" ] && continue',
+            '      case "$_harness_ref_name" in',
+            "        refs/heads/main|refs/heads/master)",
+            '          case "$_harness_new_oid" in',
+            "            0000000000000000000000000000000000000000|0000000000000000000000000000000000000000000000000000000000000000)",
+            "              ;;",
+            "            *)",
+            '              _harness_short="${_harness_ref_name#refs/heads/}"',
+            '              _harness_remote_oid="$(git rev-parse --verify --quiet "refs/remotes/origin/${_harness_short}" 2>/dev/null || git rev-parse --verify --quiet "${_harness_short}@{upstream}" 2>/dev/null || true)"',
+            '              if [ -n "$_harness_remote_oid" ] && [ "$_harness_new_oid" != "$_harness_remote_oid" ]; then',
+            '                echo "[alps-agy-harness] Blocked local update to protected branch \'$_harness_short\' (use a feature branch and Pull Request; fast-forward from origin/$_harness_short is allowed)." >&2',
+            "                exit 1",
+            "              fi",
+            "              ;;",
+            "          esac",
+            "          ;;",
+            "      esac",
+            '    done <<< "$_harness_tx_lines"',
+            "  fi",
+            "fi",
+            REFERENCE_TRANSACTION_END_MARKER,
+        ]
+    )
+
+
+def _write_hook_atomic(hook_path: Path, content: str) -> None:
+    """Atomically write ``hook_path`` with mode ``0755`` without creating ``.user`` backups."""
+    tmp_path = hook_path.parent / f".{hook_path.name}.tmp.{os.getpid()}"
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, hook_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def ensure_reference_transaction_hook(workspace: Path) -> str:
+    """Idempotently install or update the Git ``reference-transaction`` hook in the common hooks dir."""
+    if is_harness_ignored(workspace):
+        return "ignored"
+    res = _run_git(workspace, ["rev-parse", "--git-common-dir"])
+    if res.returncode != 0 or not res.stdout.strip():
+        return "not_git"
+    raw_common = res.stdout.strip()
+    common_dir = Path(raw_common) if os.path.isabs(raw_common) else (workspace / raw_common)
+    try:
+        common_dir = Path(os.path.realpath(str(common_dir)))
+    except OSError:
+        pass
+    if not common_dir.is_dir():
+        return "not_git"
+
+    hooks_dir = common_dir / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    hook_path = hooks_dir / "reference-transaction"
+    block = _build_reference_transaction_harness_block()
+
+    if hook_path.is_dir():
+        return "user_hook_preserved"
+
+    if not hook_path.exists():
+        _write_hook_atomic(hook_path, f"#!/usr/bin/env bash\n{block}\n")
+        return "installed"
+
+    existing = hook_path.read_text(encoding="utf-8", errors="replace")
+    if REFERENCE_TRANSACTION_START_MARKER in existing and REFERENCE_TRANSACTION_END_MARKER in existing:
+        start_idx = existing.index(REFERENCE_TRANSACTION_START_MARKER)
+        end_idx = existing.index(REFERENCE_TRANSACTION_END_MARKER, start_idx) + len(REFERENCE_TRANSACTION_END_MARKER)
+        if existing[start_idx:end_idx] == block:
+            try:
+                st_mode = hook_path.stat().st_mode
+                if not (st_mode & 0o100):
+                    os.chmod(hook_path, st_mode | 0o755)
+            except OSError:
+                pass
+            return "unchanged"
+        updated = existing[:start_idx] + block + existing[end_idx:]
+        if not updated.endswith("\n"):
+            updated += "\n"
+        _write_hook_atomic(hook_path, updated)
+        return "updated"
+
+    lines = existing.splitlines(keepends=True)
+    first_line = lines[0].strip() if lines else ""
+    is_posix_shell = True
+    body_lines = lines
+    if first_line.startswith("#!"):
+        shebang_parts = first_line[2:].strip().split()
+        if not shebang_parts:
+            is_posix_shell = False
+        else:
+            interp = os.path.basename(shebang_parts[0])
+            if interp == "env":
+                arg_idx = 1
+                while arg_idx < len(shebang_parts) and shebang_parts[arg_idx].startswith("-"):
+                    arg_idx += 1
+                interp = os.path.basename(shebang_parts[arg_idx]) if arg_idx < len(shebang_parts) else ""
+            is_posix_shell = interp in ("sh", "bash")
+        if is_posix_shell:
+            body_lines = lines[1:]
+
+    if not is_posix_shell:
+        return "user_hook_preserved"
+
+    user_body = "".join(body_lines).rstrip("\n")
+    if not user_body.strip():
+        user_body = ":"
+    chained_content = (
+        "#!/usr/bin/env bash\n"
+        f"{_REFERENCE_TRANSACTION_USER_CHAIN_MARKER}\n"
+        "_HARNESS_REF_TX_BUFFERED=1\n"
+        '_HARNESS_REF_TX_INPUT="$(cat)"\n'
+        "if (\n"
+        f"{user_body}\n"
+        ') <<< "$_HARNESS_REF_TX_INPUT"; then\n'
+        "  _harness_user_rc=0\n"
+        "else\n"
+        "  _harness_user_rc=$?\n"
+        "fi\n"
+        'if [ "$_harness_user_rc" -ne 0 ]; then\n'
+        '  exit "$_harness_user_rc"\n'
+        "fi\n"
+        f"{block}\n"
+    )
+    _write_hook_atomic(hook_path, chained_content)
+    return "chained"
+
+
 def get_branch_name(workspace: Path) -> str:
     """Return active symbolic branch name or ``HEAD`` when detached."""
     res = _run_git(workspace, ["symbolic-ref", "--quiet", "--short", "HEAD"])
@@ -7571,8 +7721,79 @@ def run_doctor_checks(
             add_check("git_exclude", "workspace", "OK", ".harness/ is git-ignored")
         else:
             add_check("git_exclude", "workspace", "WARN", ".harness/ not ignored in git", "Fix: add .harness/ to .git/info/exclude")
+
+        common_res = _run_git(workspace, ["rev-parse", "--git-common-dir"])
+        if common_res.returncode == 0 and common_res.stdout.strip():
+            raw_common = common_res.stdout.strip()
+            common_dir = Path(raw_common) if os.path.isabs(raw_common) else (workspace / raw_common)
+            try:
+                common_dir = Path(os.path.realpath(str(common_dir)))
+            except OSError:
+                pass
+            default_hooks_dir = common_dir / "hooks"
+            hooks_cfg_res = _run_git(workspace, ["config", "--get", "core.hooksPath"])
+            raw_hooks_path = hooks_cfg_res.stdout.strip() if hooks_cfg_res.returncode == 0 else ""
+            hooks_path_overridden = False
+            if raw_hooks_path:
+                cfg_hooks_path = Path(raw_hooks_path) if os.path.isabs(raw_hooks_path) else (workspace / raw_hooks_path)
+                try:
+                    cfg_hooks_real = Path(os.path.realpath(str(cfg_hooks_path)))
+                except OSError:
+                    cfg_hooks_real = cfg_hooks_path
+                try:
+                    default_hooks_real = Path(os.path.realpath(str(default_hooks_dir)))
+                except OSError:
+                    default_hooks_real = default_hooks_dir
+                if cfg_hooks_real != default_hooks_real:
+                    hooks_path_overridden = True
+                    add_check(
+                        "git_hooks",
+                        "workspace",
+                        "FAIL",
+                        f"git core.hooksPath overrides default hooks directory ({raw_hooks_path})",
+                        "Fix: git config --unset core.hooksPath (or --global --unset core.hooksPath)",
+                    )
+
+            if not hooks_path_overridden:
+                ref_tx = default_hooks_dir / "reference-transaction"
+                if not ref_tx.is_file():
+                    add_check(
+                        "git_hooks",
+                        "workspace",
+                        "WARN",
+                        "Git reference-transaction hook not installed",
+                        "Fix: run scripts/hooks/session-start.sh to install reference-transaction hook",
+                    )
+                else:
+                    hook_text = ref_tx.read_text(encoding="utf-8", errors="replace")
+                    if REFERENCE_TRANSACTION_START_MARKER in hook_text and _REFERENCE_TRANSACTION_USER_CHAIN_MARKER in hook_text:
+                        add_check(
+                            "git_hooks",
+                            "workspace",
+                            "INFO",
+                            "Git reference-transaction hook active (chained with existing user hook)",
+                        )
+                    elif REFERENCE_TRANSACTION_START_MARKER in hook_text:
+                        add_check("git_hooks", "workspace", "OK", "Git reference-transaction hook installed")
+                    else:
+                        add_check(
+                            "git_hooks",
+                            "workspace",
+                            "WARN",
+                            "Custom user reference-transaction hook present without harness chain marker",
+                            "Fix: chain or wrap with ALPS-AGY-HARNESS-REF-TX-START",
+                        )
+        else:
+            add_check(
+                "git_hooks",
+                "workspace",
+                "WARN",
+                "Unable to resolve git common hooks directory",
+                "Fix: run scripts/hooks/session-start.sh inside a valid git repository",
+            )
     else:
         add_check("git_exclude", "workspace", "INFO", "Not a git repository")
+        add_check("git_hooks", "workspace", "INFO", "Not a git repository")
 
     canon_docs = [
         workspace / "docs" / "canon" / "glossary.md",
@@ -7789,6 +8010,11 @@ def build_session_start_payload(
     """Build SessionStart ``injectSteps`` JSON payload enriched with fresh background cache telemetry."""
     if is_harness_ignored(workspace):
         return {}
+
+    try:
+        ensure_reference_transaction_hook(workspace)
+    except OSError:
+        pass
 
     branch = get_branch_name(workspace)
     parent_model = str(hook_input.get("modelName") or "")

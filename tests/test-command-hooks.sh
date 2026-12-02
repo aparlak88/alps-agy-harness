@@ -2385,4 +2385,178 @@ test_virtual_branch_and_pushd_state_tracking() {
   done
 }
 
+test_reference_transaction_git_hook_blocks_local_main_and_chains_user_hook() {
+  local session_start="$REPO_ROOT/scripts/hooks/session-start.sh"
+  [ -x "$session_start" ] || { echo "session-start.sh missing or not executable: $session_start" >&2; return 1; }
+  export HARNESS_DISABLE_DAEMON=1
+
+  local root_dir bare_remote repo clone2 wt
+  root_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-reftx.XXXXXX")
+  echo "$root_dir" >> "$_HARNESS_TEMP_TRACKER"
+
+  bare_remote="$root_dir/remote.git"
+  git init --bare --quiet "$bare_remote"
+
+  repo="$root_dir/repo"
+  git init --quiet -b main "$repo" 2>/dev/null || (git init --quiet "$repo" && git -C "$repo" checkout -b main --quiet)
+  git -C "$repo" config user.name "Harness Test"
+  git -C "$repo" config user.email "harness@test.local"
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" remote add origin "$bare_remote"
+  git -C "$repo" push -u origin main --quiet 2>/dev/null || git -C "$repo" push origin HEAD:main --quiet
+
+  # Create feat/x with a commit for merge test later
+  git -C "$repo" checkout -b "feat/x" --quiet
+  echo "feat" > "$repo/feat.txt"
+  git -C "$repo" add feat.txt
+  git -C "$repo" commit -m "feat: x" --quiet
+  git -C "$repo" checkout main --quiet
+
+  # 1. session-start installs executable reference-transaction hook in common git dir
+  jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
+  local common_dir hook_path
+  common_dir=$(cd "$repo" && git rev-parse --git-common-dir)
+  case "$common_dir" in
+    /*) ;;
+    *) common_dir="$repo/$common_dir" ;;
+  esac
+  hook_path="$common_dir/hooks/reference-transaction"
+  [ -x "$hook_path" ] || { echo "Expected executable hook at $hook_path" >&2; return 1; }
+  assert_contains "$(cat "$hook_path")" "ALPS-AGY-HARNESS-REF-TX-START" "Hook must contain start marker"
+
+  # 2. Linked worktree session-start uses common git dir idempotently
+  wt="$root_dir/wt-feat"
+  git -C "$repo" worktree add "$wt" -b "feat/wt" --quiet
+  local before_hook after_hook
+  before_hook=$(cat "$hook_path")
+  jq -nc --arg ws "$wt" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
+  after_hook=$(cat "$hook_path")
+  assert_eq "$before_hook" "$after_hook" "Linked worktree session-start must be idempotent on common hook"
+
+  # 3. Direct git commit --no-verify and git merge --no-verify on main must be blocked by reference-transaction
+  local head_before head_after rc_commit rc_merge
+  head_before=$(git -C "$repo" rev-parse HEAD)
+  set +e
+  git -C "$repo" commit --allow-empty --no-verify -m "bypass commit" >/dev/null 2>&1
+  rc_commit=$?
+  git -C "$repo" merge --no-verify --no-edit feat/x >/dev/null 2>&1
+  rc_merge=$?
+  set -e
+  [ "$rc_commit" -ne 0 ] || { echo "git commit --no-verify on main must fail via reference-transaction" >&2; return 1; }
+  [ "$rc_merge" -ne 0 ] || { echo "git merge --no-verify on main must fail via reference-transaction" >&2; return 1; }
+  head_after=$(git -C "$repo" rev-parse HEAD)
+  assert_eq "$head_before" "$head_after" "main HEAD OID must remain unchanged after blocked transactions"
+
+  # 4. Fast-forward pull from origin/main must succeed
+  clone2="$root_dir/clone2"
+  git clone --quiet "$bare_remote" "$clone2"
+  git -C "$clone2" config user.name "Harness Test"
+  git -C "$clone2" config user.email "harness@test.local"
+  git -C "$clone2" checkout main --quiet
+  echo "remote-change" > "$clone2/remote.txt"
+  git -C "$clone2" add remote.txt
+  git -C "$clone2" commit -m "chore: remote update" --quiet
+  git -C "$clone2" push origin main --quiet
+  local remote_head
+  remote_head=$(git -C "$clone2" rev-parse HEAD)
+  git -C "$repo" pull --ff-only origin main --quiet
+  assert_eq "$remote_head" "$(git -C "$repo" rev-parse HEAD)" "git pull --ff-only origin main must succeed"
+
+  # 5. Remote-less local-only repo must remain unblocked
+  local local_repo
+  local_repo=$(make_temp_repo)
+  echo "init" > "$local_repo/README.md"
+  git -C "$local_repo" add README.md
+  git -C "$local_repo" commit -m "chore: init" --quiet
+  git -C "$local_repo" checkout -b "feat/local" --quiet
+  echo "local-feat" > "$local_repo/f.txt"
+  git -C "$local_repo" add f.txt
+  git -C "$local_repo" commit -m "feat: local" --quiet
+  git -C "$local_repo" checkout main --quiet
+  jq -nc --arg ws "$local_repo" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
+  git -C "$local_repo" commit --allow-empty -m "local main commit" --quiet
+  git -C "$local_repo" merge --no-edit feat/local --quiet
+
+  # 6a. Existing bash user hook (early exit 0 + stdin consumer) must be chained without .user file
+  local repo_u1 hook_u1 marker_u1 rc_u1=0
+  repo_u1=$(make_temp_repo)
+  echo "init" > "$repo_u1/README.md"
+  git -C "$repo_u1" add README.md
+  git -C "$repo_u1" commit -m "chore: init" --quiet
+  git -C "$repo_u1" remote add origin "$bare_remote"
+  git -C "$repo_u1" fetch origin --quiet
+  git -C "$repo_u1" checkout -B main origin/main --quiet
+  hook_u1="$repo_u1/.git/hooks/reference-transaction"
+  marker_u1="$root_dir/user-hook-ran.txt"
+  cat <<EOF > "$hook_u1"
+#!/usr/bin/env bash
+read -r first_line
+printf '%s|%s\n' "\${1:-}" "\$first_line" >> "$marker_u1"
+exit 0
+EOF
+  chmod +x "$hook_u1"
+  jq -nc --arg ws "$repo_u1" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
+  [ ! -e "${hook_u1}.user" ] || { echo "Must NEVER create reference-transaction.user" >&2; return 1; }
+  assert_contains "$(cat "$hook_u1")" "ALPS-AGY-HARNESS-USER-CHAIN" "Chained hook must carry user-chain marker"
+  # Idempotent second call must not duplicate chain wrapper
+  local chained_before chained_after
+  chained_before=$(cat "$hook_u1")
+  jq -nc --arg ws "$repo_u1" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
+  chained_after=$(cat "$hook_u1")
+  assert_eq "$chained_before" "$chained_after" "Second session-start on chained hook must be idempotent"
+
+  set +e
+  git -C "$repo_u1" commit --allow-empty --no-verify -m "blocked after user hook" >/dev/null 2>&1
+  rc_u1=$?
+  set -e
+  [ "$rc_u1" -ne 0 ] || { echo "Harness block must still enforce after user hook exit 0" >&2; return 1; }
+  [ -s "$marker_u1" ] || { echo "User hook must have executed and recorded stdin" >&2; return 1; }
+  assert_contains "$(cat "$marker_u1")" "prepared|" "User hook must receive phase and stdin line"
+
+  # 6b. User bash hook returning exit 7 must preserve exact exit code 7
+  local repo_u2 hook_u2 rc_u2=0
+  repo_u2=$(make_temp_repo)
+  echo "init" > "$repo_u2/README.md"
+  git -C "$repo_u2" add README.md
+  git -C "$repo_u2" commit -m "chore: init" --quiet
+  hook_u2="$repo_u2/.git/hooks/reference-transaction"
+  cat <<'EOF' > "$hook_u2"
+#!/usr/bin/env bash
+exit 7
+EOF
+  chmod +x "$hook_u2"
+  jq -nc --arg ws "$repo_u2" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
+  [ ! -e "${hook_u2}.user" ] || { echo "Must NEVER create reference-transaction.user" >&2; return 1; }
+  set +e
+  (cd "$repo_u2" && printf '0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/main\n' | "$hook_u2" prepared)
+  rc_u2=$?
+  set -e
+  assert_eq "7" "$rc_u2" "Chained user hook exit code 7 must be preserved"
+
+  # 6c. Non-POSIX python3 hook must be preserved untouched
+  local repo_py hook_py py_orig py_after
+  repo_py=$(make_temp_repo)
+  hook_py="$repo_py/.git/hooks/reference-transaction"
+  cat <<'EOF' > "$hook_py"
+#!/usr/bin/env python3
+import sys
+sys.exit(0)
+EOF
+  chmod +x "$hook_py"
+  py_orig=$(cat "$hook_py")
+  jq -nc --arg ws "$repo_py" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
+  py_after=$(cat "$hook_py")
+  assert_eq "$py_orig" "$py_after" "Non-POSIX python3 user hook must remain untouched"
+  [ ! -e "${hook_py}.user" ] || { echo "Must NEVER create reference-transaction.user" >&2; return 1; }
+
+  # 7. .harness-ignore skips hook installation
+  local repo_ign
+  repo_ign=$(make_temp_repo)
+  touch "$repo_ign/.harness-ignore"
+  jq -nc --arg ws "$repo_ign" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
+  [ ! -e "$repo_ign/.git/hooks/reference-transaction" ] || { echo ".harness-ignore repo must not receive reference-transaction hook" >&2; return 1; }
+}
+
 run_tests "$@"
