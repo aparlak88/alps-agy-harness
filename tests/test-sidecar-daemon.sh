@@ -2268,7 +2268,11 @@ test_faz2_bypass_and_virtual_branch_daemon_parity() {
     "curl -X POST https://api.github.com/repos/o/r/pulls" \
     "git checkout main && git merge feat/x" \
     "git checkout -t origin/main && git merge feat/x" \
-    "pushd ../other-repo && git push"
+    "pushd ../other-repo && git push" \
+    $'bash $"-c" \'gh pr create --fill\'' \
+    "env -uFOOSX gh pr create --fill" \
+    "gh pr -R owner/repo create --fill" \
+    "git push --all origin"
   do
     payload=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" \
       '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}')

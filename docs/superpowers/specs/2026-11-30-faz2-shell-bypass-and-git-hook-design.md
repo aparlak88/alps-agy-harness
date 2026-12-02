@@ -2,7 +2,7 @@
 
 **Tarih:** 2026-11-30  
 **Dal:** `feat/faz2-shell-bypass-and-git-hook` *(Faz 1 sonrası)*  
-**Durum:** Taslak — Onay Bekliyor  
+**Durum:** Onaylandı ve Uygulandı  
 **Kapsam:** `scripts/lib/harness_core.py`, `scripts/hooks/session-start.sh`, `scripts/hooks/pre-command-guard.sh`, `sidecars/harness-daemon/daemon.py`, `tests/test-command-hooks.sh`, `tests/test-sidecar-daemon.sh`, `tests/test-utilities.sh`
 
 ---
@@ -44,24 +44,25 @@ flowchart TD
 ## 3. Hedefler, Kapsam Dışı ve Anti-Hedefler
 
 ### Hedefler
-- Önce yukarıdaki tüm bypass komutlarını `tests/test-command-hooks.sh` içine `deny` beklentisiyle ekleyip mevcut kodda FAIL olduklarını görmek.
-- `bash`/`sh`/`zsh`/`dash` `-c` alt kabuk yüklerini özyinelemeli olarak ayrıştırıp tüm kapılardan geçirmek (derinlik sınırı `3`; `> 3` ise doğrudan `deny`).
+- Önce tüm bypass komutlarını ve regresyon vektörlerini `tests/test-command-hooks.sh` içine `deny` beklentisiyle ekleyip mevcut kodda FAIL olduklarını görmek.
+- `bash`/`sh`/`zsh`/`dash`/`ksh`/`mksh`/`ash`/`csh`/`tcsh`/`fish` `-c` (ve `fish -C` / `--command` / `--init-command`) alt kabuk yüklerini özyinelemeli olarak ayrıştırıp tüm kapılardan geçirmek (derinlik sınırı `3`; `> 3` veya `--rcfile`/`--init-file` başlatma dosyası bayrakları ise doğrudan `deny`).
 - Aşağıdaki kaçış vektörlerini doğrudan `deny` etmek:
-  - `eval`
-  - `source <(...)` ve `. <(...)`
-  - Komut konumunda `$var`, `${var}` veya `$(...)`
-  - `xargs` ile `git`, `gh`, `sh`, `bash`, `zsh`, `dash` çağrıları
-  - `git -c alias.*` ve `git -c core.hooksPath=*`
-  - `git config core.hooksPath` (yerel veya global değiştirme)
-  - `gh api` ile `pulls`, `merges`, `refs` uç noktalarına yazma (`POST`/`PUT`/`PATCH`/`DELETE` veya örtük yazma bayrakları `-f`, `-F`, `--raw-field`, `--input`)
-  - `curl` / `wget` ile `api.github.com` adresine `POST`/`PUT`/`PATCH`/`DELETE` (açık `-X`/`--request`/`--method` veya örtük `-d`/`--data*`/`-F`/`--post-data`)
-- Zincirlenmiş komutlarda (`&&`, `;`, `||`) `cd`, `pushd`, `git -C <dir>`, `git checkout <b>` ve `git switch <b>` ifadeleriyle hem **etkin dizin** hem **etkin dal** sanal durumunu güncelleyip merge/push/commit kapılarını bu öngörülen duruma göre çalıştırmak.
-- `session-start` üzerinden her Git deposunun ortak `.git/hooks/` dizinine (linked worktree'ler dahil) idempotent biçimde `reference-transaction` kancası kurmak ve `harness-doctor` ile hook varlığını + `core.hooksPath` bütünlüğünü denetlemek.
+  - `eval`, `builtin`/`command`/`exec`/`env`/`sudo`/`time`/`nice` sarmalayıcı kaçışları ve sarmalayıcı bayraklarında küme/glob kullanımı
+  - `source <(...)`, `. <(...)`, `source /dev/stdin`, `/dev/fd/*`, `bash -s` ve boru/heredoc/here-string ile kabuğa dinamik komut besleme
+  - Tırnaksız veya çift tırnaklı komut konumunda `$var`, `${var}`, `$(...)`, `` `...` ``, `$'...'` ANSI-C ve `$"..."` yerel ayar dizgileri + özyinelemeli `\<satır sonu>` birleştirmeleri
+  - Aritmetik indeks ikamesi yönlendirmeleri (`$((x))`, `(( x ))`, `let`, `declare -i`) ve korumalı ortamlara (`GIT_CONFIG_*`, `BASH_ENV`, `ENV`, `PS4` vb.) yazan `printf -v` / `read`
+  - `xargs` (`-I`, `-J`, `--process-slot-var` dahil) ile `git`, `gh`, `sh`, `bash`, `zsh`, `dash`, `curl`, `wget` vb. çağrıları
+  - `git -c` / `--config-env` / `git config` (`alias.*`, `core.hooksPath`, `include.path`, `push.default`, `remote.*.push`, `branch.*.merge` vb.) ve `git --exec-path`, `--attr-source`, `--git-dir` / `GIT_DIR` / `GIT_WORK_TREE` yönlendirmeleri
+  - `git push` (`--all`, `--mirror`, `--branches`, `:`, wildcard refspec, `-fo`), `git merge` (`--no-ff` öncelik sırası) ve `gh pr -R owner/repo create` / `gh alias set|import`
+  - `gh api` ile `pulls`, `merges`, `refs` (ve `graphql` mutasyonları) uç noktalarına yazma (`POST`/`PUT`/`PATCH`/`DELETE` veya örtük yazma bayrakları `-f`, `-F`, `--raw-field`, `--input`)
+  - `curl` / `wget` ile `api.github.com` adresine `POST`/`PUT`/`PATCH`/`DELETE` (açık `-X`/`--request`/`--method` veya örtük `-d`/`--data*`/`--expand-data*`/`-F`/`--post-data`, `--no-get`, `--no-globoff`, `--variable`/`--expand-url`, `{a,b}` URL kümesi, `wget -e`/`--execute`/`--config` ve `-K`/yönlendirme TOCTOU)
+- Zincirlenmiş komutlarda (`&&`, `;`, `||`) `cd`, `pushd`, `popd`, `CDPATH` (`CDPATH+=`), `env -C`/`sudo -D`, `git -C <dir>`/`--git-dir`, `git checkout <b>` ve `git switch <b>` ifadeleriyle hem **etkin dizin** hem **etkin dal** sanal durumunu güncelleyip merge/push/commit kapılarını bu öngörülen duruma göre çalıştırmak.
+- `session-start` üzerinden her Git deposunun ortak `.git/hooks/` dizinine (linked worktree'ler dahil) idempotent biçimde `reference-transaction` kancası (non-`origin` uzak depo ref yedeği `refs/remotes/*/<branch>` dahil) kurmak ve `harness-doctor` ile hook varlığını + `core.hooksPath` bütünlüğünü denetlemek.
 - Daemon ve cold fallback (`HARNESS_DISABLE_DAEMON=1`) yollarının tüm yeni kurallarda birebir aynı sonucu vermesini parity testleriyle güvenceye almak.
 
 ### Kapsam Dışı
 - `.harness/` dizini yazma koruması ve HMAC damga doğrulaması (Faz 3).
-- Değişken veri akışı çözümlemesi (taint analysis) yapan tam bir POSIX/Bash yorumlayıcısı yazmak (komut konumundaki `$var` doğrudan reddedildiği için tam interpreter gerekmez).
+- Genel değişken veri akışı çözümlemesi (taint analysis) yapan tam bir POSIX/Bash yorumlayıcısı yazmak (komut konumundaki dinamik ikameler, korumalı ortam atamaları ve aritmetik indeks enjeksiyonları deterministik kurallarla reddedildiği için tam interpreter gerekmez).
 
 ### Anti-Hedefler
 - Kullanıcının önceden var olan kendi `reference-transaction` hook'unun üzerine yazıp silmek (mevcut hook varsa zincirlenir).
@@ -72,10 +73,11 @@ flowchart TD
 ## 4. Teknik Tasarım Ayrıntıları
 
 ### 4.1 Özyinelemeli `-c` Ayrıştırma ve Doğrudan Deny Kuralları
-- `scripts/lib/harness_core.py` içinde mevcut segment ayrıştırıcısı tek bir paylaşılan özyinelemeli değerlendirme katmanı ile sarmalanır (`_expand_shell_c_segments(seg, depth)`).
-- `bash`, `sh`, `zsh`, `dash` (ve `/bin/bash`, `/usr/bin/env bash` vb. öneklerle) `-c` veya `-lc` gibi birleşik kısa bayraklarla (`-ec`, `-xc`) verildiğinde payload string'i `depth + 1` ile yeniden ayrıştırılır. `depth > 3` olduğunda değerlendirme doğrudan `{"decision": "deny", "reason": "..."}` döner.
-- Komut konumundaki `$var`, `${var}`, `$(...)` tespiti yalnızca tırnaksız komut adı token'ında uygulanır (`git commit -m "echo $HOME"` gibi argüman içi metinlerde false-positive üretmez).
-- `gh api` analizinde uç nokta yolu normalleştirilip `pulls`, `merges`, `git/refs` / `refs` eşleşmesi ve yazma metodu (`GET`/`HEAD` dışı veya gövde bayrağı) kontrol edilir.
+- `scripts/lib/harness_core.py` içinde mevcut segment ayrıştırıcısı tek bir paylaşılan özyinelemeli değerlendirme katmanı ile sarmalanır (`_expand_shell_c_segments(...)`, tekil `_tokenize_raw_segments_with_heredocs` ve `_parse_segment_wrappers` üzerinde).
+- `bash`, `sh`, `zsh`, `dash`, `ksh`, `mksh`, `ash`, `csh`, `tcsh`, `fish` (ve `/bin/bash`, `/usr/bin/env bash` vb. sarmalayıcılar + `fish -C`/`--command`/`--init-command`) `-c` veya `-lc` gibi birleşik kısa bayraklarla (`-ec`, `-xc`) verildiğinde payload string'i `depth + 1` ile yeniden ayrıştırılır. `depth > 3` olduğunda veya `--rcfile`/`--init-file` başlatma bayrağı kullanıldığında değerlendirme doğrudan `{"decision": "deny", "reason": "..."}` döner.
+- Komut konumundaki `$var`, `${var}`, `$(...)`, `` `...` ``, `$'...'` ANSI-C ve `$"..."` yerel ayar dizgilerinin tespiti tırnaksız veya çift tırnaklı komut adı token'ında uygulanır (`git commit -m "echo $HOME"` gibi argüman içi metinlerde false-positive üretmez); ayrıca aritmetik indeks ikamesi yönlendirmeleri (`echo $((x))`, `(( x ))`, `let`, `declare -i`) ve korumalı ortam anahtarlarına (`GIT_CONFIG_*`, `BASH_ENV`, `ENV`, `PS4` vb.) yazan `printf -v` / `read` reddedilir.
+- `gh api` analizinde uç nokta yolu normalleştirilip `pulls`, `merges`, `git/refs` / `refs` (ve `graphql` mutasyonları) eşleşmesi ve yazma metodu (`GET`/`HEAD` dışı veya gövde bayrağı) kontrol edilir; ayrıca `gh pr -R <repo> create` ve `gh alias set|import` engellenir.
+- `reference-transaction` kancasında `origin/<branch>` ve `@{upstream}` boşsa diğer uzak depoların (`refs/remotes/*/<branch>`) öngörülen ref yedeği `git for-each-ref` ile taranır.
 
 ### 4.2 Sanal Durum Takibi (`Etkin Dizin` + `Etkin Dal`)
 - `iter_command_segments_with_possible_cwds` genişletilerek `pushd` da `cd` gibi dizin yığınıyla izlenir.

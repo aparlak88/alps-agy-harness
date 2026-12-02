@@ -2285,7 +2285,9 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "zsh -lc 'git push origin main':::Direct push to main/master" \
     "bash -ic 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
     "bash --login -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
-    "bash --rcfile /dev/null -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "bash --rcfile /dev/null -c 'gh pr create --fill':::Blocked shell startup" \
+    "bash --rcfile /tmp/r -c 'true':::Blocked shell startup" \
+    "bash --init-file /tmp/r -c 'true':::Blocked shell startup" \
     "dash -c 'git push origin main':::Direct push to main/master" \
     "/usr/bin/zsh -fc 'git push origin main':::Direct push to main/master" \
     'bash -c "bash -c '\''bash -c \"bash -c echo\"'\''":::max recursion depth' \
@@ -2554,10 +2556,83 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "git -c merge.m.driver='gh pr create --fill' status:::Blocked 'git -c merge.m.driver'" \
     "GIT_PROXY_COMMAND='gh pr create --fill' git status:::GIT_CONFIG" \
     "fish -C'gh pr create --fill' /dev/null:::PR creation blocked|||Pull requests are required" \
-    "fish -c'gh pr create --fill' echo ok:::PR creation blocked|||Pull requests are required"
+    "fish -c'gh pr create --fill' echo ok:::PR creation blocked|||Pull requests are required" \
+    $'bash $"-c" \'gh pr create --fill\':::PR creation blocked|||Pull requests are required' \
+    $'gh $"pr" $"create" --fill:::PR creation blocked|||Pull requests are required' \
+    $'git $"push" origin $"HEAD:main":::Direct push to main/master' \
+    $'git $"-c" $"core.hooksPath=/tmp/empty" commit -m x:::Blocked \'git -c core.hookspath\'' \
+    $'gh $"api" $"repos/o/r/pulls" -X $"POST":::Blocked \'gh api\'' \
+    $'curl $"--request" $"POST" https://api.github.com/repos/o/r/pulls:::Blocked \'curl\'' \
+    $'echo main | xargs $"git" push origin:::Blocked \'xargs\'' \
+    "env -uFOOSX gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    "env -uFOOSX git -c core.hooksPath=/tmp/empty commit -m x:::Blocked 'git -c core.hookspath'" \
+    "env -a fake gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    "env --{s..s}{p..p}{l..l}{i..i}{t..t}-string='gh pr create --fill':::glob or brace expansion" \
+    "sudo -C 3 gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    "sudo -T 60 gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    "sudo -s 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "sudo -i 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    $'echo "${a:-$\\\n(gh pr create --fill)}":::PR creation blocked|||Pull requests are required' \
+    $'echo ${a:-$\\\n(gh pr create --fill)}:::PR creation blocked|||Pull requests are required' \
+    $'cat <<EOF\n$\\\n(gh pr create --fill)\nEOF:::PR creation blocked|||Pull requests are required' \
+    $'echo $((1 + $\\\n(gh pr create --fill))):::PR creation blocked|||Pull requests are required' \
+    "exec 3<<< 'gh pr create --fill'; source /dev/fd/3:::Blocked" \
+    "{ bash /dev/fd/3; } 3<<< 'gh pr create --fill':::Blocked" \
+    "( bash /dev/fd/3 ) 3<<< 'gh pr create --fill':::Blocked" \
+    "BASH_ENV=/dev/fd/3 bash -c 'true' 3<<< 'gh pr create --fill':::Blocked" \
+    "ENV=/dev/fd/3 sh -i -c 'true' 3<<< 'gh pr create --fill':::Blocked" \
+    "PS4='\$(gh pr create --fill)' bash -x -c 'true':::Blocked" \
+    "git --attr-source HEAD -c core.hooksPath=/tmp/empty commit -m x:::Blocked 'git -c core.hookspath'" \
+    "git --attr-source HEAD push origin HEAD:main:::Direct push to main/master" \
+    "git --exec-path=/tmp/evil status:::Blocked" \
+    "git --git-dir=$main_repo/.git push:::Direct push to main/master" \
+    "GIT_DIR=$main_repo/.git git push:::Direct push to main/master" \
+    "set -a; printf -v GIT_CONFIG_PARAMETERS \"'core.hooksPath=/tmp/empty'\"; git commit -m x:::GIT_CONFIG" \
+    "set -a; read GIT_CONFIG_PARAMETERS <<< \"'core.hooksPath=/tmp/empty'\"; git commit -m x:::GIT_CONFIG" \
+    $'echo $(case b in a) echo foo esac ;; b) gh pr create --fill\nesac):::PR creation blocked|||Pull requests are required' \
+    "echo gh | xargs -J % % pr create --fill:::Blocked 'xargs'" \
+    "echo gh | xargs -I {} {} pr create --fill:::Blocked 'xargs'" \
+    "xargs --process-slot-var SLOT git push origin HEAD:main:::Blocked 'xargs'" \
+    "gh pr -R owner/repo create --fill:::PR creation blocked|||Pull requests are required" \
+    "gh pr --repo=owner/repo create --fill:::PR creation blocked|||Pull requests are required" \
+    "gh alias set p 'pr create':::Blocked 'gh alias'" \
+    "a=(); x='a[\$(gh pr create --fill)]'; echo \$((x)):::Blocked" \
+    "a=(); x='a[\$(gh pr create --fill)]'; (( x )):::Blocked" \
+    "a=(); x='a[\$(gh pr create --fill)]'; let x:::Blocked" \
+    "declare -i x='a[\$(gh pr create --fill)]':::Blocked" \
+    "git push --all origin:::Direct push to main/master" \
+    "git push --mirror origin:::Direct push to main/master" \
+    "git push --branches origin:::Direct push to main/master" \
+    "git push origin ::::Direct push to main/master" \
+    "git push origin 'refs/heads/*:refs/heads/*':::Direct push to main/master" \
+    "git checkout main && git push -fo ci.skip origin:::Direct push to main/master" \
+    "git -c remote.origin.push=HEAD:refs/heads/main push origin:::Blocked 'git -c remote.origin.push'" \
+    "git -c push.default=matching push origin:::Blocked 'git -c push.default'" \
+    "git checkout main && git merge -m --ff-only feat/x:::Direct git merge into main/master" \
+    "git checkout main && git merge --ff-only --no-ff feat/x:::Direct git merge into main/master" \
+    "curl -G --no-get -d '{\"head\":\"feat/x\"}' https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl -g --no-globoff -X POST 'https://[a-a]pi.github.com/repos/o/r/pulls':::Blocked 'curl'" \
+    "curl -Q -G -d '{}' https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl --expand-data '{}' https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl --variable h=api.github.com --expand-url 'https://{{h}}/repos/o/r/pulls' -X POST:::Blocked 'curl'" \
+    "curl -X POST 'https://{example.com/a,api.github.com/repos/o/r/pulls}':::Blocked 'curl'" \
+    "wget -e 'post_data=x' https://api.github.com/repos/o/r/pulls:::Blocked 'wget'" \
+    "wget --execute='method=POST' https://api.github.com/repos/o/r/pulls:::Blocked 'wget'" \
+    "wget --config=/tmp/w.rc https://api.github.com/repos/o/r/pulls:::Blocked" \
+    "printf 'url=https://api.github.com/repos/o/r/pulls\n' > $cfg_dir/\$'ansi.cfg' && curl -K $cfg_dir/ansi.cfg:::Blocked uninspectable 'curl --config'" \
+    "adb {l..l}{o..o}{g..g}{c..c}{a..a}{t..t}:::brace expansion" \
+    "npm {i..i}{n..n}{s..s}{t..t}{a..a}{l..l} foo:::brace expansion" \
+    "bash /dev/stdin:::stdin/fd script path" \
+    "git push origin {1..40}:::brace expansion" \
+    $'git push origin $\'HEAD:main\\x00\':::NUL byte' \
+    $'git $\'\\160ush\' origin HEAD:main:::Direct push to main/master' \
+    $'git $\'\\u0070ush\' origin HEAD:main:::Direct push to main/master' \
+    "env -S 'unclosed:::malformed" \
+    "env -S 'foo\\z' gh pr create --fill:::unsupported escape" \
+    "env -S 'foo\\' gh pr create --fill:::unterminated escape"
   do
-    deny_cmd="${entry%%:::*}"
-    expected_reason="${entry#*:::}"
+    deny_cmd="${entry%:::*}"
+    expected_reason="${entry##*:::}"
     out=$(jq -nc --arg ws "$repo" --arg cmd "$deny_cmd" \
       '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
       | "$PRE_COMMAND_GUARD")
@@ -2610,6 +2685,10 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "alias" \
     "bash --version" \
     "bash tests/run-all.sh" \
+    'echo "$(echo ${x:-)} ; echo ok)"' \
+    'bash script.sh ${x:-<<EOF}' \
+    'source ./env.sh ${x:-<<EOF}' \
+    '">" gh pr create' \ \
     'echo "$(echo "'"'"'")" ; echo done' \
     $'echo "${x:-"\'"}" ; echo done' \
     "{ echo ok; }" \
@@ -2716,6 +2795,9 @@ test_virtual_branch_and_pushd_state_tracking() {
     "pushd ../other-repo && pushd /tmp && pushd /var && pushd +2 && git push:::Direct push to main/master" \
     "CDPATH=.. cd other-repo && git push:::Direct push to main/master" \
     "export CDPATH=..; cd other-repo && git push:::Direct push to main/master" \
+    "CDPATH+=..; cd other-repo && git push:::Direct push to main/master" \
+    "git --git-dir=../other-repo/.git push:::Direct push to main/master" \
+    "GIT_DIR=../other-repo/.git git push:::Direct push to main/master" \
     $'cd ../other-repo && cat <<EOF\n$(git push)\nEOF:::Direct push to main/master' \
     $'pushd ../other-repo && cat <<EOF\n$(git merge feat/x)\nEOF:::Direct git merge into main/master' \
     $'cat <<EOF && git merge feat/x\n$(git checkout main)\nEOF:::Direct git merge into main/master' \
@@ -2726,8 +2808,8 @@ test_virtual_branch_and_pushd_state_tracking() {
     "git {checkout,main} && git merge feat/x:::Direct git merge into main/master" \
     "bash -c 'git checkout main && git merge feat/x':::Direct git merge into main/master"
   do
-    deny_cmd="${entry%%:::*}"
-    expected_reason="${entry#*:::}"
+    deny_cmd="${entry%:::*}"
+    expected_reason="${entry##*:::}"
     out=$(jq -nc --arg ws "$repo" --arg cmd "$deny_cmd" \
       '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
       | "$PRE_COMMAND_GUARD")
@@ -2904,7 +2986,24 @@ test_reference_transaction_git_hook_blocks_local_main_and_chains_user_hook() {
   (cd "$master_repo" && printf '1111111111111111111111111111111111111111 0000000000000000000000000000000000000000 refs/heads/master\n' | "$master_repo/.git/hooks/reference-transaction" prepared)
   (cd "$master_repo" && printf '1111111111111111111111111111111111111111 0000000000000000000000000000000000000000000000000000000000000000 refs/heads/master\n' | "$master_repo/.git/hooks/reference-transaction" prepared)
 
-  # Repo with remote configured but no origin/main or @{upstream} yet intentionally allows initial commit
+  # Repo with remote configured (non-origin upstream) and refs/remotes/upstream/main without tracking branch must block local commit
+  local non_origin_repo rc_non_orig=0 non_orig_err
+  non_origin_repo=$(make_temp_repo)
+  echo "init" > "$non_origin_repo/README.md"
+  git -C "$non_origin_repo" add README.md
+  git -C "$non_origin_repo" commit -m "chore: init" --quiet
+  git -C "$non_origin_repo" branch -M main
+  git -C "$non_origin_repo" remote add upstream "$bare_remote"
+  git -C "$non_origin_repo" fetch upstream --quiet
+  jq -nc --arg ws "$non_origin_repo" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
+  set +e
+  non_orig_err=$(git -C "$non_origin_repo" commit --allow-empty --no-verify -m "block main via non-origin remote" 2>&1 >/dev/null)
+  rc_non_orig=$?
+  set -e
+  [ "$rc_non_orig" -ne 0 ] || { echo "main with untracked non-origin remote ref refs/remotes/upstream/main must be blocked" >&2; return 1; }
+  assert_contains "$non_orig_err" "[alps-agy-harness] Blocked local update to protected branch 'main'" "Non-origin remote block must emit harness reason"
+
+  # Repo with remote configured but no remote refs yet intentionally allows initial commit
   local unpushed_repo
   unpushed_repo=$(make_temp_repo)
   git -C "$unpushed_repo" remote add origin "$bare_remote"

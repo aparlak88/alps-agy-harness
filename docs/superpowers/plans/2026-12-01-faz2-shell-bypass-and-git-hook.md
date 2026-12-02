@@ -21,7 +21,7 @@
 
 ## Review Focus
 
-1. `git commit -m "echo $HOME && eval x"` veya `git commit -m "gh api repos/o/r/pulls -X POST"` gibi tırnak içi argüman metinleri yanlış pozitif `deny` üretmemeli; yalnızca tırnaksız komut adı konumunda `$var`/`${var}`/`$(...)` veya `eval` reddedilmelidir -> **Task 1** içinde test edilir.
+1. `git commit -m "echo $HOME && eval x"` veya `git commit -m "gh api repos/o/r/pulls -X POST"` gibi argüman içi metinler yanlış pozitif `deny` üretmemeli; buna karşın tırnaksız veya çift tırnaklı (`"$x"`, `"$(echo gh)"`, `` "`echo gh`" ``) komut adı konumunda genişletme, `$'...'` ANSI-C, `$"..."` yerel ayar veya `eval` reddedilmelidir -> **Task 1** içinde test edilir.
 2. `bash -c "bash -c 'bash -c \"bash -c echo\"'"` (derinlik `> 3`) veya kapanmamış tırnak içeren bozuk `-c` yükü sonsuz döngüye girmemeli, fail-closed `deny` dönmelidir -> **Task 1** içinde test edilir.
 3. `git checkout -- README.md` veya `git checkout HEAD -- src/a.ts` dosya checkout komutları sanal dal değişimi sanılmamalı, `git checkout main || echo fallback` ise muhafazakâr birleşim (`{"feat/x", "main"}`) ile sonraki `git merge`/`git push` kapısını tetiklemelidir -> **Task 2** içinde test edilir.
 4. `gh api /repos/o/r/pulls` veya `curl -d '{"head":"x"}' https://API.GitHub.com/repos/o/r/pulls` eğik çizgi/büyük-küçük harf ve örtük yazma bayrağı (`-f`, `-F`, `-d`, `--raw-field`, `--post-data`) varyantları atlatılamamalı, salt okunur `gh api repos/o/r/pulls` (GET) veya `curl https://api.github.com/zen` engellenmemelidir -> **Task 1** içinde test edilir.
@@ -36,12 +36,12 @@
 - Test: `tests/test-command-hooks.sh`
 
 **Interfaces:**
-- Consumes: `_tokenize_raw_segments(cmd_line: str) -> list[tuple[str, str]]`, `_strip_segment_wrappers(seg: str) -> list[str]`, `_scan_leading_unquoted_words(raw_seg: str) -> list[tuple[str, bool, bool]]` (`scripts/lib/harness_core.py:578-1002`)
+- Consumes: `_tokenize_raw_segments_with_heredocs(cmd_line: str)`, `_scan_words_with_expansion(raw_seg: str)`, `_parse_segment_wrappers(raw_words)` (`scripts/lib/harness_core.py`)
 - Produces:
   - `MAX_SHELL_RECURSION_DEPTH = 3`
-  - `_extract_shell_c_payload(tokens: list[str]) -> Optional[str]`
-  - `_detect_direct_shell_bypass(raw_seg: str, tokens: list[str]) -> Optional[str]`
-  - `_expand_shell_c_segments(cmd_line: str, initial_cwd: Path, depth: int = 0) -> tuple[list[tuple[list[str], list[Path], str]], Optional[str]]` *(Faz 3 `.harness/` kabuk yazma koruması da bu özyinelemeli açılımı kullanır)*
+  - `_scan_cmd_sub_span(s: str, start_idx: int, is_arith_cmd: bool = False)` ve `_inspect_shell_invocation_detailed(tokens: list[str])`
+  - `_check_shell_wrapper_and_stdin_bypass(...)`, `_check_git_bypass(...)`, `_check_gh_api_bypass(...)`, `_check_http_client_bypass(...)`, `_is_gh_pr_create(seg: list[str])` (`_detect_direct_shell_bypass` alt yardımcıları)
+  - `_expand_shell_c_segments(cmd_line: str, initial_cwd: Path, depth: int = 0, ...) -> tuple[list[tuple[list[str], list[Path], str, bool, bool]], Optional[str]]` *(Faz 3 `.harness/` kabuk yazma koruması da bu özyinelemeli açılımı kullanır)*
 
 - [ ] **Step 1: Tüm bypass vektörlerini `tests/test-command-hooks.sh` içinde başarısız test olarak ekle**
 
@@ -188,6 +188,7 @@ git commit -m "feat(guard): track virtual branch and pushd state across chained 
 - Produces:
   - `REFERENCE_TRANSACTION_START_MARKER = "# >>> ALPS-AGY-HARNESS-REF-TX-START"`
   - `REFERENCE_TRANSACTION_END_MARKER = "# <<< ALPS-AGY-HARNESS-REF-TX-END"`
+  - `_inspect_reference_transaction_block(content: str)` ve `_is_reference_transaction_block_current(block: str) -> bool`
   - `ensure_reference_transaction_hook(workspace: Path) -> str` (`"installed" | "updated" | "unchanged" | "chained" | "user_hook_preserved" | "ignored" | "not_git"`)
   - `run_doctor_checks` içinde `git_hooks` (`group="workspace"`) denetimi
 
@@ -261,7 +262,7 @@ git commit -m "feat(git-hook): install idempotent reference-transaction hook and
 
 1. **Spec Kapsamı:** Özyinelemeli `-c` açılımı (derinlik `<= 3`) ve `eval`/`source <(...)`/`$var`/`xargs`/`git -c`/`git config core.hooksPath`/`gh api`/`curl`/`wget` bypass kuralları (Task 1), `pushd` + sanal dal (`checkout`/`switch`) takibi ve daemon/fallback paritesi (Task 2), `session-start` üzerinden ortak `.git/hooks/reference-transaction` kurulumu, `.user` dosyası üretmeden kullanıcı hook zincirleme, remote'suz repo muafiyeti ve `harness-doctor` `git_hooks` / `core.hooksPath` denetimi (Task 3) eksiksiz kapsanmıştır.
 2. **Adım Tarama:** Her görev başarısız test yazımı, başarısızlığın gözlenmesi, tam dosya/fonksiyon imzalı uygulama, test doğrulama ve commit adımlarını içerir.
-3. **Tür ve Arayüz Tutarlılığı:** `MAX_SHELL_RECURSION_DEPTH`, `_extract_shell_c_payload`, `_detect_direct_shell_bypass`, `_expand_shell_c_segments`, `_apply_pushd_popd_segment`, `_parse_git_branch_switch`, `ensure_reference_transaction_hook` ve `REFERENCE_TRANSACTION_START_MARKER` / `REFERENCE_TRANSACTION_END_MARKER` adları görevler ve sonraki fazlar arasında tutarlıdır.
+3. **Tür ve Arayüz Tutarlılığı:** `MAX_SHELL_RECURSION_DEPTH`, `_tokenize_raw_segments_with_heredocs`, `_parse_segment_wrappers`, `_scan_cmd_sub_span`, `_inspect_shell_invocation_detailed`, `_detect_direct_shell_bypass` (`_check_shell_wrapper_and_stdin_bypass`, `_check_git_bypass`, `_check_gh_api_bypass`, `_check_http_client_bypass`), `_is_gh_pr_create`, `_expand_shell_c_segments`, `_apply_pushd_popd_segment`, `_parse_git_branch_switch`, `_inspect_reference_transaction_block`, `ensure_reference_transaction_hook` ve `REFERENCE_TRANSACTION_START_MARKER` / `REFERENCE_TRANSACTION_END_MARKER` adları görevler ve sonraki fazlar arasında tutarlıdır.
 
 ---
 
