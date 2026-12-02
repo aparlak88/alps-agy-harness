@@ -289,8 +289,22 @@ harness_code_tree_sha() {
   fi
 
   local tab=$'\t'
-  git -C "$workspace" ls-tree -r HEAD \
+  git -C "$workspace" -c core.quotePath=true ls-tree -r HEAD \
     | { grep -Ev "${tab}docs/(walkthroughs/|parking-lot\\.md\$)" || true; } \
+    | git -C "$workspace" hash-object --stdin
+}
+
+# Compute deterministic git tree SHA over runtime/enforcement surfaces excluding tests/* and docs ("UNBORN" if no HEAD).
+harness_security_tree_sha() {
+  local workspace="${1:-${WORKSPACE_ROOT:-$PWD}}"
+  if ! git -C "$workspace" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+    printf 'UNBORN\n'
+    return 0
+  fi
+
+  local tab=$'\t'
+  git -C "$workspace" -c core.quotePath=true ls-tree -r HEAD \
+    | { grep -Ev "${tab}(tests/|docs/(superpowers|walkthroughs|canon)/|docs/parking-lot\\.md\$|README\\.md\$)" || true; } \
     | git -C "$workspace" hash-object --stdin
 }
 

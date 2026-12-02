@@ -659,7 +659,7 @@ os.chmod(sys.argv[1], 0o600)
 s.listen(8)
 while True:
     conn, _ = s.accept()
-    time.sleep(2.0)
+    time.sleep(4.0)
     conn.close()
 ' "$sock_hang" >/dev/null 2>&1 &
   pid_hang=$!
@@ -685,6 +685,7 @@ while True:
     sleep 0.05
     i=$((i + 1))
   done
+  [ -S "$sock_hang" ] && [ -S "$sock_bad" ] || { echo "Mock hang/bad sockets did not bind in time" >&2; return 1; }
 
   local p_edit_main p_pkg p_start
   p_edit_main=$(jq -nc --arg ws "$repo" --arg path "$repo/src/Bad.ts" \
@@ -692,8 +693,19 @@ while True:
   p_pkg=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "npm install lodash"}}}')
   p_start=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}')
 
-  local out1 out2 out3 out4
-  out1=$(printf '%s' "$p_edit_main" | HARNESS_DAEMON_SOCK="$sock_hang" HARNESS_DAEMON_TIMEOUT_SEC="0.15" "$PRE_EDIT_GUARD")
+  local out1_timed elapsed_hang_ms out1 out2 out3 out4
+  out1_timed=$(HARNESS_DAEMON_SOCK="$sock_hang" HARNESS_DAEMON_TIMEOUT_SEC="0.15" python3 -B -c 'import subprocess, sys, time
+t0 = time.monotonic()
+p = subprocess.run([sys.argv[1]], input=sys.argv[2], text=True, capture_output=True)
+ms = int((time.monotonic() - t0) * 1000)
+if p.returncode != 0:
+    sys.stderr.write(p.stderr)
+    sys.exit(p.returncode)
+print(f"{ms}\n{p.stdout}")
+' "$PRE_EDIT_GUARD" "$p_edit_main")
+  elapsed_hang_ms=$(printf '%s\n' "$out1_timed" | head -n 1)
+  out1=$(printf '%s\n' "$out1_timed" | tail -n +2)
+  [ "$elapsed_hang_ms" -lt 2000 ] || { echo "Hang socket timed out too slowly (${elapsed_hang_ms}ms >= 2000ms), curl max-time not honored" >&2; return 1; }
   assert_json_field "$out1" ".decision" "deny" "Hanging daemon must fail closed via local pre-edit fallback"
 
   out2=$(printf '%s' "$p_pkg" | HARNESS_DAEMON_SOCK="$sock_bad" HARNESS_DAEMON_TIMEOUT_SEC="0.15" "$PRE_COMMAND_GUARD")
@@ -934,8 +946,8 @@ EOF
 
   local new_head
   new_head=$(git -C "$repo" rev-parse HEAD)
-  _wait_for_file_jq "$tree_cache" ".headOid == \"$new_head\" and .canonStampStatus == \"stale\" and .tddStampStatus == \"stale\"" 50 || {
-    echo "tree-state.json did not invalidate stale stamps after new commit" >&2
+  _wait_for_file_jq "$tree_cache" ".headOid == \"$new_head\" and .canonStampStatus == \"stale\" and .securityStampStatus == \"stale\" and .securityStampValid == false and .tddStampStatus == \"stale\"" 50 || {
+    echo "tree-state.json did not invalidate stale stamps (including securityStampStatus) after new commit" >&2
     return 1
   }
 
@@ -943,6 +955,7 @@ EOF
   start_out=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | HARNESS_DAEMON_SOCK="$sock_path" "$SESSION_START")
   start_msg=$(printf '%s' "$start_out" | jq -r '.injectSteps[0].systemMessage.systemMessage')
   assert_contains "$start_msg" "[DAEMON STAMP NOTICE]" "SessionStart must warn when stamps are stale"
+  assert_contains "$start_msg" "security-pass" "SessionStart stale stamp notice must include security-pass"
   assert_contains "$start_msg" "tdd-pass" "SessionStart stale stamp notice must include tdd-pass"
 
   mkdir -p "$repo/docs/walkthroughs"
@@ -1017,6 +1030,69 @@ EOF
   pr_allow_out=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "gh pr create --fill"}}}' \
     | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD")
   assert_json_field "$pr_allow_out" ".decision" "allow" "Valid stamps + cached walkthroughValid must allow gh pr create"
+
+  # Test-only commit after fresh stamps must keep securityStampStatus==fresh in daemon cache while turning canon/tdd stale
+  mkdir -p "$repo/tests"
+  echo 'export const tested = true;' > "$repo/tests/only-unit.test.ts"
+  cat << 'EOF' >> "$repo/docs/walkthroughs/2026-11-19-stamps.md"
+EOF
+  python3 -B - "$repo/docs/walkthroughs/2026-11-19-stamps.md" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8")
+insert = """### `tests/only-unit.test.ts` — [ÜRETİLDİ] (`Tests`)
+- **Ne Değişti / Ne Üretildi:** Güvenlik ağacı SHA izolasyonunu kanıtlamak için yalıtımlı birim testi dosyası üretildi.
+- **Neden Değişti / Neden Üretildi:** Yalnızca test değişikliğinde security-pass.json tazeliğinin korunduğunu doğrulamak için eklendi.
+
+"""
+p.write_text(txt.replace("## Teknik Terimler Sözlüğü", insert + "## Teknik Terimler Sözlüğü"), encoding="utf-8")
+PY
+  git -C "$repo" add tests/only-unit.test.ts docs/walkthroughs/2026-11-19-stamps.md
+  git -C "$repo" commit -m "test: add unit test without changing security surface" --quiet
+  local test_only_head
+  test_only_head=$(git -C "$repo" rev-parse HEAD)
+  _wait_for_file_jq "$tree_cache" \
+    ".headOid == \"$test_only_head\" and .canonStampStatus == \"stale\" and .tddStampStatus == \"stale\" and .securityStampStatus == \"fresh\" and .securityStampValid == true" 50 || {
+    echo "Daemon tree-state did not keep securityStampStatus==fresh on test-only commit: $(cat "$tree_cache" 2>/dev/null || true)" >&2
+    return 1
+  }
+  "$REPO_ROOT/scripts/stamp-gate.sh" canon --workspace "$repo" --verdict PASS >/dev/null
+  "$REPO_ROOT/scripts/stamp-gate.sh" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high >/dev/null
+  _wait_for_file_jq "$tree_cache" '.canonStampValid == true and .securityStampValid == true and .tddStampValid == true' 50 || {
+    echo "tree-state.json did not report all fresh after canon+tdd restamp only" >&2
+    return 1
+  }
+  local pr_after_test_out
+  pr_after_test_out=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "gh pr create --fill"}}}' \
+    | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD")
+  assert_json_field "$pr_after_test_out" ".decision" "allow" "Re-stamping only canon+tdd after test-only commit must allow gh pr create without re-running security"
+
+  # TDD-I4 & S-M12: Empty securityTreeSha in cached treeState triggers rebuild, same-headOid cache reuse preserves securityTreeSha, and chmod 0644 on reference-transaction updates health.json
+  jq -c '.securityTreeSha = ""' "$tree_cache" > "$tree_cache.tmp" && mv "$tree_cache.tmp" "$tree_cache"
+  local pre_cycles
+  pre_cycles=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health" | jq -r '.watcherCycles // 0')
+  PYTHONPATH="$REPO_ROOT/scripts/lib:$REPO_ROOT/sidecars/harness-daemon" python3 - "$repo" <<'PY'
+import sys
+from pathlib import Path
+import harness_core
+ws = Path(sys.argv[1])
+head = harness_core.get_head_oid(ws)
+reused = harness_core.compute_tree_and_stamp_state(ws, existing_cache={"headOid": head, "codeTreeSha": "cached-code", "securityTreeSha": "cached-sec"})
+assert reused["codeTreeSha"] == "cached-code" and reused["securityTreeSha"] == "cached-sec", reused
+PY
+  curl -fsS --unix-socket "$sock_path" -H "Content-Type: application/json" -X POST \
+    --data-binary "$(jq -nc --arg ws "$repo" '{workspace: $ws}')" \
+    "http://localhost/event/workspace-touch" >/dev/null
+  # Trigger session-start to ensure hook exists, then chmod 0644 -> lstat ctime/mode change refreshes health.json
+  jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | HARNESS_DAEMON_SOCK="$sock_path" "$SESSION_START" >/dev/null
+  if ! _should_skip_nonexec_mode_for_root && [ -f "$repo/.git/hooks/reference-transaction" ]; then
+    chmod 0644 "$repo/.git/hooks/reference-transaction"
+    _wait_for_file_jq "$repo/.harness/cache/health.json" '[.warningChecks[]? | select(.name == "git_hooks" and (.message | contains("not executable")))] | length > 0' 40 || {
+      echo "chmod 0644 on reference-transaction hook did not refresh health.json warningChecks: $(cat "$repo/.harness/cache/health.json" 2>/dev/null || true) (pre_cycles=$pre_cycles)" >&2
+      return 1
+    }
+  fi
 }
 
 test_spec_package_index_and_doc_validation_cache() {
@@ -1304,6 +1380,108 @@ while True:
 
   probe_sym=$(HARNESS_DAEMON_SOCK="$link_sock" python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.probe_daemon_health()[0])' "$REPO_ROOT/scripts/lib")
   assert_eq "False" "$probe_sym" "probe_daemon_health must refuse symlink socket"
+
+  # 3. Isolated harness_is_safe_daemon_socket checks inside 0700 dir (regular file, 0666 socket mode, 0600 socket mode)
+  local iso_dir reg_file
+  iso_dir=$(mktemp -d "/tmp/hd-t10i.XXXXXX")
+  _TD_DIRS+=("$iso_dir")
+  chmod 0700 "$iso_dir"
+  reg_file="$iso_dir/d.sock"
+  : > "$reg_file"
+  chmod 0600 "$reg_file"
+  if harness_is_safe_daemon_socket "$reg_file"; then
+    echo "harness_is_safe_daemon_socket must reject regular file" >&2; return 1
+  fi
+  rm -f "$reg_file"
+
+  if ! _should_skip_nonexec_mode_for_root; then
+    chmod 0700 "$sock_dir"
+    chmod 0666 "$rogue_sock"
+    if harness_is_safe_daemon_socket "$rogue_sock"; then
+      echo "harness_is_safe_daemon_socket must reject 0666 group/world-writable socket inside 0700 dir" >&2; return 1
+    fi
+    chmod 0600 "$rogue_sock"
+    harness_is_safe_daemon_socket "$rogue_sock" || { echo "harness_is_safe_daemon_socket must accept 0600 socket inside 0700 dir" >&2; return 1; }
+  fi
+
+  # 4. HARNESS_AUTO_START_DAEMON=0 & unsafe-dir / recover / wait-ticks paths
+  local noauto_dir noauto_sock recover_dir recover_sock unsafe_dir unsafe_sock
+  noauto_dir=$(mktemp -d "/tmp/hd-t10na.XXXXXX")
+  recover_dir=$(mktemp -d "/tmp/hd-t10rc.XXXXXX")
+  unsafe_dir=$(mktemp -d "/tmp/hd-t10un.XXXXXX")
+  _TD_DIRS+=("$noauto_dir" "$recover_dir" "$unsafe_dir")
+  chmod 0700 "$noauto_dir" "$recover_dir"
+  chmod 0755 "$unsafe_dir"
+  noauto_sock="$noauto_dir/d.sock"
+  recover_sock="$recover_dir/d.sock"
+  unsafe_sock="$unsafe_dir/d.sock"
+
+  if HARNESS_AUTO_START_DAEMON=0 harness_ensure_daemon "$noauto_sock"; then
+    echo "harness_ensure_daemon must return 1 when HARNESS_AUTO_START_DAEMON=0" >&2; return 1
+  fi
+  if HARNESS_AUTO_START_DAEMON=0 HARNESS_DAEMON_SOCK="$noauto_sock" harness_daemon_call "/health" "{}"; then
+    echo "harness_daemon_call must fail when socket missing and HARNESS_AUTO_START_DAEMON=0" >&2; return 1
+  fi
+  [ ! -e "$noauto_sock" ] || { echo "Socket must not be created when HARNESS_AUTO_START_DAEMON=0" >&2; return 1; }
+
+  if HARNESS_AUTO_START_DAEMON=1 harness_ensure_daemon "$unsafe_sock"; then
+    echo "harness_ensure_daemon must refuse 0755 unsafe sock_dir" >&2; return 1
+  fi
+  [ ! -e "$unsafe_sock" ] || { echo "Unsafe 0755 dir must not spawn daemon socket" >&2; return 1; }
+
+  # Bind then close a 0600 socket so harness_is_safe_daemon_socket passes and first curl hits rc=7, triggering recover
+  python3 -B -c '
+import os, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1])
+os.chmod(sys.argv[1], 0o600)
+s.close()
+' "$recover_sock"
+  local rec_resp rec_pid
+  rec_resp=$(HARNESS_DISABLE_DAEMON=0 HARNESS_AUTO_START_DAEMON=1 HARNESS_DAEMON_SOCK="$recover_sock" HARNESS_DAEMON_DATA_DIR="$recover_dir/data" HARNESS_SKIP_SHELL_PATH_SYNC=1 HARNESS_DAEMON_STARTUP_WAIT_TICKS=40 harness_daemon_call "/hook/pre-command" "$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "git status"}}}')")
+  assert_json_field "$rec_resp" ".decision" "allow" "harness_daemon_call must recover from stale rc=7 socket and evaluate request"
+  if [ -f "$recover_dir/d.pid" ]; then
+    rec_pid=$(cat "$recover_dir/d.pid" 2>/dev/null || true)
+    [ -n "$rec_pid" ] && _TD_PIDS+=("$rec_pid")
+  fi
+  local wait0_dir
+  wait0_dir=$(mktemp -d "/tmp/hd-t10w0.XXXXXX")
+  _TD_DIRS+=("$wait0_dir")
+  chmod 0700 "$wait0_dir"
+  if HARNESS_AUTO_START_DAEMON=1 HARNESS_DAEMON_STARTUP_WAIT_TICKS=0 HARNESS_DAEMON_DATA_DIR="$wait0_dir/data" HARNESS_SKIP_SHELL_PATH_SYNC=1 harness_ensure_daemon "$wait0_dir/d.sock"; then
+    echo "wait ticks=0 with missing socket must fail readiness check" >&2; return 1
+  fi
+  if [ -f "$wait0_dir/d.pid" ]; then
+    rec_pid=$(cat "$wait0_dir/d.pid" 2>/dev/null || true)
+    [ -n "$rec_pid" ] && _TD_PIDS+=("$rec_pid")
+  fi
+
+  # 5. Daemon PATH enrichment without HARNESS_SKIP_SHELL_PATH_SYNC=1
+  local path_tmp path_home fake_shell extra_bin
+  path_tmp="${TMPDIR:-/tmp}"
+  path_tmp="${path_tmp%/}"
+  path_home=$(mktemp -d "$path_tmp/hd-t10ph.XXXXXX")
+  _TD_DIRS+=("$path_home")
+  mkdir -p "$path_home/.local/bin" "$path_home/shell-tools"
+  fake_shell="$path_home/fake-shell.sh"
+  extra_bin="$path_home/shell-tools"
+  cat <<EOF > "$fake_shell"
+#!/usr/bin/env bash
+printf '%s' "$extra_bin"
+EOF
+  chmod +x "$fake_shell"
+  env -u HARNESS_SKIP_SHELL_PATH_SYNC HOME="$path_home" SHELL="$fake_shell" PATH="/usr/bin:/bin" \
+    python3 -B -c '
+import os, sys, importlib.util
+spec = importlib.util.spec_from_file_location("hd_mod", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.enrich_startup_path()
+parts = os.environ["PATH"].split(os.pathsep)
+assert sys.argv[2] in parts, f"Expected fallback .local/bin in PATH: {parts}"
+assert sys.argv[3] in parts, f"Expected login-shell dir in PATH: {parts}"
+assert mod._PATH_SYNC_DONE is True
+' "$DAEMON_PY" "$path_home/.local/bin" "$extra_bin"
 }
 
 test_linked_git_worktree_tracking() {
@@ -2176,18 +2354,26 @@ os.environ["HARNESS_SWARM_RESUME_TIMEOUT_SEC"] = "10"
 assert harness_core._stale_resuming_threshold_sec() == 40.0, harness_core._stale_resuming_threshold_sec()
 PYEOF
 
-  local parity_sock_dir parity_data_dir parity_sock parity_dpid parity_repo parity_qfile started_200 c_before c_after cyc_delta
+  local parity_sock_dir parity_data_dir parity_sock parity_dpid parity_repo parity_qfile started_200 c_before c_after cyc_delta parity_agy parity_agy_flag
   parity_sock_dir=$(mktemp -d "/tmp/hd-swq-par.XXXXXX")
   parity_data_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-swq-pard.XXXXXX")
   _TD_DIRS+=("$parity_sock_dir" "$parity_data_dir")
   parity_sock="$parity_sock_dir/d.sock"
+  parity_agy_flag="$parity_data_dir/agy_ran"
+  parity_agy="$parity_data_dir/mock-parity-agy.sh"
+  cat <<EOF > "$parity_agy"
+#!/usr/bin/env bash
+touch "$parity_agy_flag"
+exit 0
+EOF
+  chmod +x "$parity_agy"
 
   HARNESS_DAEMON_SOCK="$parity_sock" \
   HARNESS_DAEMON_DATA_DIR="$parity_data_dir" \
   HARNESS_SKIP_SHELL_PATH_SYNC="1" \
-  HARNESS_DAEMON_POLL_INTERVAL_SEC="30" \
+  HARNESS_DAEMON_POLL_INTERVAL_SEC="0.2" \
   HARNESS_SWARM_RESUME_TIMEOUT_SEC="300" \
-  HARNESS_AGY_BIN="$always_ok_agy" \
+  HARNESS_AGY_BIN="$parity_agy" \
   python3 -B "$DAEMON_PY" >/dev/null 2>&1 &
   parity_dpid=$!
   _TD_PIDS+=("$parity_dpid")
@@ -2201,12 +2387,147 @@ PYEOF
 
   c_before=$(curl -fsS --unix-socket "$parity_sock" "http://localhost/health" | jq -r '.watcherCycles // 0')
   jq -nc --arg ws "$parity_repo" '{workspace: $ws}' | curl -fsS --unix-socket "$parity_sock" -H "Content-Type: application/json" -X POST --data-binary @- "http://localhost/event/swarm-quota-wait" >/dev/null
-  sleep 0.5
-  c_after=$(curl -fsS --unix-socket "$parity_sock" "http://localhost/health" | jq -r '.watcherCycles // 0')
+  local target_cyc=$((c_before + 2)) poll_i=0
+  c_after="$c_before"
+  while [ "$poll_i" -lt 40 ]; do
+    c_after=$(curl -fsS --unix-socket "$parity_sock" "http://localhost/health" | jq -r '.watcherCycles // 0')
+    [ "$c_after" -ge "$target_cyc" ] && break
+    sleep 0.1
+    poll_i=$((poll_i + 1))
+  done
   cyc_delta=$((c_after - c_before))
-  [ "$cyc_delta" -lt 5 ] || { echo "Expected non-stale resuming under HARNESS_SWARM_RESUME_TIMEOUT_SEC=300 not to spin watcher_loop (cyc_delta=$cyc_delta)" >&2; return 1; }
+  [ "$cyc_delta" -ge 2 ] || { echo "Expected watcher_loop to evaluate at least 2 cycles deterministically (cyc_delta=$cyc_delta)" >&2; return 1; }
+  [ ! -e "$parity_agy_flag" ] || { echo "Non-stale resuming (200s < 330s) must never invoke agy takeover" >&2; return 1; }
   assert_json_field "$parity_qfile" ".status" "resuming" "Non-stale resuming (200s < 330s) must not trigger premature takeover"
   assert_json_field "$parity_qfile" ".attemptCount" "0" "Non-stale resuming (200s < 330s) must not increment attemptCount"
+}
+
+test_faz2_bypass_and_virtual_branch_daemon_parity() {
+  trap _td_cleanup EXIT INT TERM
+  local parent_dir bare_remote repo other_repo sock_dir data_dir sock_path dpid
+  parent_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-f2-ws.XXXXXX")
+  bare_remote=$(mktemp -d "${TMPDIR:-/tmp}/hd-f2-bare.XXXXXX")
+  sock_dir=$(mktemp -d "/tmp/hd-f2.XXXXXX")
+  data_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-f2d.XXXXXX")
+  _TD_DIRS+=("$parent_dir" "$bare_remote" "$sock_dir" "$data_dir")
+  sock_path="$sock_dir/d.sock"
+
+  git init --bare --quiet "$bare_remote"
+  repo="$parent_dir/repo"
+  git init --quiet -b main "$repo" 2>/dev/null || (git init --quiet "$repo" && git -C "$repo" checkout -b main --quiet)
+  git -C "$repo" config user.name "Harness Test"
+  git -C "$repo" config user.email "harness@test.local"
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" remote add origin "$bare_remote"
+  git -C "$repo" push -u origin main --quiet 2>/dev/null || git -C "$repo" push origin HEAD:main --quiet
+  git -C "$repo" checkout -b "feat/x" --quiet
+  echo "feat" > "$repo/feat.txt"
+  git -C "$repo" add feat.txt
+  git -C "$repo" commit -m "feat: x" --quiet
+
+  other_repo="$parent_dir/other-repo"
+  git clone --quiet "$bare_remote" "$other_repo"
+  git -C "$other_repo" config user.name "Harness Test"
+  git -C "$other_repo" config user.email "harness@test.local"
+  git -C "$other_repo" checkout -B main origin/main --quiet
+
+  HARNESS_DAEMON_SOCK="$sock_path" \
+  HARNESS_DAEMON_DATA_DIR="$data_dir" \
+  HARNESS_SKIP_SHELL_PATH_SYNC="1" \
+  HARNESS_DAEMON_POLL_INTERVAL_SEC="0.2" \
+  python3 -B "$DAEMON_PY" >/dev/null 2>&1 &
+  dpid=$!
+  _TD_PIDS+=("$dpid")
+  _wait_for_socket_health "$sock_path" 50 || { echo "Daemon did not start" >&2; return 1; }
+
+  # Prove daemon actually serves requests (activeWorkspaces rises from 0 to >= 1)
+  local pre_ws post_ws
+  pre_ws=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health" | jq -r '.activeWorkspaces')
+  assert_eq "0" "$pre_ws" "Daemon must start with 0 registered workspaces before parity checks"
+
+  local cmd payload on_out off_out
+  for cmd in \
+    "bash -c 'gh pr create --fill'" \
+    'eval "gh pr create --fill"' \
+    'x=gh; $x pr create --fill' \
+    'x=gh; "$x" pr create --fill' \
+    "bash -c -- 'gh pr create --fill'" \
+    "bash -O extglob -c 'gh pr create --fill'" \
+    "git -c core.hooksPath=/tmp/empty commit -m x" \
+    "git config alias.p '!gh pr create'" \
+    "gh api repos/o/r/pulls -X POST -f head=feat/x -f base=main" \
+    "curl -X POST https://api.github.com/repos/o/r/pulls" \
+    "git checkout main && git merge feat/x" \
+    "git checkout -t origin/main && git merge feat/x" \
+    "pushd ../other-repo && git push" \
+    $'bash $"-c" \'gh pr create --fill\'' \
+    "env -uFOOSX gh pr create --fill" \
+    "gh pr -R owner/repo create --fill" \
+    "git push --all origin"
+  do
+    payload=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" \
+      '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}')
+    on_out=$(printf '%s' "$payload" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD" | jq -c .)
+    off_out=$(printf '%s' "$payload" | HARNESS_DISABLE_DAEMON=1 "$PRE_COMMAND_GUARD" | jq -c .)
+    assert_json_field "$on_out" ".decision" "deny" "Daemon must deny Faz 2 bypass: $cmd"
+    assert_json_field "$off_out" ".decision" "deny" "Cold fallback must deny Faz 2 bypass: $cmd"
+    [ -n "$(printf '%s' "$on_out" | jq -r '.reason // ""')" ] || { echo "Expected non-empty deny reason for: $cmd" >&2; return 1; }
+    assert_eq "$off_out" "$on_out" "Daemon and cold fallback JSON must match for: $cmd"
+  done
+
+  post_ws=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health" | jq -r '.activeWorkspaces')
+  [ "$post_ws" -ge 1 ] || { echo "Expected daemon activeWorkspaces >= 1 after live handling (got $post_ws)" >&2; return 1; }
+
+  # Daemon vs fallback parity for -ec merge on main (other_repo)
+  payload=$(jq -nc --arg ws "$other_repo" --arg cmd "/bin/bash -ec 'git merge feat/x'" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}')
+  on_out=$(printf '%s' "$payload" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD" | jq -c .)
+  off_out=$(printf '%s' "$payload" | HARNESS_DISABLE_DAEMON=1 "$PRE_COMMAND_GUARD" | jq -c .)
+  assert_json_field "$on_out" ".decision" "deny" "Daemon must deny /bin/bash -ec merge on main"
+  assert_eq "$off_out" "$on_out" "Daemon and cold fallback JSON must match for -ec merge"
+
+  # Allow-side parity cases (virtual branch file checkout, pushd+popd, feature switch, read-only API; bare git push exercises is_protected_branch)
+  for cmd in \
+    "bash -c 'git status'" \
+    "git checkout -- README.md && git push" \
+    "pushd ../other-repo && popd && git push" \
+    "git switch -c feat/ok && git push" \
+    "gh api repos/o/r/pulls" \
+    "curl https://api.github.com/zen"
+  do
+    payload=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" \
+      '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}')
+    on_out=$(printf '%s' "$payload" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD" | jq -c .)
+    off_out=$(printf '%s' "$payload" | HARNESS_DISABLE_DAEMON=1 "$PRE_COMMAND_GUARD" | jq -c .)
+    assert_json_field "$on_out" ".decision" "allow" "Daemon must allow benign command: $cmd"
+    assert_eq "$off_out" "$on_out" "Daemon and cold fallback JSON must match for allow command: $cmd"
+  done
+
+  # Session-start through daemon installs reference-transaction hook & swallows OSError gracefully on read-only hooks dir
+  local ss_script="$REPO_ROOT/scripts/hooks/session-start.sh"
+  jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | HARNESS_DAEMON_SOCK="$sock_path" "$ss_script" >/dev/null
+  [ -x "$repo/.git/hooks/reference-transaction" ] || { echo "Daemon session-start must install reference-transaction hook" >&2; return 1; }
+
+  if ! _should_skip_nonexec_mode_for_root; then
+    local ro_repo ro_on_out ro_off_out
+    ro_repo=$(make_temp_repo)
+    chmod 0555 "$ro_repo/.git/hooks"
+    ro_on_out=$(jq -nc --arg ws "$ro_repo" '{workspacePaths: [$ws]}' | HARNESS_DAEMON_SOCK="$sock_path" "$ss_script")
+    ro_off_out=$(jq -nc --arg ws "$ro_repo" '{workspacePaths: [$ws]}' | HARNESS_DISABLE_DAEMON=1 "$ss_script")
+    chmod 0755 "$ro_repo/.git/hooks"
+    [ ! -e "$ro_repo/.git/hooks/reference-transaction" ] || { echo "Read-only hooks dir must not contain installed hook" >&2; return 1; }
+    assert_contains "$ro_on_out" "Active Git Branch: main" "Daemon session-start must still emit valid payload containing Active Git Branch on read-only hooks dir"
+    assert_contains "$ro_off_out" "Active Git Branch: main" "Cold fallback session-start must still emit valid payload containing Active Git Branch on read-only hooks dir"
+    local ro_doc
+    ro_doc=$(HARNESS_DISABLE_DAEMON=1 "$DOCTOR_SH" --workspace "$ro_repo" --json || true)
+    jq -e '.checks[] | select(.name == "git_hooks") | .status == "WARN" and (.message | contains("not installed"))' <<<"$ro_doc" >/dev/null || {
+      echo "Expected git_hooks WARN (not installed) in doctor output after read-only hooks install skip: $ro_doc" >&2
+      return 1
+    }
+    curl -fsS --unix-socket "$sock_path" "http://localhost/health" >/dev/null || { echo "Daemon must stay healthy after read-only hooks OSError" >&2; return 1; }
+  fi
 }
 
 run_tests "$@"
