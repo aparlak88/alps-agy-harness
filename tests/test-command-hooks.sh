@@ -2272,6 +2272,12 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "source <(echo 'git push origin main')" \
     ". <(echo 'git push origin main')" \
     'x=gh; $x pr create --fill' \
+    'x=gh; "$x" pr create --fill' \
+    '"$(echo gh)" pr create --fill' \
+    '"`echo gh`" pr create --fill' \
+    "bash -c -- 'gh pr create --fill'" \
+    "sh -c -- 'git push origin main'" \
+    "bash -O extglob -c 'gh pr create --fill'" \
     '${CMD} push origin main' \
     '$(echo gh) pr create --fill' \
     '`echo gh` pr create --fill' \
@@ -2356,6 +2362,9 @@ test_virtual_branch_and_pushd_state_tracking() {
   local deny_cmd
   for deny_cmd in \
     "git checkout main && git merge feat/x" \
+    "git checkout -t origin/main && git merge feat/x" \
+    "git checkout --track origin/main && git merge feat/x" \
+    "git switch -t origin/main && git push" \
     "git switch main && git push" \
     "git checkout -b main && git merge feat/x" \
     "git switch -c feat/ok && git push origin HEAD:main" \
@@ -2534,6 +2543,29 @@ EOF
   rc_u2=$?
   set -e
   assert_eq "7" "$rc_u2" "Chained user hook exit code 7 must be preserved"
+
+  # 6b-2. User bash hook with set -e must abort on failing command without running subsequent lines
+  local repo_sete hook_sete marker_sete out_sete rc_sete=0
+  repo_sete=$(make_temp_repo)
+  echo "init" > "$repo_sete/README.md"
+  git -C "$repo_sete" add README.md
+  git -C "$repo_sete" commit -m "chore: init" --quiet
+  hook_sete="$repo_sete/.git/hooks/reference-transaction"
+  marker_sete="$root_dir/sete-should-not-run.txt"
+  cat <<EOF > "$hook_sete"
+#!/usr/bin/env bash
+set -e
+false
+echo SHOULD_NOT_RUN > "$marker_sete"
+EOF
+  chmod +x "$hook_sete"
+  jq -nc --arg ws "$repo_sete" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
+  set +e
+  out_sete=$(cd "$repo_sete" && printf '0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/main\n' | "$hook_sete" prepared 2>&1)
+  rc_sete=$?
+  set -e
+  [ "$rc_sete" -ne 0 ] || { echo "Chained user hook with set -e must fail on false (got rc=$rc_sete, out=$out_sete)" >&2; return 1; }
+  [ ! -e "$marker_sete" ] || { echo "SHOULD_NOT_RUN must not execute when user hook has set -e" >&2; return 1; }
 
   # 6c. Non-POSIX python3 hook must be preserved untouched
   local repo_py hook_py py_orig py_after

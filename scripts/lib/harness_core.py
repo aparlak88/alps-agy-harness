@@ -524,13 +524,10 @@ def ensure_reference_transaction_hook(workspace: Path) -> str:
         f"{_REFERENCE_TRANSACTION_USER_CHAIN_MARKER}\n"
         "_HARNESS_REF_TX_BUFFERED=1\n"
         '_HARNESS_REF_TX_INPUT="$(cat)"\n'
-        "if (\n"
+        "(\n"
         f"{user_body}\n"
-        ') <<< "$_HARNESS_REF_TX_INPUT"; then\n'
-        "  _harness_user_rc=0\n"
-        "else\n"
-        "  _harness_user_rc=$?\n"
-        "fi\n"
+        ') <<< "$_HARNESS_REF_TX_INPUT"\n'
+        "_harness_user_rc=$?\n"
         'if [ "$_harness_user_rc" -ne 0 ]; then\n'
         '  exit "$_harness_user_rc"\n'
         "fi\n"
@@ -1457,13 +1454,18 @@ def _extract_shell_c_payload(tokens: list[str]) -> Optional[str]:
     exe = os.path.basename(tokens[0])
     if exe not in _SHELL_C_EXES:
         return None
+    two_arg_opts = ("-o", "+o", "-O", "+O", "--rcfile", "--init-file")
     i = 1
     n = len(tokens)
+    saw_c = False
     while i < n:
         tok = tokens[i]
         if tok == "--":
+            i += 1
+            if saw_c:
+                return tokens[i] if i < n else ""
             return None
-        if tok in ("-o", "+o", "--rcfile", "--init-file"):
+        if tok in two_arg_opts:
             i += 2
             continue
         if tok.startswith("--"):
@@ -1474,20 +1476,122 @@ def _extract_shell_c_payload(tokens: list[str]) -> Optional[str]:
             continue
         if tok.startswith("-") and len(tok) > 1:
             if "c" in tok[1:]:
-                return tokens[i + 1] if i + 1 < n else ""
+                saw_c = True
             i += 1
             continue
+        if saw_c:
+            return tok
         return None
+    if saw_c:
+        return ""
     return None
 
 
-def _first_command_word_info(raw_seg: str) -> Optional[tuple[str, bool]]:
-    """Return ``(word, was_quoted)`` for the command-position token after assignments and wrappers."""
-    raw_words = _scan_leading_unquoted_words(raw_seg)
+def _scan_words_with_expansion(raw_seg: str) -> list[tuple[str, bool, bool, bool]]:
+    """Return ``(word, was_quoted, lhs_quoted, has_shell_expansion)`` tuples preserving double-quote expansion."""
+    words: list[tuple[str, bool, bool, bool]] = []
+    buf: list[str] = []
+    has_token = False
+    was_quoted = False
+    lhs_quoted = False
+    saw_eq = False
+    has_expansion = False
+    in_single = False
+    in_double = False
+    in_ansi_c = False
+    escape = False
+    i = 0
+    n = len(raw_seg)
+    while i < n:
+        c = raw_seg[i]
+        if escape:
+            buf.append(c)
+            escape = False
+            has_token = True
+            was_quoted = True
+            if not saw_eq:
+                lhs_quoted = True
+            i += 1
+            continue
+        if in_ansi_c:
+            has_token = True
+            was_quoted = True
+            if not saw_eq:
+                lhs_quoted = True
+            if c == "\\":
+                buf.append(c)
+                if i + 1 < n:
+                    buf.append(raw_seg[i + 1])
+                    i += 2
+                    continue
+            elif c == "'":
+                in_ansi_c = False
+            buf.append(c)
+            i += 1
+            continue
+        if c == "\\" and not in_single:
+            escape = True
+            has_token = True
+            was_quoted = True
+            if not saw_eq:
+                lhs_quoted = True
+            i += 1
+            continue
+        if not in_single and not in_double and c == "$" and i + 1 < n and raw_seg[i + 1] == "'":
+            in_ansi_c = True
+            has_token = True
+            was_quoted = True
+            if not saw_eq:
+                lhs_quoted = True
+            buf.append("$'")
+            i += 2
+            continue
+        if c == "'" and not in_double:
+            in_single = not in_single
+            has_token = True
+            was_quoted = True
+            if not saw_eq:
+                lhs_quoted = True
+            i += 1
+            continue
+        if c == '"' and not in_single:
+            in_double = not in_double
+            has_token = True
+            was_quoted = True
+            if not saw_eq:
+                lhs_quoted = True
+            i += 1
+            continue
+        if not in_single and not in_double and c in (" ", "\t", "\r", "\n"):
+            if has_token:
+                words.append(("".join(buf), was_quoted, lhs_quoted, has_expansion))
+                buf = []
+                has_token = False
+                was_quoted = False
+                lhs_quoted = False
+                saw_eq = False
+                has_expansion = False
+            i += 1
+            continue
+        if not in_single and not in_double and c == "=":
+            saw_eq = True
+        if not in_single and c in ("$", "`"):
+            has_expansion = True
+        buf.append(c)
+        has_token = True
+        i += 1
+    if has_token:
+        words.append(("".join(buf), was_quoted, lhs_quoted, has_expansion))
+    return words
+
+
+def _first_command_word_info(raw_seg: str) -> Optional[tuple[str, bool, bool]]:
+    """Return ``(word, was_quoted, has_shell_expansion)`` for the command-position token after assignments and wrappers."""
+    raw_words = _scan_words_with_expansion(raw_seg)
     idx = 0
     saw_assignment = False
     while idx < len(raw_words):
-        tok, was_quoted, lhs_quoted = raw_words[idx]
+        tok, was_quoted, lhs_quoted, has_exp = raw_words[idx]
         if not lhs_quoted and "=" in tok and tok.split("=", 1)[0].isidentifier():
             saw_assignment = True
             idx += 1
@@ -1534,7 +1638,7 @@ def _first_command_word_info(raw_seg: str) -> Optional[tuple[str, bool]]:
                     break
                 probe_idx += 1
             if is_query:
-                return tok, was_quoted
+                return tok, was_quoted, has_exp
             idx = probe_idx
             continue
         if not was_quoted and base == "sudo":
@@ -1554,7 +1658,7 @@ def _first_command_word_info(raw_seg: str) -> Optional[tuple[str, bool]]:
         if not was_quoted and base == "env":
             idx += 1
             while idx < len(raw_words):
-                etok, _, elhs_quoted = raw_words[idx]
+                etok, _, elhs_quoted, _ = raw_words[idx]
                 if etok == "--":
                     idx += 1
                     break
@@ -1567,7 +1671,7 @@ def _first_command_word_info(raw_seg: str) -> Optional[tuple[str, bool]]:
                 else:
                     break
             continue
-        return tok, was_quoted
+        return tok, was_quoted, has_exp
     return None
 
 
@@ -1589,8 +1693,11 @@ def _detect_direct_shell_bypass(raw_seg: str, tokens: list[str], delim: str = ""
     """Detect direct shell, git config/alias, xargs, and GitHub API write bypass vectors."""
     cmd_info = _first_command_word_info(raw_seg)
     if cmd_info is not None:
-        cmd_word, was_quoted = cmd_info
-        if not was_quoted:
+        cmd_word, was_quoted, has_exp = cmd_info
+        if has_exp:
+            if (cmd_word == "$" and delim == "(") or re.search(r"\$[A-Za-z_0-9@*?#!\-{(`]|`", cmd_word):
+                return f"Blocked dynamic variable or command substitution in command position: '{cmd_word}'."
+        elif not was_quoted:
             if (cmd_word == "$" and delim == "(") or re.search(r"\$[A-Za-z_0-9@*?#!\-{(`]|`", cmd_word):
                 return f"Blocked dynamic variable or command substitution in command position: '{cmd_word}'."
 
@@ -1912,6 +2019,7 @@ def _parse_git_branch_switch(seg: list[str], subcmd: str, subcmd_idx: int) -> Op
     pos_args: list[str] = []
     saw_double_dash = False
     is_detach = False
+    has_track = False
 
     while i < n:
         tok = args[i]
@@ -1935,6 +2043,10 @@ def _parse_git_branch_switch(seg: list[str], subcmd: str, subcmd_idx: int) -> Op
             created_branch = tok[2:]
             i += 1
             continue
+        if tok in ("-t", "--track") or tok.startswith("--track="):
+            has_track = True
+            i += 1
+            continue
         if tok in ("-d", "--detach"):
             is_detach = True
             i += 1
@@ -1956,7 +2068,17 @@ def _parse_git_branch_switch(seg: list[str], subcmd: str, subcmd_idx: int) -> Op
     if saw_double_dash or is_detach:
         return None
     if len(pos_args) == 1:
-        return pos_args[0]
+        target = pos_args[0]
+        if has_track:
+            if target.startswith("refs/remotes/"):
+                parts = target[len("refs/remotes/") :].split("/", 1)
+                if len(parts) == 2 and parts[1]:
+                    return parts[1]
+            elif "/" in target:
+                _, tracked = target.split("/", 1)
+                if tracked:
+                    return tracked
+        return target
     return None
 
 

@@ -2244,10 +2244,14 @@ test_faz2_bypass_and_virtual_branch_daemon_parity() {
     "bash -c 'gh pr create --fill'" \
     'eval "gh pr create --fill"' \
     'x=gh; $x pr create --fill' \
+    'x=gh; "$x" pr create --fill' \
+    "bash -c -- 'gh pr create --fill'" \
+    "bash -O extglob -c 'gh pr create --fill'" \
     "git -c core.hooksPath=/tmp/empty commit -m x" \
     "gh api repos/o/r/pulls -X POST -f head=feat/x -f base=main" \
     "curl -X POST https://api.github.com/repos/o/r/pulls" \
-    "git checkout main && git merge feat/x"
+    "git checkout main && git merge feat/x" \
+    "git checkout -t origin/main && git merge feat/x"
   do
     payload=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" \
       '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}')
