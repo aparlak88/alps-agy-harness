@@ -2532,6 +2532,33 @@ test_security_incremental_audit_scope_and_rebase_fallback() {
     echo "Non-int tampered counts must normalize to null: $scope_tamper_mb" >&2; return 1
   }
 
+  # Legacy/empty auditedHeadOid and invalid HEX_OID_RE variants (uppercase, short, 41 chars, non-hex)
+  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+  jq -c 'del(.auditedHeadOid)' "$state_dir/security-pass.json" > "$state_dir/security-pass.json.tmp"
+  mv "$state_dir/security-pass.json.tmp" "$state_dir/security-pass.json"
+  local scope_legacy_empty
+  scope_legacy_empty=$("$STAMP_GATE" security-scope --workspace "$repo")
+  assert_json_field "$scope_legacy_empty" ".mode" "full"
+  assert_json_field "$scope_legacy_empty" ".reason" "initial_audit"
+
+  local bad_oid_val bad_scope_out
+  for bad_oid_val in "" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "gggggggggggggggggggggggggggggggggggggggg"; do
+    "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+    jq -c --arg bad "$bad_oid_val" '.auditedHeadOid = $bad' "$state_dir/security-pass.json" > "$state_dir/security-pass.json.tmp"
+    mv "$state_dir/security-pass.json.tmp" "$state_dir/security-pass.json"
+    bad_scope_out=$("$STAMP_GATE" security-scope --workspace "$repo")
+    assert_json_field "$bad_scope_out" ".mode" "full" "Invalid auditedHeadOid '$bad_oid_val' must fall back to full mode"
+    assert_json_field "$bad_scope_out" ".reason" "initial_audit"
+  done
+  for bad_oid_val in "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "gggggggggggggggggggggggggggggggggggggggg"; do
+    "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+    jq -c --arg bad "$bad_oid_val" '.securityTreeSha = $bad' "$state_dir/security-pass.json" > "$state_dir/security-pass.json.tmp"
+    mv "$state_dir/security-pass.json.tmp" "$state_dir/security-pass.json"
+    bad_scope_out=$("$STAMP_GATE" security-scope --workspace "$repo")
+    assert_json_field "$bad_scope_out" ".mode" "full" "Invalid securityTreeSha '$bad_oid_val' must trigger baseline_tree_mismatch"
+    assert_json_field "$bad_scope_out" ".reason" "baseline_tree_mismatch"
+  done
+
   # Inject git diff failure -> security-scope must fail closed with exit 1 & diffError==true
   "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
   local diff_shim="$parent_dir/diff-fail-bin" real_git_bin

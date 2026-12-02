@@ -409,7 +409,9 @@ def _build_reference_transaction_harness_block() -> str:
             "  else",
             '    _harness_tx_lines="$(cat)"',
             "  fi",
-            '  if [ -n "$(git remote 2>/dev/null || true)" ]; then',
+            '  _harness_remote_rc=0',
+            '  _harness_remotes="$(git remote 2>/dev/null)" || _harness_remote_rc=$?',
+            '  if [ "$_harness_remote_rc" -ne 0 ] || [ -n "$_harness_remotes" ]; then',
             '    while IFS=\' \' read -r _harness_old_oid _harness_new_oid _harness_ref_name || [ -n "${_harness_ref_name:-}" ]; do',
             '      [ -z "$_harness_ref_name" ] && continue',
             '      case "$_harness_ref_name" in',
@@ -418,6 +420,10 @@ def _build_reference_transaction_harness_block() -> str:
             "            0000000000000000000000000000000000000000|0000000000000000000000000000000000000000000000000000000000000000)",
             "              ;;",
             "            *)",
+            '              if [ "$_harness_remote_rc" -ne 0 ]; then',
+            '                echo "[alps-agy-harness] Blocked local update to protected branch \'${_harness_ref_name#refs/heads/}\' (failed to inspect git remotes)." >&2',
+            "                exit 1",
+            "              fi",
             '              _harness_short="${_harness_ref_name#refs/heads/}"',
             '              _harness_remote_oid="$(git rev-parse --verify --quiet "refs/remotes/origin/${_harness_short}" 2>/dev/null || git rev-parse --verify --quiet "${_harness_short}@{upstream}" 2>/dev/null || true)"',
             '              if [ -z "$_harness_remote_oid" ]; then',
@@ -2070,24 +2076,27 @@ def _parse_segment_wrappers(
             dir_cmd_portable = False
             wrapper_ansi_c = wrapper_ansi_c or has_ansi_c
             sudo_shell_mode = False
+            sudo_end_opts = False
             idx += 1
             while idx < len(words):
                 stok, _, _, shas_exp, shas_ansi, shas_glob = words[idx]
-                s_eq_key = stok.split("=", 1)[0].rstrip("+") if "=" in stok else ""
-                if not stok.startswith("-") and (s_eq_key.isidentifier() or s_eq_key.startswith("BASH_FUNC_")):
+                if not stok.startswith("-") and "=" in stok:
                     s_ekey, s_eval = stok.split("=", 1)
-                    err = _check_env_kv(s_ekey.strip().rstrip("+"), s_eval, shas_exp)
-                    if err:
-                        return [], err, None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
-                    idx += 1
-                    continue
-                if not stok.startswith("-"):
+                    s_clean = s_ekey.strip().rstrip("+")
+                    if s_clean and "/" not in s_clean:
+                        err = _check_env_kv(s_clean, s_eval, shas_exp)
+                        if err:
+                            return [], err, None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
+                        idx += 1
+                        continue
+                if sudo_end_opts or not stok.startswith("-"):
                     break
                 if shas_glob:
                     return [], f"Blocked unexpanded glob or brace expansion in wrapper option '{stok}'.", None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
                 if stok == "--":
+                    sudo_end_opts = True
                     idx += 1
-                    break
+                    continue
                 if stok in ("--shell", "--login"):
                     sudo_shell_mode = True
                     idx += 1
@@ -2152,118 +2161,123 @@ def _parse_segment_wrappers(
         if base == "env":
             dir_cmd_portable = False
             wrapper_ansi_c = wrapper_ansi_c or has_ansi_c
+            env_end_opts = False
             idx += 1
             while idx < len(words):
                 etok, _, _, ehas_exp, ehas_ansi, ehas_glob = words[idx]
-                if ehas_glob and etok.startswith("-"):
-                    return [], f"Blocked unexpanded glob or brace expansion in wrapper option '{etok}'.", None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
-                if etok == "--":
-                    idx += 1
-                    break
-                if etok == "--split-string" or etok.startswith("--split-string="):
-                    if splices >= 4:
-                        return [], "Blocked 'env -S' exceeding max recursive split-string depth (4).", None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
-                    del_end = idx + 1
-                    if etok == "--split-string":
-                        if idx + 1 >= len(words):
-                            idx += 1
-                            continue
-                        val_tok, _, _, val_exp, val_ansi, val_glob = words[idx + 1]
-                        if val_exp or val_ansi:
-                            cmd_info = (val_tok, False, val_exp, (val_ansi or wrapper_ansi_c), val_glob)
-                            return words[idx:], None, cmd_info, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
-                        raw_val = val_tok
-                        del_end = idx + 2
-                    else:
-                        if ehas_exp or ehas_ansi:
-                            cmd_info = (etok, False, ehas_exp, (ehas_ansi or wrapper_ansi_c), ehas_glob)
-                            return words[idx:], None, cmd_info, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
-                        raw_val = etok[len("--split-string=") :]
-                    split_args, split_err = _split_env_split_string(raw_val)
-                    if split_err:
-                        return [], split_err, None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
-                    words[idx:del_end] = [
-                        (arg, True, False, ("$" in arg or "`" in arg), False, False) for arg in split_args
-                    ]
-                    splices += 1
-                    continue
-                if etok.startswith("--chdir="):
-                    err = _record_chdir(etok[len("--chdir=") :], ehas_exp, ehas_ansi)
-                    if err:
-                        return [], err, None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
-                    idx += 1
-                    continue
-                if etok in ("-C", "--chdir"):
-                    if idx + 1 < len(words):
-                        d_tok, _, _, d_exp, d_ansi, _ = words[idx + 1]
-                        err = _record_chdir(d_tok, d_exp, d_ansi)
+                if not env_end_opts:
+                    if ehas_glob and etok.startswith("-"):
+                        return [], f"Blocked unexpanded glob or brace expansion in wrapper option '{etok}'.", None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
+                    if etok == "--":
+                        env_end_opts = True
+                        idx += 1
+                        continue
+                    if etok == "--split-string" or etok.startswith("--split-string="):
+                        if splices >= 4:
+                            return [], "Blocked 'env -S' exceeding max recursive split-string depth (4).", None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
+                        del_end = idx + 1
+                        if etok == "--split-string":
+                            if idx + 1 >= len(words):
+                                idx += 1
+                                continue
+                            val_tok, _, _, val_exp, val_ansi, val_glob = words[idx + 1]
+                            if val_exp or val_ansi:
+                                cmd_info = (val_tok, False, val_exp, (val_ansi or wrapper_ansi_c), val_glob)
+                                return words[idx:], None, cmd_info, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
+                            raw_val = val_tok
+                            del_end = idx + 2
+                        else:
+                            if ehas_exp or ehas_ansi:
+                                cmd_info = (etok, False, ehas_exp, (ehas_ansi or wrapper_ansi_c), ehas_glob)
+                                return words[idx:], None, cmd_info, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
+                            raw_val = etok[len("--split-string=") :]
+                        split_args, split_err = _split_env_split_string(raw_val)
+                        if split_err:
+                            return [], split_err, None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
+                        words[idx:del_end] = [
+                            (arg, True, False, ("$" in arg or "`" in arg), False, False) for arg in split_args
+                        ]
+                        splices += 1
+                        continue
+                    if etok.startswith("--chdir="):
+                        err = _record_chdir(etok[len("--chdir=") :], ehas_exp, ehas_ansi)
                         if err:
                             return [], err, None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
-                    idx += 2
-                    continue
-                if etok in ("--unset", "--argv0"):
-                    idx += 2
-                    continue
-                if etok.startswith("--"):
-                    idx += 1
-                    continue
-                if etok == "-":
-                    idx += 1
-                    continue
-                if etok.startswith("-") and len(etok) > 1:
-                    step = 1
-                    spliced = False
-                    for pos, ch in enumerate(etok[1:]):
-                        rem = etok[1 + pos + 1 :]
-                        if ch == "S":
-                            if splices >= 4:
-                                return [], "Blocked 'env -S' exceeding max recursive split-string depth (4).", None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
-                            del_end = idx + 1
-                            if rem:
-                                if ehas_exp or ehas_ansi:
-                                    cmd_info = (etok, False, ehas_exp, (ehas_ansi or wrapper_ansi_c), ehas_glob)
-                                    return words[idx:], None, cmd_info, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
-                                raw_val = rem
-                            elif idx + 1 < len(words):
-                                val_tok, _, _, val_exp, val_ansi, val_glob = words[idx + 1]
-                                if val_exp or val_ansi:
-                                    cmd_info = (val_tok, False, val_exp, (val_ansi or wrapper_ansi_c), val_glob)
-                                    return words[idx:], None, cmd_info, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
-                                raw_val = val_tok
-                                del_end = idx + 2
-                            else:
-                                break
-                            split_args, split_err = _split_env_split_string(raw_val)
-                            if split_err:
-                                return [], split_err, None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
-                            words[idx:del_end] = [
-                                (arg, True, False, ("$" in arg or "`" in arg), False, False) for arg in split_args
-                            ]
-                            splices += 1
-                            spliced = True
-                            break
-                        if ch == "C":
-                            if rem:
-                                err = _record_chdir(rem, ehas_exp, ehas_ansi)
-                            elif idx + 1 < len(words):
-                                d_tok, _, _, d_exp, d_ansi, _ = words[idx + 1]
-                                err = _record_chdir(d_tok, d_exp, d_ansi)
-                                step = 2
-                            else:
-                                err = None
+                        idx += 1
+                        continue
+                    if etok in ("-C", "--chdir"):
+                        if idx + 1 < len(words):
+                            d_tok, _, _, d_exp, d_ansi, _ = words[idx + 1]
+                            err = _record_chdir(d_tok, d_exp, d_ansi)
                             if err:
                                 return [], err, None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
-                            break
-                        if ch in ("u", "P", "a"):
-                            if not rem:
-                                step = 2
-                            break
-                    if spliced:
+                        idx += 2
                         continue
-                    idx += step
-                    continue
-                if "=" in etok and etok.split("=", 1)[0]:
+                    if etok in ("--unset", "--argv0"):
+                        idx += 2
+                        continue
+                    if etok.startswith("--"):
+                        idx += 1
+                        continue
+                    if etok == "-":
+                        idx += 1
+                        continue
+                    if etok.startswith("-") and len(etok) > 1:
+                        step = 1
+                        spliced = False
+                        for pos, ch in enumerate(etok[1:]):
+                            rem = etok[1 + pos + 1 :]
+                            if ch == "S":
+                                if splices >= 4:
+                                    return [], "Blocked 'env -S' exceeding max recursive split-string depth (4).", None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
+                                del_end = idx + 1
+                                if rem:
+                                    if ehas_exp or ehas_ansi:
+                                        cmd_info = (etok, False, ehas_exp, (ehas_ansi or wrapper_ansi_c), ehas_glob)
+                                        return words[idx:], None, cmd_info, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
+                                    raw_val = rem
+                                elif idx + 1 < len(words):
+                                    val_tok, _, _, val_exp, val_ansi, val_glob = words[idx + 1]
+                                    if val_exp or val_ansi:
+                                        cmd_info = (val_tok, False, val_exp, (val_ansi or wrapper_ansi_c), val_glob)
+                                        return words[idx:], None, cmd_info, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
+                                    raw_val = val_tok
+                                    del_end = idx + 2
+                                else:
+                                    break
+                                split_args, split_err = _split_env_split_string(raw_val)
+                                if split_err:
+                                    return [], split_err, None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
+                                words[idx:del_end] = [
+                                    (arg, True, False, ("$" in arg or "`" in arg), False, False) for arg in split_args
+                                ]
+                                splices += 1
+                                spliced = True
+                                break
+                            if ch == "C":
+                                if rem:
+                                    err = _record_chdir(rem, ehas_exp, ehas_ansi)
+                                elif idx + 1 < len(words):
+                                    d_tok, _, _, d_exp, d_ansi, _ = words[idx + 1]
+                                    err = _record_chdir(d_tok, d_exp, d_ansi)
+                                    step = 2
+                                else:
+                                    err = None
+                                if err:
+                                    return [], err, None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
+                                break
+                            if ch in ("u", "P", "a"):
+                                if not rem:
+                                    step = 2
+                                break
+                        if spliced:
+                            continue
+                        idx += step
+                        continue
+                if "=" in etok:
                     ekey, eval_str = etok.split("=", 1)
+                    if not ekey.strip():
+                        return [], "Blocked malformed empty-key assignment in 'env'.", None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
                     err = _check_env_kv(ekey.strip(), eval_str, ehas_exp)
                     if err:
                         return [], err, None, wrapper_chdirs, False, (git_dir_val, git_common_val, git_work_tree_val)
@@ -3950,23 +3964,38 @@ def _inspect_url_file(
                 norm_wkey = dir_key.replace("-", "").replace("_", "")
                 if dir_key == "variable" or dir_key.startswith("expand-") or (norm_wkey.startswith("expand") and norm_wkey != "expand"):
                     return False, True
-                if cfg_state is not None:
-                    if raw_key.startswith("-") and not raw_key.startswith("--") and len(raw_key) >= 2:
-                        sc0 = raw_key[1]
-                        if sc0 in ("d", "F", "T"):
-                            cfg_state["has_write"] = True
-                        elif sc0 == "X":
-                            req_raw = raw_key[2:]
+                curl_bool_short = frozenset("sSfLkviIgGN012346qnjJOpRBZ#")
+                if raw_key.startswith("-") and not raw_key.startswith("--") and len(raw_key) >= 2:
+                    for pos, sc in enumerate(raw_key[1:]):
+                        rem = raw_key[1 + pos + 1 :]
+                        if sc in ("d", "F", "T"):
+                            if cfg_state is not None:
+                                cfg_state["has_write"] = True
+                            break
+                        elif sc == "X":
+                            req_raw = rem
                             if not req_raw:
                                 m_val = re.split(r"[\s=:]+", stripped, maxsplit=1)
                                 req_raw = m_val[1] if len(m_val) > 1 else ""
                             req_m = req_raw.strip("\"' ").upper()
-                            if req_m and req_m not in ("GET", "HEAD"):
+                            if cfg_state is not None and req_m and req_m not in ("GET", "HEAD"):
                                 cfg_state["has_write"] = True
-                        elif sc0 == "K" and len(raw_key) > 2:
+                            break
+                        elif sc == "K":
+                            cfg_arg = rem
+                            if not cfg_arg:
+                                m_val = re.split(r"[\s=:]+", stripped, maxsplit=1)
+                                cfg_arg = m_val[1] if len(m_val) > 1 else ""
+                            try:
+                                cfg_parts = shlex.split(cfg_arg.strip())
+                                cfg_val = cfg_parts[0] if cfg_parts else ""
+                            except ValueError:
+                                return False, True
+                            if not cfg_val:
+                                return False, True
                             nested_cwds = _dedup_paths(list(cwds or []) + [cand.parent])
                             sub_gh, sub_uninsp = _inspect_url_file(
-                                raw_key[2:],
+                                cfg_val,
                                 nested_cwds,
                                 False,
                                 "",
@@ -3978,7 +4007,11 @@ def _inspect_url_file(
                             )
                             if sub_gh or sub_uninsp:
                                 return sub_gh, sub_uninsp
-                    elif norm_wkey in (
+                            break
+                        elif sc not in curl_bool_short:
+                            break
+                if cfg_state is not None and not (raw_key.startswith("-") and not raw_key.startswith("--") and len(raw_key) >= 2):
+                    if norm_wkey in (
                         "data",
                         "dataraw",
                         "databinary",
@@ -4018,7 +4051,7 @@ def _inspect_url_file(
                         req_m = m_val[1].strip("\"' ").upper() if len(m_val) > 1 else ""
                         if req_m and req_m not in ("GET", "HEAD"):
                             cfg_state["has_write"] = True
-                m = re.match(r"^(?:config|-K|--config)\s*(?:=|:|\s)\s*(.+)$", stripped)
+                m = re.match(r"^(?:config|--config)\s*(?:=|:|\s)\s*(.+)$", stripped)
                 if m:
                     nested_raw = m.group(1).strip()
                     try:
@@ -4091,7 +4124,7 @@ def _is_fd_or_stdin_script_path(raw_path: str) -> bool:
     """Return True if ``raw_path`` points to stdin or any ``/dev/fd/<N>`` / ``/proc/.../fd/<N>`` descriptor (or glob thereof)."""
     if raw_path == "-":
         return True
-    norm = os.path.normpath(raw_path)
+    norm = re.sub(r"^/+", "/", os.path.normpath(raw_path))
     if any(ch in norm for ch in ("*", "?", "[")) and (
         norm.startswith(("/dev/", "/proc/"))
         or any(
@@ -4567,11 +4600,27 @@ def _check_git_bypass(tokens: list[str]) -> Optional[str]:
                 break
             if ct == "-u":
                 return "Blocked 'git clone -u' external command execution override."
+            if ct == "--config":
+                kv = c_args[ci + 1] if ci + 1 < cn else ""
+                if _is_blocked_git_config_key(kv):
+                    return f"Blocked 'git clone --config {kv.split('=', 1)[0].strip().lower()}' config override."
+                ci += 2
+                continue
+            if ct.startswith("--config="):
+                kv = ct[len("--config=") :]
+                if _is_blocked_git_config_key(kv):
+                    return f"Blocked 'git clone --config {kv.split('=', 1)[0].strip().lower()}' config override."
+                ci += 1
+                continue
             if ct.startswith("-") and not ct.startswith("--") and len(ct) > 1:
                 for pos, ch in enumerate(ct[1:]):
                     rem = ct[1 + pos + 1 :]
                     if ch == "u":
                         return "Blocked 'git clone -u' external command execution override."
+                    if ch == "c":
+                        kv = rem if rem else (c_args[ci + 1] if ci + 1 < cn else "")
+                        if _is_blocked_git_config_key(kv):
+                            return f"Blocked 'git clone -c {kv.split('=', 1)[0].strip().lower()}' config override."
                     if ch in clone_val_short:
                         if not rem:
                             ci += 1
@@ -5375,11 +5424,15 @@ def _expand_shell_c_segments(
             saw_sq_cmd_sub = True
         if (
             "$((" in raw_seg
-            or raw_seg.lstrip().startswith("((")
+            or re.sub(
+                r"^(?:!\s*|\{\s*|(?:if|elif|while|until|then|else|do|for)\b\s*)+",
+                "",
+                _strip_unquoted_redirections(raw_seg).lstrip(),
+            ).startswith("((")
             or re.search(r"(?:^|[\s;|&(])(?:for|if|elif|while|until)\s+\(\(", raw_seg)
             or re.search(r"\[\[[^\]]+\s-(?:eq|ne|lt|le|gt|ge)\s", raw_seg)
             or re.search(r"\$\{[A-Za-z_][A-Za-z_0-9]*\[[^\]]+\]", raw_seg)
-            or re.search(r"\$\{[A-Za-z_][A-Za-z_0-9]*:(?![-=+?])[^}]+\}", raw_seg)
+            or re.search(r"\$\{(?:[A-Za-z_][A-Za-z_0-9]*|[@*]|[0-9]+):(?![-=+?])[^}]+\}", raw_seg)
             or any("$((" in hb for hb in seg_heredocs)
             or (seg and seg[0] == "let")
             or (seg and seg[0] in ("declare", "typeset", "local", "readonly") and any(t.startswith("-") and not t.startswith("--") and "i" in t[1:] for t in seg[1:]))
@@ -6692,9 +6745,8 @@ def evaluate_pre_edit(
 
 
 def _parse_git_invocation(seg: list[str], seg_cwd: Path) -> tuple[str, Path, int]:
-    """Return ``(git_subcommand, effective_target_dir, subcommand_index)`` honoring ``-C``, ``--work-tree``, and ``--git-dir``."""
+    """Return ``(git_subcommand, effective_target_dir, subcommand_index)`` honoring ``-C``, ``--git-dir``, and consuming ``--work-tree``."""
     cwd_target = seg_cwd
-    explicit_work_tree: Optional[Path] = None
     git_dir_val = ""
     i = 1
     n = len(seg)
@@ -6714,7 +6766,7 @@ def _parse_git_invocation(seg: list[str], seg_cwd: Path) -> tuple[str, Path, int
             except (OSError, IndexError):
                 pass
             return gd_path
-        return explicit_work_tree if explicit_work_tree is not None else cwd_target
+        return cwd_target
 
     while i < n:
         tok = seg[i]
@@ -6730,12 +6782,10 @@ def _parse_git_invocation(seg: list[str], seg_cwd: Path) -> tuple[str, Path, int
             continue
         if tok == "--work-tree":
             if i + 1 < n:
-                explicit_work_tree = _resolve_dir_arg(cwd_target, seg[i + 1], physical=True)
                 i += 2
                 continue
             break
         if tok.startswith("--work-tree="):
-            explicit_work_tree = _resolve_dir_arg(cwd_target, tok[len("--work-tree=") :], physical=True)
             i += 1
             continue
         if tok == "--git-dir":

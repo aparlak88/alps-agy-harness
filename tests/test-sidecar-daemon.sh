@@ -1380,6 +1380,108 @@ while True:
 
   probe_sym=$(HARNESS_DAEMON_SOCK="$link_sock" python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.probe_daemon_health()[0])' "$REPO_ROOT/scripts/lib")
   assert_eq "False" "$probe_sym" "probe_daemon_health must refuse symlink socket"
+
+  # 3. Isolated harness_is_safe_daemon_socket checks inside 0700 dir (regular file, 0666 socket mode, 0600 socket mode)
+  local iso_dir reg_file
+  iso_dir=$(mktemp -d "/tmp/hd-t10i.XXXXXX")
+  _TD_DIRS+=("$iso_dir")
+  chmod 0700 "$iso_dir"
+  reg_file="$iso_dir/d.sock"
+  : > "$reg_file"
+  chmod 0600 "$reg_file"
+  if harness_is_safe_daemon_socket "$reg_file"; then
+    echo "harness_is_safe_daemon_socket must reject regular file" >&2; return 1
+  fi
+  rm -f "$reg_file"
+
+  if ! _should_skip_nonexec_mode_for_root; then
+    chmod 0700 "$sock_dir"
+    chmod 0666 "$rogue_sock"
+    if harness_is_safe_daemon_socket "$rogue_sock"; then
+      echo "harness_is_safe_daemon_socket must reject 0666 group/world-writable socket inside 0700 dir" >&2; return 1
+    fi
+    chmod 0600 "$rogue_sock"
+    harness_is_safe_daemon_socket "$rogue_sock" || { echo "harness_is_safe_daemon_socket must accept 0600 socket inside 0700 dir" >&2; return 1; }
+  fi
+
+  # 4. HARNESS_AUTO_START_DAEMON=0 & unsafe-dir / recover / wait-ticks paths
+  local noauto_dir noauto_sock recover_dir recover_sock unsafe_dir unsafe_sock
+  noauto_dir=$(mktemp -d "/tmp/hd-t10na.XXXXXX")
+  recover_dir=$(mktemp -d "/tmp/hd-t10rc.XXXXXX")
+  unsafe_dir=$(mktemp -d "/tmp/hd-t10un.XXXXXX")
+  _TD_DIRS+=("$noauto_dir" "$recover_dir" "$unsafe_dir")
+  chmod 0700 "$noauto_dir" "$recover_dir"
+  chmod 0755 "$unsafe_dir"
+  noauto_sock="$noauto_dir/d.sock"
+  recover_sock="$recover_dir/d.sock"
+  unsafe_sock="$unsafe_dir/d.sock"
+
+  if HARNESS_AUTO_START_DAEMON=0 harness_ensure_daemon "$noauto_sock"; then
+    echo "harness_ensure_daemon must return 1 when HARNESS_AUTO_START_DAEMON=0" >&2; return 1
+  fi
+  if HARNESS_AUTO_START_DAEMON=0 HARNESS_DAEMON_SOCK="$noauto_sock" harness_daemon_call "/health" "{}"; then
+    echo "harness_daemon_call must fail when socket missing and HARNESS_AUTO_START_DAEMON=0" >&2; return 1
+  fi
+  [ ! -e "$noauto_sock" ] || { echo "Socket must not be created when HARNESS_AUTO_START_DAEMON=0" >&2; return 1; }
+
+  if HARNESS_AUTO_START_DAEMON=1 harness_ensure_daemon "$unsafe_sock"; then
+    echo "harness_ensure_daemon must refuse 0755 unsafe sock_dir" >&2; return 1
+  fi
+  [ ! -e "$unsafe_sock" ] || { echo "Unsafe 0755 dir must not spawn daemon socket" >&2; return 1; }
+
+  # Bind then close a 0600 socket so harness_is_safe_daemon_socket passes and first curl hits rc=7, triggering recover
+  python3 -B -c '
+import os, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1])
+os.chmod(sys.argv[1], 0o600)
+s.close()
+' "$recover_sock"
+  local rec_resp rec_pid
+  rec_resp=$(HARNESS_DISABLE_DAEMON=0 HARNESS_AUTO_START_DAEMON=1 HARNESS_DAEMON_SOCK="$recover_sock" HARNESS_DAEMON_DATA_DIR="$recover_dir/data" HARNESS_SKIP_SHELL_PATH_SYNC=1 HARNESS_DAEMON_STARTUP_WAIT_TICKS=40 harness_daemon_call "/hook/pre-command" "$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "git status"}}}')")
+  assert_json_field "$rec_resp" ".decision" "allow" "harness_daemon_call must recover from stale rc=7 socket and evaluate request"
+  if [ -f "$recover_dir/d.pid" ]; then
+    rec_pid=$(cat "$recover_dir/d.pid" 2>/dev/null || true)
+    [ -n "$rec_pid" ] && _TD_PIDS+=("$rec_pid")
+  fi
+  local wait0_dir
+  wait0_dir=$(mktemp -d "/tmp/hd-t10w0.XXXXXX")
+  _TD_DIRS+=("$wait0_dir")
+  chmod 0700 "$wait0_dir"
+  if HARNESS_AUTO_START_DAEMON=1 HARNESS_DAEMON_STARTUP_WAIT_TICKS=0 HARNESS_DAEMON_DATA_DIR="$wait0_dir/data" HARNESS_SKIP_SHELL_PATH_SYNC=1 harness_ensure_daemon "$wait0_dir/d.sock"; then
+    echo "wait ticks=0 with missing socket must fail readiness check" >&2; return 1
+  fi
+  if [ -f "$wait0_dir/d.pid" ]; then
+    rec_pid=$(cat "$wait0_dir/d.pid" 2>/dev/null || true)
+    [ -n "$rec_pid" ] && _TD_PIDS+=("$rec_pid")
+  fi
+
+  # 5. Daemon PATH enrichment without HARNESS_SKIP_SHELL_PATH_SYNC=1
+  local path_tmp path_home fake_shell extra_bin
+  path_tmp="${TMPDIR:-/tmp}"
+  path_tmp="${path_tmp%/}"
+  path_home=$(mktemp -d "$path_tmp/hd-t10ph.XXXXXX")
+  _TD_DIRS+=("$path_home")
+  mkdir -p "$path_home/.local/bin" "$path_home/shell-tools"
+  fake_shell="$path_home/fake-shell.sh"
+  extra_bin="$path_home/shell-tools"
+  cat <<EOF > "$fake_shell"
+#!/usr/bin/env bash
+printf '%s' "$extra_bin"
+EOF
+  chmod +x "$fake_shell"
+  env -u HARNESS_SKIP_SHELL_PATH_SYNC HOME="$path_home" SHELL="$fake_shell" PATH="/usr/bin:/bin" \
+    python3 -B -c '
+import os, sys, importlib.util
+spec = importlib.util.spec_from_file_location("hd_mod", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.enrich_startup_path()
+parts = os.environ["PATH"].split(os.pathsep)
+assert sys.argv[2] in parts, f"Expected fallback .local/bin in PATH: {parts}"
+assert sys.argv[3] in parts, f"Expected login-shell dir in PATH: {parts}"
+assert mod._PATH_SYNC_DONE is True
+' "$DAEMON_PY" "$path_home/.local/bin" "$extra_bin"
 }
 
 test_linked_git_worktree_tracking() {

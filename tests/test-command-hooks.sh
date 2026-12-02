@@ -1663,7 +1663,74 @@ EOF
   out_merge_allow=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
   assert_json_field "$out_merge_allow" ".decision" "allow" "Local merge must allow after tdd-pass.json stamp"
 
-  # 2b. C3 & I2: Local merge must deny FAIL 0/0, PASS with importantGaps=1, and stale tdd-pass.json (each unmasked)
+  # 2b. C3 & I2: Local merge must deny security-pass.json and tdd-pass.json tamper/missing/stale states
+  git -C "$repo" checkout main --quiet
+  local sec_file="$repo/.harness/state/feat-calc/security-pass.json"
+  local out_sec_fail out_sec_imp out_sec_stale out_sec_missing
+  jq -c '.verdict = "FAIL" | .criticalCount = 0 | .importantCount = 0' "$sec_file" > "$sec_file.tmp" && mv "$sec_file.tmp" "$sec_file"
+  out_sec_fail=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_sec_fail" ".decision" "deny" "Local merge must deny FAIL security-pass.json"
+  assert_contains "$(printf '%s' "$out_sec_fail" | jq -r '.reason')" "security-pass.json"
+
+  jq -c '.verdict = "PASS" | .criticalCount = 0 | .importantCount = 1' "$sec_file" > "$sec_file.tmp" && mv "$sec_file.tmp" "$sec_file"
+  out_sec_imp=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_sec_imp" ".decision" "deny" "Local merge must deny importantCount=1 security-pass.json"
+  assert_contains "$(printf '%s' "$out_sec_imp" | jq -r '.reason')" "security-pass.json"
+
+  jq -c '.verdict = "PASS" | .criticalCount = 0 | .importantCount = 0 | .securityTreeSha = "0000000000000000000000000000000000000000"' "$sec_file" > "$sec_file.tmp" && mv "$sec_file.tmp" "$sec_file"
+  out_sec_stale=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_sec_stale" ".decision" "deny" "Local merge must deny stale securityTreeSha security-pass.json"
+  assert_contains "$(printf '%s' "$out_sec_stale" | jq -r '.reason')" "securityTreeSha"
+
+  rm -f "$sec_file"
+  out_sec_missing=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_sec_missing" ".decision" "deny" "Local merge must deny missing security-pass.json"
+  assert_contains "$(printf '%s' "$out_sec_missing" | jq -r '.reason')" "security-pass.json"
+
+  git -C "$repo" checkout feat/calc --quiet
+  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
+
+  # Verify test-only commit keeps security-pass.json valid (only canon + tdd refreshed -> local merge allows)
+  mkdir -p "$repo/tests"
+  echo "export const testCalc = () => true;" > "$repo/tests/calc.test.ts"
+  cat << 'EOF' > "$repo/docs/walkthroughs/2026-11-26-calc.md"
+# Calc Walkthrough
+
+```mermaid
+flowchart LR
+  Calc --> Tests
+```
+
+```mermaid
+sequenceDiagram
+  Test->>Calc: verify()
+```
+
+## Dosya Bazlı Değişiklik Analizi
+
+### `src/Calc.ts` — [ÜRETİLDİ] (`Domain`)
+- **Ne Değişti / Ne Üretildi?:** `add` ve hesaplama fonksiyonları eklendi.
+- **Neden Değişti / Neden Üretildi?:** TDD gereği kod değişikliği ayrıştırıldı.
+
+### `tests/calc.test.ts` — [ÜRETİLDİ] (`Tests`)
+- **Ne Değişti / Ne Üretildi?:** `testCalc` birim testi eklendi.
+- **Neden Değişti / Neden Üretildi?:** Test-only commit sonrası `security-pass.json` tazeliğinin korunduğunu doğrulamak için eklendi.
+
+## Teknik Terimler Sözlüğü
+
+| Terim | Açıklama |
+| :--- | :--- |
+| SecurityTreeSha | Yalnızca üretim ve kanca yüzeylerini izleyen özet |
+EOF
+  git -C "$repo" add tests/calc.test.ts docs/walkthroughs/2026-11-26-calc.md
+  git -C "$repo" commit -m "test: add calc unit test" --quiet
+  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Calc.ts" --allow-file "tests/calc.test.ts"
+  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  git -C "$repo" checkout main --quiet
+  local out_merge_test_only
+  out_merge_test_only=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_merge_test_only" ".decision" "allow" "Local merge must allow after test-only commit when canon+tdd refreshed without re-stamping security"
+
   local tdd_file="$repo/.harness/state/feat-calc/tdd-pass.json"
   local out_merge_fail out_merge_imp out_merge_stale
   jq -c '.verdict = "FAIL" | .criticalGaps = 0 | .importantGaps = 0' "$tdd_file" > "$tdd_file.tmp" && mv "$tdd_file.tmp" "$tdd_file"
@@ -2304,6 +2371,9 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
   printf 'config = inner.cfg\n' > "$cfg_dir/sub/nested-cwd-outer.cfg"
   printf 'url = https://example.com/ok\n' > "$cfg_dir/sub/inner.cfg"
   printf 'url = https://api.github.com/repos/o/r/pulls\nrequest = POST\n' > "$repo/inner.cfg"
+  printf -- '-sd '\''{}'\''\n' > "$cfg_dir/cluster-d.cfg"
+  printf -- '-sX POST\n' > "$cfg_dir/cluster-x.cfg"
+  printf -- '-sK %s/nested-inner.cfg\n' "$cfg_dir" > "$cfg_dir/cluster-k.cfg"
   mkfifo "$cfg_dir/fifo.cfg"
 
   local out
@@ -2784,7 +2854,27 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "command gh api graphql -f query=\"\$Q\":::Blocked 'gh api graphql'" \
     'echo "$(function foo { case x in x) gh pr create --fill;; esac; }; foo)":::PR creation blocked' \
     'echo "$(time -p case x in x) gh pr create --fill;; esac)":::PR creation blocked' \
-    'echo "$(repeat 1 case x in x) gh pr create --fill;; esac)":::PR creation blocked'
+    'echo "$(repeat 1 case x in x) gh pr create --fill;; esac)":::PR creation blocked' \
+    "env -- 'GIT_CONFIG_GLOBAL=/tmp/evil' git status:::Blocked 'GIT_CONFIG_GLOBAL'" \
+    "env -- 'BASH_ENV=/tmp/e' bash -c true:::Blocked 'BASH_ENV'" \
+    "env -- 'BASH_FUNC_echo%%=() { :; }' bash -c hi:::Blocked 'BASH_FUNC_echo%%'" \
+    "env -- 'FOO=1' gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    "env -- 'a-b=1' git push origin main:::Direct push to main/master" \
+    "env -- -x=1 gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    "sudo 'a-b=1' git push origin main:::Direct push to main/master" \
+    "git -C $repo --work-tree=/tmp push origin main:::Direct push to main/master" \
+    "GIT_WORK_TREE=/tmp git push origin main:::Direct push to main/master" \
+    "curl -K $cfg_dir/cluster-d.cfg https://api.github.com/repos/o/r/pulls:::Blocked 'curl' write request" \
+    "curl -K $cfg_dir/cluster-x.cfg https://api.github.com/repos/o/r/pulls:::Blocked 'curl' write request" \
+    "curl -K $cfg_dir/cluster-k.cfg -X POST:::Blocked 'curl' config file" \
+    "git clone -c core.fsmonitor=evil https://example.com/r.git /tmp/r:::Blocked 'git clone -c core.fsmonitor'" \
+    "git clone -qc core.sshCommand=evil https://example.com/r.git /tmp/r:::Blocked 'git clone -c core.sshcommand'" \
+    "git clone --config=core.hooksPath=/tmp https://example.com/r.git /tmp/r:::Blocked 'git clone --config core.hookspath'" \
+    "bash //dev/stdin:::stdin/fd" \
+    "bash //proc/self/fd/0:::stdin/fd" \
+    'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; ! ((s))'\'':::arithmetic evaluation' \
+    'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; { ((s)); }'\'':::arithmetic evaluation' \
+    'bash -c '\''x=0; s='\''"'\''a[$(id)]'\''"'\''; echo "${@:$x:1}"'\'':::arithmetic evaluation'
   do
     deny_cmd="${entry%:::*}"
     expected_reason="${entry##*:::}"
@@ -3402,6 +3492,47 @@ EOF
   touch "$repo_ign/.harness-ignore"
   jq -nc --arg ws "$repo_ign" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
   [ ! -e "$repo_ign/.git/hooks/reference-transaction" ] || { echo ".harness-ignore repo must not receive reference-transaction hook" >&2; return 1; }
+
+  # 8. Fail-closed git remote error & born-HEAD / SHA-256 zero-OID boundary checks
+  local mock_remote_bin real_git_for_ref rc_rem_err=0 rem_err_out=""
+  mock_remote_bin="$root_dir/mock-git-remote-fail"
+  real_git_for_ref=$(command -v git)
+  mkdir -p "$mock_remote_bin"
+  cat <<EOF > "$mock_remote_bin/git"
+#!/usr/bin/env bash
+if [ "\${1:-}" = "remote" ]; then
+  echo "fatal: remote inspection failed" >&2
+  exit 128
+fi
+exec "$real_git_for_ref" "\$@"
+EOF
+  chmod +x "$mock_remote_bin/git"
+  set +e
+  rem_err_out=$(cd "$repo" && printf '1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 refs/heads/main\n' | PATH="$mock_remote_bin:$PATH" "$hook_path" prepared 2>&1)
+  rc_rem_err=$?
+  set -e
+  [ "$rc_rem_err" -ne 0 ] || { echo "git remote error must fail closed on refs/heads/main" >&2; return 1; }
+  assert_contains "$rem_err_out" "failed to inspect git remotes"
+  (cd "$repo" && printf '1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 refs/heads/feat/x\n' | PATH="$mock_remote_bin:$PATH" "$hook_path" prepared)
+
+  # Born HEAD with 40-zero and 64-zero old OID and missing remote-tracking ref must be blocked
+  set +e
+  (cd "$del_ref_repo" && printf '0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/main\n' | "$del_ref_repo/.git/hooks/reference-transaction" prepared >/dev/null 2>&1)
+  rc_rem_err=$?
+  set -e
+  [ "$rc_rem_err" -ne 0 ] || { echo "Born HEAD with 40-zero old OID and no remote tracking ref must be blocked" >&2; return 1; }
+  set +e
+  (cd "$del_ref_repo" && printf '0000000000000000000000000000000000000000000000000000000000000000 1111111111111111111111111111111111111111111111111111111111111111 refs/heads/main\n' | "$del_ref_repo/.git/hooks/reference-transaction" prepared >/dev/null 2>&1)
+  rc_rem_err=$?
+  set -e
+  [ "$rc_rem_err" -ne 0 ] || { echo "Born HEAD with 64-zero sha256 old OID and no remote tracking ref must be blocked" >&2; return 1; }
+
+  # Unborn HEAD with 64-zero sha256 old OID and configured remote without tracking refs must allow initial commit
+  local unborn_sha256_repo
+  unborn_sha256_repo=$(make_temp_repo)
+  git -C "$unborn_sha256_repo" remote add origin "$bare_remote"
+  jq -nc --arg ws "$unborn_sha256_repo" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
+  (cd "$unborn_sha256_repo" && printf '0000000000000000000000000000000000000000000000000000000000000000 1111111111111111111111111111111111111111111111111111111111111111 refs/heads/main\n' | "$unborn_sha256_repo/.git/hooks/reference-transaction" prepared)
 }
 
 test_reference_transaction_hook_installer_branches() {
