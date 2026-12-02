@@ -1741,7 +1741,6 @@ def _strip_unquoted_redirections(raw_seg: str) -> str:
                 t_double = False
                 t_ansi_c = False
                 t_escape = False
-                t_paren_depth = 0
                 while j < n:
                     tc = raw_seg[j]
                     if t_escape:
@@ -1782,13 +1781,7 @@ def _strip_unquoted_redirections(raw_seg: str) -> str:
                             j = t_exp[0]
                             continue
                     if not t_single and not t_double:
-                        if tc == "(":
-                            t_paren_depth += 1
-                        elif tc == ")":
-                            if t_paren_depth == 0:
-                                break
-                            t_paren_depth -= 1
-                        elif t_paren_depth == 0 and tc in (" ", "\t", "\r", "\n", "<", ">", ";", "|", "&"):
+                        if tc in (" ", "\t", "\r", "\n", "<", ">", "(", ")", ";", "|", "&"):
                             break
                     j += 1
                 if out and out[-1] not in (" ", "\t", "\r", "\n"):
@@ -3966,8 +3959,8 @@ def _inspect_url_file(
                 continue
             unesc_lines.append(
                 re.sub(
-                    r"'[^']*'|\"((?:[^\"\\]|\\.)*)(?:\"|$)",
-                    lambda m: m.group(0) if m.group(1) is None else ('"' + re.sub(r"\\(.)", r"\1", m.group(1)) + '"'),
+                    r"'[^']*'|\"((?:[^\"\\]|\\.)*(?:\\(?=$))?)(?:\"|$)",
+                    lambda m: m.group(0) if m.group(1) is None else ('"' + re.sub(r"\\(.|$)", r"\1", m.group(1)) + '"'),
                     ln,
                 )
             )
