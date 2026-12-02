@@ -2266,6 +2266,8 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
   printf 'url = "https://example.com/ok"\n' > "$cfg_dir/benign.cfg"
   printf 'url = "https://api.github.com/repos/o/r/pulls"\n' > "$cfg_dir/nested-inner.cfg"
   printf 'config = "%s/nested-inner.cfg"\n' "$cfg_dir" > "$cfg_dir/nested-outer.cfg"
+  printf 'config: "%s/nested-inner.cfg"\n' "$cfg_dir" > "$cfg_dir/colon-outer.cfg"
+  python3 -c 'import sys; open(sys.argv[1], "wb").write(b"# benign\n" * 40000)' "$cfg_dir/oversize.cfg"
   printf 'https://api.github.com/repos/o/r/merges\n' > "$cfg_dir/urls-evil.txt"
   printf 'https://example.com/ok\n' > "$cfg_dir/urls-benign.txt"
   mkfifo "$cfg_dir/fifo.cfg"
@@ -2473,8 +2475,31 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "git -c diff.external='sh -c \"gh pr create --fill\"' diff HEAD~1 HEAD:::Blocked 'git -c diff.external'" \
     "git -c core.sshCommand='gh pr create --fill' fetch:::Blocked 'git -c core.sshcommand'" \
     "git -c filter.x.clean='gh pr create --fill' status:::Blocked 'git -c filter.x.clean'" \
+    "git -p -c pager.status='gh pr create --fill' status:::Blocked 'git -c pager.status'" \
+    "GIT_EXTERNAL_DIFF='gh pr create --fill' git diff HEAD~1 HEAD:::GIT_CONFIG" \
+    "GIT_SSH_COMMAND='gh pr create --fill' git fetch:::GIT_CONFIG" \
+    "curl --noproxy -G -d '{\"head\":\"feat/x\"}' https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl --noproxy -g -X POST 'https://{api}.github.com/repos/o/r/pulls':::Blocked 'curl'" \
+    "curl -X POST --noproxy -XGET https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl -G -T body.json https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl -K $cfg_dir/colon-outer.cfg:::Blocked 'curl' config file" \
+    "curl -K $cfg_dir/oversize.cfg:::Blocked uninspectable 'curl --config'" \
+    "curl -X POST 'https://api.github.com:[4-4]43/repos/o/r/pulls':::Blocked 'curl'" \
+    "wget --method=POST --exclude-domains --method=GET https://api.github.com/repos/o/r/pulls:::Blocked 'wget'" \
+    "trap 'gh pr create --fill' EXIT:::Blocked 'trap'" \
+    "alias p='gh pr create --fill':::Blocked 'alias'" \
+    "echo 'gh pr create' | source /dev/stdin:::piped stdin" \
+    "echo \${x:-<<'EOF'}"$'\n'"gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    $'x() { :; }; (( 1 << x ))\ngit -c core.hooksPath=/tmp/empty commit --no-verify -m x\nx:::Blocked '\''git -c core.hookspath'\''' \
+    $'cat <<\'EOF\'\nhello:::Blocked unterminated heredoc' \
+    $'cat <<EOF\n$(gh pr create\nEOF:::malformed or unterminated command substitution in heredoc' \
+    $'echo "$(echo \'"\')" ; gh pr create --fill # \':::PR creation blocked|||Pull requests are required' \
+    $'echo "${x:-"\'"}" ; git -c core.hooksPath=/tmp/empty commit --no-verify -m x:::Blocked '\''git -c core.hookspath'\''' \
+    $'echo "${x:-\'$(gh pr create --fill)\'}" :::PR creation blocked|||Pull requests are required' \
+    $'echo "${x:-"\'"}$(gh pr create --fill)":::PR creation blocked|||Pull requests are required' \
+    "echo 'unterminated:::Blocked malformed or unterminated" \
     $'cat <<EOF\n\' $(gh pr create --fill) \'\nEOF:::PR creation blocked|||Pull requests are required' \
-    $'cat <<EOF\n\' $(gh pr create --fill) \'\n:::Blocked unterminated unquoted heredoc'
+    $'cat <<EOF\n\' $(gh pr create --fill) \'\n:::Blocked unterminated'
   do
     deny_cmd="${entry%%:::*}"
     expected_reason="${entry#*:::}"
@@ -2524,6 +2549,11 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "curl -G -d 'q=test' https://api.github.com/search/code" \
     "wget --post-data='{}' -i $cfg_dir/urls-benign.txt" \
     "zsh -onoclobber -c 'echo ok'" \
+    "trap -p" \
+    "trap - EXIT" \
+    "alias" \
+    'echo "$(echo "'"'"'")" ; echo done' \
+    $'echo "${x:-"\'"}" ; echo done' \
     "{ echo ok; }" \
     $'cat <<\'EOF\'\n\' $(gh pr create --fill) \'\nEOF' \
     "echo ok | xargs echo" \
@@ -2578,6 +2608,7 @@ test_virtual_branch_and_pushd_state_tracking() {
   git -C "$other_repo" config user.name "Harness Test"
   git -C "$other_repo" config user.email "harness@test.local"
   git -C "$other_repo" checkout -B main origin/main --quiet
+  git -C "$other_repo" branch feat/safe HEAD --quiet
 
   local out
   # 1. Virtual branch switch to main/master followed by merge/push/PR -> deny (with .reason check)
@@ -2622,6 +2653,10 @@ test_virtual_branch_and_pushd_state_tracking() {
     "env -C ../other-repo git merge feat/x:::Direct git merge into main/master" \
     "env --chdir=../other-repo git push:::Direct push to main/master" \
     "sudo -D ../other-repo git push:::Direct push to main/master" \
+    "git push origin +main:::Direct push to main/master" \
+    "git push origin +refs/heads/main:::Direct push to main/master" \
+    "pushd ../other-repo && pushd /tmp && pushd /var && pushd +2 && git push:::Direct push to main/master" \
+    "CDPATH=.. cd other-repo && git push:::Direct push to main/master" \
     "bash -c 'git checkout main && git merge feat/x':::Direct git merge into main/master"
   do
     deny_cmd="${entry%%:::*}"
@@ -2645,6 +2680,10 @@ test_virtual_branch_and_pushd_state_tracking() {
     "git checkout nonexistent && true || git push" \
     "false && git checkout feat/x && true || git merge feat/x" \
     "false && pushd ../repo && true || git push" \
+    "git checkout . && git push" \
+    "git checkout HEAD && git push" \
+    "git checkout @ && git push" \
+    "git checkout README.md && git merge feat/x" \
     "bash -c 'git checkout nonexistent' || git push"
   do
     out=$(jq -nc --arg ws "$other_repo" --arg cmd "$main_deny_cmd" \
