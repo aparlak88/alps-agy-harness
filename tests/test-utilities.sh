@@ -946,10 +946,13 @@ EOF
   assert_json_field "$nonexec_json" '.checks[] | select(.name=="git_hooks") | .status' "WARN"
   assert_contains "$(printf '%s' "$nonexec_json" | jq -r '.checks[] | select(.name=="git_hooks") | .message')" "not executable"
 
-  # 2d. Outdated/stale harness block, START-without-END, and inverted END-before-START -> WARN (no crash)
+  # 2d. Outdated/stale harness block, missing env-reset prefix, START-without-END, and inverted END-before-START -> WARN (no crash)
+  local current_block_no_unset
+  current_block_no_unset=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import harness_core; print("#!/usr/bin/env bash\n" + harness_core._build_reference_transaction_harness_block())' "$REPO_ROOT/scripts/lib")
   local corrupt_hook
   for corrupt_hook in \
     $'#!/usr/bin/env bash\n# >>> ALPS-AGY-HARNESS-REF-TX-START\necho stale\n# <<< ALPS-AGY-HARNESS-REF-TX-END\n' \
+    "$current_block_no_unset" \
     $'#!/usr/bin/env bash\n# >>> ALPS-AGY-HARNESS-REF-TX-START\necho missing_end\n' \
     $'#!/usr/bin/env bash\n# <<< ALPS-AGY-HARNESS-REF-TX-END\n# >>> ALPS-AGY-HARNESS-REF-TX-START\n'
   do
