@@ -2283,23 +2283,62 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     '"$(echo gh)" pr create --fill:::command position' \
     '"`echo gh`" pr create --fill:::command position' \
     "bash -c -- 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "bash -c - 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "bash -euo pipefail -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "bash -co errexit 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "bash -cO extglob 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "bash -c -euo pipefail 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "bash <(echo 'gh pr create --fill'):::process substitution" \
+    "echo 'gh pr create --fill' | bash:::piped stdin execution" \
+    "bash <<< 'gh pr create --fill':::heredoc/here-string" \
+    "bash -s:::stdin script execution" \
+    "<(echo foo):::process substitution in command position" \
     "sh -c -- 'git push origin main':::Direct push to main/master" \
     "bash -O extglob -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
     '${CMD} push origin main:::command position' \
     '$(echo gh) pr create --fill:::command position' \
     '`echo gh` pr create --fill:::command position' \
+    'echo "$(gh pr create --fill)":::PR creation blocked|||Pull requests are required' \
+    'x="$(gh pr create --fill)":::PR creation blocked|||Pull requests are required' \
+    'echo `gh pr create --fill`:::PR creation blocked|||Pull requests are required' \
+    "\$'gh' pr create --fill:::ANSI-C" \
+    "\$'git' push origin HEAD:main:::ANSI-C" \
+    "\$'eval' \"gh pr create --fill\":::ANSI-C" \
+    "\$'env' \$x pr create --fill:::ANSI-C" \
+    "x=gh; 'env' \$x pr create --fill:::command position" \
+    "x=gh; \\env \$x pr create --fill:::command position" \
+    "x=gh; 'command' \$x pr create --fill:::command position" \
+    "x=gh; 'exec' \$x pr create --fill:::command position" \
+    'x=gh; env -S"$x pr create --fill":::command position' \
+    "x=gh; sudo \$x pr create --fill:::command position" \
+    "x=gh; exec \$x pr create --fill:::command position" \
+    "x=gh; nohup \$x pr create --fill:::command position" \
+    "x=gh; time \$x pr create --fill:::command position" \
+    "x=gh; command \$x pr create --fill:::command position" \
     "echo feat | xargs git push origin main:::Blocked 'xargs'" \
+    "echo main | xargs -n 1 git push origin:::Blocked 'xargs'" \
+    "echo main | xargs -- git push origin:::Blocked 'xargs'" \
+    "echo main | xargs env FOO=1 git push origin:::Blocked 'xargs'" \
+    "echo main | xargs env -- git push origin:::Blocked 'xargs'" \
+    "echo main | xargs command -- git push origin:::Blocked 'xargs'" \
     "echo ok | xargs -I{} bash -c 'gh pr create --fill':::Blocked 'xargs'" \
     "git -c core.hooksPath=/tmp/empty commit -m x:::Blocked 'git -c core.hookspath'" \
     "git -ccore.hooksPath=/tmp/empty commit -m x:::Blocked 'git -c core.hookspath'" \
+    "git -c include.path=/tmp/evil status:::Blocked 'git -c include.path'" \
     "git --config-env=core.hooksPath=EVIL commit -m x:::Blocked 'git --config-env=core.hookspath'" \
     "git -c alias.p='!gh pr create' p:::Blocked 'git -c alias.p'" \
     "git config core.hooksPath /tmp/empty:::Blocked 'git config'" \
     "git config --global core.hooksPath /tmp/empty:::Blocked 'git config'" \
     "git config --unset core.hooksPath:::Blocked 'git config'" \
+    "git config set core.hooksPath /tmp/empty:::Blocked 'git config'" \
+    "git config unset core.hooksPath:::Blocked 'git config'" \
     "git config alias.p '!gh pr create':::Blocked 'git config'" \
     "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/empty git commit -m x:::GIT_CONFIG" \
     "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/tmp/empty'\" git commit -m x:::GIT_CONFIG" \
+    "GIT_CONFIG_GLOBAL=/tmp/evil git status:::GIT_CONFIG" \
+    "GIT_CONFIG_SYSTEM=/tmp/evil git status:::GIT_CONFIG" \
+    "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/tmp/empty'\"; git commit -m x:::GIT_CONFIG" \
+    "_HARNESS_REF_TX_BUFFERED=1 git commit -m x:::GIT_CONFIG" \
     "gh api repos/o/r/pulls -X POST -f head=feat/x -f base=main:::Blocked 'gh api'" \
     "gh api /repos/o/r/merges -f base=main -f head=feat/x:::Blocked 'gh api'" \
     "gh api repos/o/r/git/refs/heads/main --method PATCH -F sha=abc:::Blocked 'gh api'" \
@@ -2307,7 +2346,13 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "gh api -XPATCH repos/o/r/pulls/1:::Blocked 'gh api'" \
     "gh api --input payload.json repos/o/r/merges:::Blocked 'gh api'" \
     "gh api -X POST -- repos/o/r/pulls:::Blocked 'gh api'" \
+    "gh api graphql -f query='mutation { createPullRequest(input:{}) { clientMutationId } }':::Blocked 'gh api graphql'" \
+    "gh api graphql -F query=@mut.graphql:::Blocked 'gh api graphql'" \
     "curl -X POST https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl -sX POST https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl -sd '{}' https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl -X POST https://api.github.com/repos/o/r/pulls --next -X GET https://example.com:::Blocked 'curl'" \
+    "curl -X POST https://api.github.com./repos/o/r/pulls:::Blocked 'curl'" \
     "curl --request=POST https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
     "curl -T body.json https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
     'curl -d '\''{"head":"feat/x"}'\'' https://API.GitHub.com/repos/o/r/pulls:::Blocked '\''curl'\''' \
@@ -2343,8 +2388,13 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
   local allow_cmd
   for allow_cmd in \
     'git commit -m "echo $HOME && eval x && gh api repos/o/r/pulls -X POST && GIT_CONFIG_COUNT=1"' \
+    'git commit -m "date: $(date +%F)"' \
+    "command -v \$HOME" \
+    "source ./env.sh" \
+    ". ./env.sh" \
     "gh api repos/o/r/pulls" \
     "gh api -X GET -f per_page=10 repos/o/r/pulls" \
+    "gh api graphql -f query='query { viewer { login } }'" \ \
     "curl https://api.github.com/zen" \
     "wget https://api.github.com/zen" \
     "curl -X POST https://api.github.com.evil.test/repos/o/r/pulls" \
@@ -2400,62 +2450,86 @@ test_virtual_branch_and_pushd_state_tracking() {
   git -C "$other_repo" checkout -B main origin/main --quiet
 
   local out
-  # 1. Virtual branch switch to main/master followed by merge/push/PR -> deny
-  local deny_cmd
-  for deny_cmd in \
-    "git checkout main && git merge feat/x" \
-    "git checkout -t origin/main && git merge feat/x" \
-    "git checkout --track origin/main && git merge feat/x" \
-    "git checkout --track=direct origin/main && git merge feat/x" \
-    "git checkout -t refs/remotes/origin/main && git merge feat/x" \
-    "git switch -t origin/main && git push" \
-    "git switch main && git push" \
-    "git checkout -b main && git merge feat/x" \
-    "git checkout -B main && git merge feat/x" \
-    "git checkout -bmain && git merge feat/x" \
-    "git checkout --orphan main && git merge feat/x" \
-    "git switch -C main && git push" \
-    "git switch -cmain && git push" \
-    "git switch --create=main && git push" \
-    "git switch main && gh pr create --fill" \
-    "git checkout - && git merge feat/x" \
-    "git switch - && git push" \
-    "git checkout main || echo fallback; git merge feat/x" \
-    "git checkout main | cat; git merge feat/x" \
-    "git checkout main & git merge feat/x" \
-    "(git checkout main); git merge feat/x" \
-    "git -C ../other-repo merge feat/x" \
-    "pushd ../other-repo && git push" \
-    "pushd -n ../other-repo && popd && git push" \
-    "pushd ../other-repo && popd -n && git push" \
-    "builtin pushd ../other-repo && git push" \
-    "command pushd ../other-repo && git push" \
-    "bash -c 'git checkout main && git merge feat/x'"
+  # 1. Virtual branch switch to main/master followed by merge/push/PR -> deny (with .reason check)
+  local entry deny_cmd expected_reason actual_reason
+  for entry in \
+    "git checkout main && git merge feat/x:::Direct git merge into main/master" \
+    "git checkout -t origin/main && git merge feat/x:::Direct git merge into main/master" \
+    "git checkout -qt origin/main && git merge feat/x:::Direct git merge into main/master" \
+    "git checkout --track origin/main && git merge feat/x:::Direct git merge into main/master" \
+    "git checkout --track=direct origin/main && git merge feat/x:::Direct git merge into main/master" \
+    "git checkout -t refs/remotes/origin/main && git merge feat/x:::Direct git merge into main/master" \
+    "git checkout -fB main origin/main && git merge feat/x:::Direct git merge into main/master" \
+    "git switch -t origin/main && git push:::Direct push to main/master" \
+    "git switch -- main && git push:::Direct push to main/master" \
+    "git switch -qC main HEAD && git push:::Direct push to main/master" \
+    "git switch main && git push:::Direct push to main/master" \
+    "git checkout -b main && git merge feat/x:::Direct git merge into main/master" \
+    "git checkout -B main && git merge feat/x:::Direct git merge into main/master" \
+    "git checkout -bmain && git merge feat/x:::Direct git merge into main/master" \
+    "git checkout --orphan main && git merge feat/x:::Direct git merge into main/master" \
+    "git switch -C main && git push:::Direct push to main/master" \
+    "git switch -cmain && git push:::Direct push to main/master" \
+    "git switch --create=main && git push:::Direct push to main/master" \
+    "git switch main && gh pr create --fill:::pull requests cannot be opened from main/master branch" \
+    "git checkout - && git merge feat/x:::Direct git merge into main/master" \
+    "git switch - && git push:::Direct push to main/master" \
+    "git checkout main || echo fallback; git merge feat/x:::Direct git merge into main/master" \
+    "git checkout main | cat; git merge feat/x:::Direct git merge into main/master" \
+    "git checkout main & git merge feat/x:::Direct git merge into main/master" \
+    "(git checkout main); git merge feat/x:::Direct git merge into main/master" \
+    "git -C ../other-repo merge feat/x:::Direct git merge into main/master" \
+    "pushd ../other-repo && git push:::Direct push to main/master" \
+    "pushd -n ../other-repo && popd && git push:::Direct push to main/master" \
+    "pushd ../other-repo && popd -n && git push:::Direct push to main/master" \
+    "builtin pushd ../other-repo && git push:::Direct push to main/master" \
+    "command pushd ../other-repo && git push:::Direct push to main/master" \
+    "bash -c 'git checkout main && git merge feat/x':::Direct git merge into main/master"
   do
+    deny_cmd="${entry%%:::*}"
+    expected_reason="${entry#*:::}"
     out=$(jq -nc --arg ws "$repo" --arg cmd "$deny_cmd" \
       '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
       | "$PRE_COMMAND_GUARD")
     assert_json_field "$out" ".decision" "deny" "Virtual branch / pushd guard must deny: $deny_cmd"
+    actual_reason=$(printf '%s' "$out" | jq -r '.reason // ""')
+    assert_contains "$actual_reason" "$expected_reason" "Virtual branch deny reason mismatch for: $deny_cmd"
   done
 
-  # 2. File checkouts, feature switch, override semantics, and pushd+popd variants -> allow
+  # 1b. Conditional / failing branch switches starting on main (other_repo) must NOT clear main
+  local main_deny_cmd
+  for main_deny_cmd in \
+    "git checkout nonexistent; git push" \
+    "git checkout nonexistent; git merge feat/x" \
+    "false && git checkout feat/x; git push" \
+    "if false; then git checkout feat/x; fi; git push" \
+    "git checkout nonexistent && true; git push" \
+    "bash -c 'git checkout nonexistent' || git push"
+  do
+    out=$(jq -nc --arg ws "$other_repo" --arg cmd "$main_deny_cmd" \
+      '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+      | "$PRE_COMMAND_GUARD")
+    assert_json_field "$out" ".decision" "deny" "Conditional/failing checkout on main must stay denied: $main_deny_cmd"
+  done
+
+  # 2. File checkouts, feature switch, override semantics, and pushd+popd variants -> bare git push exercises is_protected_branch
   local allow_cmd
   for allow_cmd in \
-    "git switch -c feat/ok && git push origin HEAD:feat/ok" \
-    "git checkout main && git checkout feat/x && git push origin HEAD:feat/x" \
-    "git checkout --detach main && git push origin HEAD:feat/x" \
-    "git switch -d main && git push origin HEAD:feat/x" \
-    "git checkout main README.md && git push origin HEAD:feat/x" \
-    "git checkout -- README.md && git push origin HEAD:feat/x" \
-    "git checkout HEAD -- README.md && git push origin HEAD:feat/x" \
-    "git -C ../other-repo checkout feat/safe && git -C ../other-repo push origin HEAD:feat/safe" \
-    "pushd ../other-repo && popd && git push origin HEAD:feat/x" \
-    "pushd ../other-repo && pushd && git push origin HEAD:feat/x" \
-    "pushd ../other-repo && pushd - && git push origin HEAD:feat/x" \
-    "pushd -n ../other-repo && git push origin HEAD:feat/x" \
-    "popd && git push origin HEAD:feat/x" \
-    "pushd ../nonexistent-dir; git push origin HEAD:feat/x" \
-    "( pushd ../other-repo ) && git push origin HEAD:feat/x"
+    "git switch -c feat/ok && git push" \
+    "git checkout main && git checkout feat/x && git push" \
+    "git checkout --detach main && git push" \
+    "git switch -d main && git push" \
+    "git checkout main README.md && git push" \
+    "git checkout -- README.md && git push" \
+    "git checkout HEAD -- README.md && git push" \
+    "git -C ../other-repo checkout feat/safe && git -C ../other-repo push" \
+    "pushd ../other-repo && popd && git push" \
+    "pushd ../other-repo && pushd && git push" \
+    "pushd ../other-repo && pushd - && git push" \
+    "pushd -n ../other-repo && git push" \
+    "popd && git push" \
+    "pushd ../nonexistent-dir; git push" \
+    "( pushd ../other-repo ) && git push"
   do
     out=$(jq -nc --arg ws "$repo" --arg cmd "$allow_cmd" \
       '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
@@ -2463,11 +2537,11 @@ test_virtual_branch_and_pushd_state_tracking() {
     assert_json_field "$out" ".decision" "allow" "File checkout / feature branch / popd must be allowed: $allow_cmd"
   done
 
-  # 3. Override semantics starting directly on main (other_repo starts on main)
+  # 3. Override semantics starting directly on main (other_repo starts on main) -> bare git push exercises is_protected_branch
   local main_allow_cmd
   for main_allow_cmd in \
-    "git switch -c feat/ok && git push origin HEAD:feat/ok" \
-    "git checkout -B feat/ok2 && git push origin HEAD:feat/ok2"
+    "git switch -c feat/ok && git push" \
+    "git checkout -B feat/ok2 && git push"
   do
     out=$(jq -nc --arg ws "$other_repo" --arg cmd "$main_allow_cmd" \
       '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
@@ -2529,21 +2603,31 @@ test_reference_transaction_git_hook_blocks_local_main_and_chains_user_hook() {
   assert_eq "$before_hook" "$after_hook" "Linked worktree session-start must be idempotent on common hook"
   assert_eq "$inode_before" "$inode_after" "Idempotent unchanged hook must not rewrite file (inode preserved)"
 
-  # 3. Direct git commit --no-verify and git merge --no-verify on main must be blocked with explicit stderr
-  local head_before head_after rc_commit rc_merge err_commit err_merge
+  # 3. Direct git commit --no-verify, _HARNESS_REF_TX_BUFFERED=1 spoof, and git merge --no-verify on main must be blocked with explicit stderr
+  local head_before head_after rc_commit rc_merge rc_spoof err_commit err_merge err_spoof
   head_before=$(git -C "$repo" rev-parse HEAD)
   set +e
   err_commit=$(git -C "$repo" commit --allow-empty --no-verify -m "bypass commit" 2>&1 >/dev/null)
   rc_commit=$?
+  err_spoof=$(_HARNESS_REF_TX_BUFFERED=1 _HARNESS_REF_TX_INPUT="" git -C "$repo" commit --allow-empty --no-verify -m "env spoof" 2>&1 >/dev/null)
+  rc_spoof=$?
   err_merge=$(git -C "$repo" merge --no-verify --no-edit feat/x 2>&1 >/dev/null)
   rc_merge=$?
   set -e
   [ "$rc_commit" -ne 0 ] || { echo "git commit --no-verify on main must fail via reference-transaction" >&2; return 1; }
+  [ "$rc_spoof" -ne 0 ] || { echo "_HARNESS_REF_TX_BUFFERED=1 env spoof on main must fail via reference-transaction" >&2; return 1; }
   [ "$rc_merge" -ne 0 ] || { echo "git merge --no-verify on main must fail via reference-transaction" >&2; return 1; }
   assert_contains "$err_commit" "[alps-agy-harness] Blocked local update to protected branch 'main'" "Commit block must emit harness reason"
+  assert_contains "$err_spoof" "[alps-agy-harness] Blocked local update to protected branch 'main'" "Env spoof block must emit harness reason"
   assert_contains "$err_merge" "[alps-agy-harness] Blocked local update to protected branch 'main'" "Merge block must emit harness reason"
   head_after=$(git -C "$repo" rev-parse HEAD)
   assert_eq "$head_before" "$head_after" "main HEAD OID must remain unchanged after blocked transactions"
+
+  # 3a. Local commit on a pushed feature branch (origin/feat/x present) MUST remain allowed
+  git -C "$repo" checkout feat/x --quiet
+  git -C "$repo" push -u origin feat/x --quiet
+  git -C "$repo" commit --allow-empty -m "feat: local commit on pushed feature branch" --quiet
+  git -C "$repo" checkout main --quiet
 
   # 3b. Protected branch 'master', branch deletion (zero OID), non-prepared phases, @{upstream} fallback, and unpushed remote fail-open
   local master_repo master_err rc_master=0
@@ -2796,6 +2880,45 @@ with tempfile.TemporaryDirectory() as tmp:
     hz.write_text("#!/bin/zsh\necho zsh_hook\n", encoding="utf-8")
     assert harness_core.ensure_reference_transaction_hook(r_zsh) == "user_hook_preserved"
     assert hz.read_text(encoding="utf-8") == "#!/bin/zsh\necho zsh_hook\n"
+
+    # 6. Symlink hook path must not be overwritten or followed
+    r_sym = make_repo("r_sym")
+    sym_target = base / "sym_target.sh"
+    sym_target.write_text("#!/usr/bin/env bash\necho keep\n", encoding="utf-8")
+    hsym = r_sym / ".git" / "hooks" / "reference-transaction"
+    hsym.symlink_to(sym_target)
+    assert harness_core.ensure_reference_transaction_hook(r_sym) == "user_hook_preserved"
+    assert hsym.is_symlink()
+    assert sym_target.read_text(encoding="utf-8") == "#!/usr/bin/env bash\necho keep\n"
+
+    # 7. Inverted sentinel markers (END before START) must not raise ValueError; fall through safely to chained
+    r_inv = make_repo("r_inv")
+    hinv = r_inv / ".git" / "hooks" / "reference-transaction"
+    hinv.write_text(
+        f"#!/usr/bin/env bash\n{harness_core.REFERENCE_TRANSACTION_END_MARKER}\n{harness_core.REFERENCE_TRANSACTION_START_MARKER}\n",
+        encoding="utf-8",
+    )
+    assert harness_core.ensure_reference_transaction_hook(r_inv) == "chained"
+
+    # 8. Concurrent thread calls to ensure_reference_transaction_hook via Barrier(2) must not collide
+    import threading
+    r_conc = make_repo("r_conc")
+    barrier = threading.Barrier(2)
+    results = []
+    errors = []
+    def worker():
+        try:
+            barrier.wait(timeout=5)
+            results.append(harness_core.ensure_reference_transaction_hook(r_conc))
+        except Exception as exc:
+            errors.append(exc)
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start(); t2.start()
+    t1.join(); t2.join()
+    assert not errors, errors
+    assert len(results) == 2
+    assert not list((r_conc / ".git" / "hooks").glob("*.tmp.*"))
 PYEOF
 }
 

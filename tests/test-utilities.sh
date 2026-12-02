@@ -946,23 +946,44 @@ EOF
   assert_json_field "$nonexec_json" '.checks[] | select(.name=="git_hooks") | .status' "WARN"
   assert_contains "$(printf '%s' "$nonexec_json" | jq -r '.checks[] | select(.name=="git_hooks") | .message')" "not executable"
 
-  # 2d. Outdated/stale harness block -> WARN with outdated message
-  cat <<'EOF' > "$tmp_repo/.git/hooks/reference-transaction"
-#!/usr/bin/env bash
-# >>> ALPS-AGY-HARNESS-REF-TX-START
-echo stale
-# <<< ALPS-AGY-HARNESS-REF-TX-END
-EOF
-  chmod 0755 "$tmp_repo/.git/hooks/reference-transaction"
-  local stale_json rc_stale=0
-  stale_json=$(TYPESAFE_API_KEY="test_key" \
-               HARNESS_CONFIG_DIR="$mock_cfg" \
-               HARNESS_GH_BIN="$mock_bin_dir/gh" \
-               PATH="$mock_bin_dir:$PATH" \
-               "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json) || rc_stale=$?
-  assert_eq "0" "$rc_stale" "Doctor must exit 0 with WARN on outdated hook block"
-  assert_json_field "$stale_json" '.checks[] | select(.name=="git_hooks") | .status' "WARN"
-  assert_contains "$(printf '%s' "$stale_json" | jq -r '.checks[] | select(.name=="git_hooks") | .message')" "outdated"
+  # 2d. Outdated/stale harness block, START-without-END, and inverted END-before-START -> WARN (no crash)
+  local corrupt_hook
+  for corrupt_hook in \
+    $'#!/usr/bin/env bash\n# >>> ALPS-AGY-HARNESS-REF-TX-START\necho stale\n# <<< ALPS-AGY-HARNESS-REF-TX-END\n' \
+    $'#!/usr/bin/env bash\n# >>> ALPS-AGY-HARNESS-REF-TX-START\necho missing_end\n' \
+    $'#!/usr/bin/env bash\n# <<< ALPS-AGY-HARNESS-REF-TX-END\n# >>> ALPS-AGY-HARNESS-REF-TX-START\n'
+  do
+    printf '%s' "$corrupt_hook" > "$tmp_repo/.git/hooks/reference-transaction"
+    chmod 0755 "$tmp_repo/.git/hooks/reference-transaction"
+    local stale_json rc_stale=0
+    stale_json=$(TYPESAFE_API_KEY="test_key" \
+                 HARNESS_CONFIG_DIR="$mock_cfg" \
+                 HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                 PATH="$mock_bin_dir:$PATH" \
+                 "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json) || rc_stale=$?
+    assert_eq "0" "$rc_stale" "Doctor must exit 0 with WARN on outdated/corrupt hook block"
+    assert_json_field "$stale_json" '.checks[] | select(.name=="git_hooks") | .status' "WARN"
+    assert_contains "$(printf '%s' "$stale_json" | jq -r '.checks[] | select(.name=="git_hooks") | .message')" "outdated"
+  done
+
+  # 2e. Linked worktree doctor check resolves common hooks dir -> OK
+  local wt_dir wt_json rc_wt=0
+  wt_dir="$tmp_repo/../doctor-wt-$$"
+  echo "$wt_dir" >> "$_HARNESS_TEMP_TRACKER"
+  echo "wt" > "$tmp_repo/init.txt"
+  git -C "$tmp_repo" add init.txt
+  git -C "$tmp_repo" commit -m "init" --quiet
+  rm -f "$tmp_repo/.git/hooks/reference-transaction"
+  HARNESS_DISABLE_DAEMON=1 bash -c 'jq -nc --arg ws "$1" "{workspacePaths: [\$ws]}" | "$2"' _ "$tmp_repo" "$REPO_ROOT/scripts/hooks/session-start.sh" >/dev/null
+  git -C "$tmp_repo" worktree add "$wt_dir" -b "feat/doc-wt" --quiet
+  wt_json=$(TYPESAFE_API_KEY="test_key" \
+            HARNESS_CONFIG_DIR="$mock_cfg" \
+            HARNESS_GH_BIN="$mock_bin_dir/gh" \
+            PATH="$mock_bin_dir:$PATH" \
+            "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$wt_dir" --json) || rc_wt=$?
+  assert_eq "0" "$rc_wt" "Doctor must exit 0 on linked worktree with common hook installed"
+  assert_json_field "$wt_json" '.checks[] | select(.name=="git_hooks") | .status' "OK"
+  git -C "$tmp_repo" worktree remove --force "$wt_dir" >/dev/null 2>&1 || true
 
   # 3. Chained user hook -> INFO, healthy: true
   rm -f "$tmp_repo/.git/hooks/reference-transaction"

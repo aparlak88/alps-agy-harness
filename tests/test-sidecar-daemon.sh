@@ -2290,12 +2290,12 @@ test_faz2_bypass_and_virtual_branch_daemon_parity() {
   assert_json_field "$on_out" ".decision" "deny" "Daemon must deny /bin/bash -ec merge on main"
   assert_eq "$off_out" "$on_out" "Daemon and cold fallback JSON must match for -ec merge"
 
-  # Allow-side parity cases (virtual branch file checkout, pushd+popd, feature switch, read-only API)
+  # Allow-side parity cases (virtual branch file checkout, pushd+popd, feature switch, read-only API; bare git push exercises is_protected_branch)
   for cmd in \
     "bash -c 'git status'" \
-    "git checkout -- README.md && git push origin HEAD:feat/x" \
-    "pushd ../other-repo && popd && git push origin HEAD:feat/x" \
-    "git switch -c feat/ok && git push origin HEAD:feat/ok" \
+    "git checkout -- README.md && git push" \
+    "pushd ../other-repo && popd && git push" \
+    "git switch -c feat/ok && git push" \
     "gh api repos/o/r/pulls" \
     "curl https://api.github.com/zen"
   do
