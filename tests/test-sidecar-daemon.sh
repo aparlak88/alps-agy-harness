@@ -659,7 +659,7 @@ os.chmod(sys.argv[1], 0o600)
 s.listen(8)
 while True:
     conn, _ = s.accept()
-    time.sleep(2.0)
+    time.sleep(4.0)
     conn.close()
 ' "$sock_hang" >/dev/null 2>&1 &
   pid_hang=$!
@@ -685,6 +685,7 @@ while True:
     sleep 0.05
     i=$((i + 1))
   done
+  [ -S "$sock_hang" ] && [ -S "$sock_bad" ] || { echo "Mock hang/bad sockets did not bind in time" >&2; return 1; }
 
   local p_edit_main p_pkg p_start
   p_edit_main=$(jq -nc --arg ws "$repo" --arg path "$repo/src/Bad.ts" \
@@ -692,8 +693,19 @@ while True:
   p_pkg=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "npm install lodash"}}}')
   p_start=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}')
 
-  local out1 out2 out3 out4
-  out1=$(printf '%s' "$p_edit_main" | HARNESS_DAEMON_SOCK="$sock_hang" HARNESS_DAEMON_TIMEOUT_SEC="0.15" "$PRE_EDIT_GUARD")
+  local out1_timed elapsed_hang_ms out1 out2 out3 out4
+  out1_timed=$(HARNESS_DAEMON_SOCK="$sock_hang" HARNESS_DAEMON_TIMEOUT_SEC="0.15" python3 -B -c 'import subprocess, sys, time
+t0 = time.monotonic()
+p = subprocess.run([sys.argv[1]], input=sys.argv[2], text=True, capture_output=True)
+ms = int((time.monotonic() - t0) * 1000)
+if p.returncode != 0:
+    sys.stderr.write(p.stderr)
+    sys.exit(p.returncode)
+print(f"{ms}\n{p.stdout}")
+' "$PRE_EDIT_GUARD" "$p_edit_main")
+  elapsed_hang_ms=$(printf '%s\n' "$out1_timed" | head -n 1)
+  out1=$(printf '%s\n' "$out1_timed" | tail -n +2)
+  [ "$elapsed_hang_ms" -lt 2000 ] || { echo "Hang socket timed out too slowly (${elapsed_hang_ms}ms >= 2000ms), curl max-time not honored" >&2; return 1; }
   assert_json_field "$out1" ".decision" "deny" "Hanging daemon must fail closed via local pre-edit fallback"
 
   out2=$(printf '%s' "$p_pkg" | HARNESS_DAEMON_SOCK="$sock_bad" HARNESS_DAEMON_TIMEOUT_SEC="0.15" "$PRE_COMMAND_GUARD")
@@ -1017,6 +1029,43 @@ EOF
   pr_allow_out=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "gh pr create --fill"}}}' \
     | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD")
   assert_json_field "$pr_allow_out" ".decision" "allow" "Valid stamps + cached walkthroughValid must allow gh pr create"
+
+  # Test-only commit after fresh stamps must keep securityStampStatus==fresh in daemon cache while turning canon/tdd stale
+  mkdir -p "$repo/tests"
+  echo 'export const tested = true;' > "$repo/tests/only-unit.test.ts"
+  cat << 'EOF' >> "$repo/docs/walkthroughs/2026-11-19-stamps.md"
+EOF
+  python3 -B - "$repo/docs/walkthroughs/2026-11-19-stamps.md" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8")
+insert = """### `tests/only-unit.test.ts` — [ÜRETİLDİ] (`Tests`)
+- **Ne Değişti / Ne Üretildi:** Güvenlik ağacı SHA izolasyonunu kanıtlamak için yalıtımlı birim testi dosyası üretildi.
+- **Neden Değişti / Neden Üretildi:** Yalnızca test değişikliğinde security-pass.json tazeliğinin korunduğunu doğrulamak için eklendi.
+
+"""
+p.write_text(txt.replace("## Teknik Terimler Sözlüğü", insert + "## Teknik Terimler Sözlüğü"), encoding="utf-8")
+PY
+  git -C "$repo" add tests/only-unit.test.ts docs/walkthroughs/2026-11-19-stamps.md
+  git -C "$repo" commit -m "test: add unit test without changing security surface" --quiet
+  local test_only_head
+  test_only_head=$(git -C "$repo" rev-parse HEAD)
+  _wait_for_file_jq "$tree_cache" \
+    ".headOid == \"$test_only_head\" and .canonStampStatus == \"stale\" and .tddStampStatus == \"stale\" and .securityStampStatus == \"fresh\" and .securityStampValid == true" 50 || {
+    echo "Daemon tree-state did not keep securityStampStatus==fresh on test-only commit: $(cat "$tree_cache" 2>/dev/null || true)" >&2
+    return 1
+  }
+  "$REPO_ROOT/scripts/stamp-gate.sh" canon --workspace "$repo" --verdict PASS >/dev/null
+  "$REPO_ROOT/scripts/stamp-gate.sh" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high >/dev/null
+  _wait_for_file_jq "$tree_cache" '.canonStampValid == true and .securityStampValid == true and .tddStampValid == true' 50 || {
+    echo "tree-state.json did not report all fresh after canon+tdd restamp only" >&2
+    return 1
+  }
+  local pr_after_test_out
+  pr_after_test_out=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "gh pr create --fill"}}}' \
+    | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD")
+  assert_json_field "$pr_after_test_out" ".decision" "allow" "Re-stamping only canon+tdd after test-only commit must allow gh pr create without re-running security"
 }
 
 test_spec_package_index_and_doc_validation_cache() {
@@ -2340,8 +2389,14 @@ test_faz2_bypass_and_virtual_branch_daemon_parity() {
     ro_off_out=$(jq -nc --arg ws "$ro_repo" '{workspacePaths: [$ws]}' | HARNESS_DISABLE_DAEMON=1 "$ss_script")
     chmod 0755 "$ro_repo/.git/hooks"
     [ ! -e "$ro_repo/.git/hooks/reference-transaction" ] || { echo "Read-only hooks dir must not contain installed hook" >&2; return 1; }
-    assert_contains "$ro_on_out" "main" "Daemon session-start must still emit valid payload containing branch on read-only hooks dir"
-    assert_contains "$ro_off_out" "main" "Cold fallback session-start must still emit valid payload containing branch on read-only hooks dir"
+    assert_contains "$ro_on_out" "Active Git Branch: main" "Daemon session-start must still emit valid payload containing Active Git Branch on read-only hooks dir"
+    assert_contains "$ro_off_out" "Active Git Branch: main" "Cold fallback session-start must still emit valid payload containing Active Git Branch on read-only hooks dir"
+    local ro_doc
+    ro_doc=$(HARNESS_DISABLE_DAEMON=1 "$DOCTOR_SH" --workspace "$ro_repo" --json || true)
+    jq -e '.checks[] | select(.name == "git_hooks") | .status == "WARN" and (.message | contains("not installed"))' <<<"$ro_doc" >/dev/null || {
+      echo "Expected git_hooks WARN (not installed) in doctor output after read-only hooks install skip: $ro_doc" >&2
+      return 1
+    }
     curl -fsS --unix-socket "$sock_path" "http://localhost/health" >/dev/null || { echo "Daemon must stay healthy after read-only hooks OSError" >&2; return 1; }
   fi
 }

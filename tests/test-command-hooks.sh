@@ -2593,42 +2593,42 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     $'gh $"api" $"repos/o/r/pulls" -X $"POST":::Blocked \'gh api\'' \
     $'curl $"--request" $"POST" https://api.github.com/repos/o/r/pulls:::Blocked \'curl\'' \
     $'echo main | xargs $"git" push origin:::Blocked \'xargs\'' \
-    "env -uFOOSX gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    "env -uFOOSX gh pr create --fill:::PR creation blocked" \
     "env -uFOOSX git -c core.hooksPath=/tmp/empty commit -m x:::Blocked 'git -c core.hookspath'" \
-    "env -a fake gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    "env -a fake gh pr create --fill:::PR creation blocked" \
     "env --{s..s}{p..p}{l..l}{i..i}{t..t}-string='gh pr create --fill':::glob or brace expansion" \
-    "sudo -C 3 gh pr create --fill:::PR creation blocked|||Pull requests are required" \
-    "sudo -T 60 gh pr create --fill:::PR creation blocked|||Pull requests are required" \
-    "sudo -s 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
-    "sudo -i 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
-    $'echo "${a:-$\\\n(gh pr create --fill)}":::PR creation blocked|||Pull requests are required' \
-    $'echo ${a:-$\\\n(gh pr create --fill)}:::PR creation blocked|||Pull requests are required' \
-    $'cat <<EOF\n$\\\n(gh pr create --fill)\nEOF:::PR creation blocked|||Pull requests are required' \
-    $'echo $((1 + $\\\n(gh pr create --fill))):::PR creation blocked|||Pull requests are required' \
-    "exec 3<<< 'gh pr create --fill'; source /dev/fd/3:::Blocked" \
-    "{ bash /dev/fd/3; } 3<<< 'gh pr create --fill':::Blocked" \
-    "( bash /dev/fd/3 ) 3<<< 'gh pr create --fill':::Blocked" \
-    "BASH_ENV=/dev/fd/3 bash -c 'true' 3<<< 'gh pr create --fill':::Blocked" \
-    "ENV=/dev/fd/3 sh -i -c 'true' 3<<< 'gh pr create --fill':::Blocked" \
-    "PS4='\$(gh pr create --fill)' bash -x -c 'true':::Blocked" \
+    "sudo -C 3 gh pr create --fill:::PR creation blocked" \
+    "sudo -T 60 gh pr create --fill:::PR creation blocked" \
+    "sudo -s 'gh pr create --fill':::PR creation blocked" \
+    "sudo -i 'gh pr create --fill':::PR creation blocked" \
+    $'echo "${a:-$\\\n(gh pr create --fill)}":::PR creation blocked' \
+    $'echo ${a:-$\\\n(gh pr create --fill)}:::PR creation blocked' \
+    $'cat <<EOF\n$\\\n(gh pr create --fill)\nEOF:::PR creation blocked' \
+    $'echo $((1 + $\\\n(gh pr create --fill))):::PR creation blocked' \
+    "exec 3<<< 'gh pr create --fill'; source /dev/fd/3:::stdin/fd" \
+    "{ bash /dev/fd/3; } 3<<< 'gh pr create --fill':::stdin/fd" \
+    "( bash /dev/fd/3 ) 3<<< 'gh pr create --fill':::stdin/fd" \
+    "BASH_ENV=/dev/fd/3 bash -c 'true' 3<<< 'gh pr create --fill':::Blocked 'BASH_ENV'" \
+    "ENV=/dev/fd/3 sh -i -c 'true' 3<<< 'gh pr create --fill':::Blocked 'ENV'" \
+    "PS4='\$(gh pr create --fill)' bash -x -c 'true':::Blocked 'PS4'" \
     "git --attr-source HEAD -c core.hooksPath=/tmp/empty commit -m x:::Blocked 'git -c core.hookspath'" \
     "git --attr-source HEAD push origin HEAD:main:::Direct push to main/master" \
-    "git --exec-path=/tmp/evil status:::Blocked" \
+    "git --exec-path=/tmp/evil status:::Blocked 'git --exec-path'" \
     "git --git-dir=$main_repo/.git push:::Direct push to main/master" \
     "GIT_DIR=$main_repo/.git git push:::Direct push to main/master" \
     "set -a; printf -v GIT_CONFIG_PARAMETERS \"'core.hooksPath=/tmp/empty'\"; git commit -m x:::GIT_CONFIG" \
     "set -a; read GIT_CONFIG_PARAMETERS <<< \"'core.hooksPath=/tmp/empty'\"; git commit -m x:::GIT_CONFIG" \
-    $'echo $(case b in a) echo foo esac ;; b) gh pr create --fill\nesac):::PR creation blocked|||Pull requests are required' \
+    $'echo $(case b in a) echo foo esac ;; b) gh pr create --fill\nesac):::PR creation blocked' \
     "echo gh | xargs -J % % pr create --fill:::Blocked 'xargs'" \
     "echo gh | xargs -I {} {} pr create --fill:::Blocked 'xargs'" \
     "xargs --process-slot-var SLOT git push origin HEAD:main:::Blocked 'xargs'" \
-    "gh pr -R owner/repo create --fill:::PR creation blocked|||Pull requests are required" \
-    "gh pr --repo=owner/repo create --fill:::PR creation blocked|||Pull requests are required" \
+    "gh pr -R owner/repo create --fill:::PR creation blocked" \
+    "gh pr --repo=owner/repo create --fill:::PR creation blocked" \
     "gh alias set p 'pr create':::Blocked 'gh alias'" \
-    "a=(); x='a[\$(gh pr create --fill)]'; echo \$((x)):::Blocked" \
-    "a=(); x='a[\$(gh pr create --fill)]'; (( x )):::Blocked" \
-    "a=(); x='a[\$(gh pr create --fill)]'; let x:::Blocked" \
-    "declare -i x='a[\$(gh pr create --fill)]':::Blocked" \
+    "a=(); x='a[\$(gh pr create --fill)]'; echo \$((x)):::arithmetic" \
+    "a=(); x='a[\$(gh pr create --fill)]'; (( x )):::arithmetic" \
+    "a=(); x='a[\$(gh pr create --fill)]'; let x:::arithmetic" \
+    "declare -i x='a[\$(gh pr create --fill)]':::arithmetic" \
     "git push --all origin:::Direct push to main/master" \
     "git push --mirror origin:::Direct push to main/master" \
     "git push --branches origin:::Direct push to main/master" \
@@ -2647,7 +2647,7 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "curl -X POST 'https://{example.com/a,api.github.com/repos/o/r/pulls}':::Blocked 'curl'" \
     "wget -e 'post_data=x' https://api.github.com/repos/o/r/pulls:::Blocked 'wget'" \
     "wget --execute='method=POST' https://api.github.com/repos/o/r/pulls:::Blocked 'wget'" \
-    "wget --config=/tmp/w.rc https://api.github.com/repos/o/r/pulls:::Blocked" \
+    "wget --config=/tmp/w.rc https://api.github.com/repos/o/r/pulls:::Blocked uninspectable 'wget --config'" \
     "printf 'url=https://api.github.com/repos/o/r/pulls\n' > $cfg_dir/\$'ansi.cfg' && curl -K $cfg_dir/ansi.cfg:::Blocked uninspectable 'curl --config'" \
     "adb {l..l}{o..o}{g..g}{c..c}{a..a}{t..t}:::brace expansion" \
     "npm {i..i}{n..n}{s..s}{t..t}{a..a}{l..l} foo:::brace expansion" \
@@ -2677,7 +2677,7 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     $'a=(); x="a[\\$(gh pr create --fill)]"; (( x )):::arithmetic' \
     "for PS4 in '\$(git push origin main)'; do set -x; true; done:::Blocked 'for PS4'" \
     "declare PS4[0]='\$(git push origin main)':::Blocked 'declare PS4'" \
-    "{ exec <<< 'git push origin main'; }; bash /dev/std[i]n:::stdin/fd|||heredoc/here-string" \
+    "{ exec <<< 'git push origin main'; }; bash /dev/std[i]n:::heredoc/here-string" \
     "bash /dev/std[i]n:::stdin/fd" \
     "git --git-dir=.git --work-tree=/tmp push origin main:::Direct push to main/master" \
     "git push origin 'HEAD@{2099-01-01 00:00:00}:refs/heads/main':::Direct push to main/master" \
@@ -2713,6 +2713,12 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "git config --rename-section filter.lfs filter.other:::Blocked 'git config rename-section'" \
     "git config --add alias.p '!gh pr create':::Blocked 'git config'" \
     "git config --replace-all core.hooksPath /tmp/e:::Blocked 'git config'" \
+    "git config --file /tmp/cfg core.hooksPath /tmp/e:::Blocked 'git config'" \
+    "git config -f /tmp/cfg alias.p '!gh pr create':::Blocked 'git config'" \
+    "git config --type path core.hooksPath /tmp/e:::Blocked 'git config'" \
+    "git config --default /tmp/d --unset-all core.hooksPath:::Blocked 'git config'" \
+    "git config --value '.*' --unset-all alias.p:::Blocked 'git config'" \
+    "git config --blob HEAD:.gitconfig --get core.hooksPath && git config --file /tmp/c include.path /tmp/i:::Blocked 'git config'" \
     "FPATH=/tmp/evil zsh -c 'git status':::Blocked 'FPATH'" \
     "ZDOTDIR=/tmp/evil zsh -c 'git status':::Blocked 'ZDOTDIR'" \
     "PROMPT_COMMAND='gh pr create' bash -c 'git status':::Blocked 'PROMPT_COMMAND'" \
@@ -2730,7 +2736,12 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "echo x | xargs adb logcat:::Blocked 'xargs' targeting restricted command 'adb'" \
     "printf -v GIT_DIR $main_repo/.git; export GIT_DIR; git push origin main:::dynamic --git-dir" \
     "git branch -dr origin/main:::Blocked 'git branch -dr" \
+    "git branch --delete --remotes origin/main:::Blocked 'git branch -dr" \
+    "git branch -rd upstream/master:::Blocked 'git branch -dr" \
+    "git branch -d -r origin/master:::Blocked 'git branch -dr" \
+    "git branch -Dr -- origin/main:::Blocked 'git branch -dr" \
     "git update-ref -d refs/remotes/origin/main:::Blocked 'git update-ref -d" \
+    "git update-ref -d refs/remotes/upstream/master:::Blocked 'git update-ref -d" \
     "bash -c 'echo x > $cfg_dir/benign.cfg' && curl -K $cfg_dir/benign.cfg:::Blocked uninspectable 'curl --config'" \
     $'curl -X POST "https://{x/y,api.github.com/repos/o/r/pulls,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33}":::Blocked \'curl\' write request' \
     "wget -e 'postdata={}' https://api.github.com/repos/o/r/pulls:::Blocked 'wget' write request" \
@@ -2838,6 +2849,9 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "git config get core.hooksPath" \
     "git config list" \
     "git config --get alias.p" \
+    "git branch -d feat/old" \
+    "git branch -dr origin/feat-old" \
+    "git update-ref -d refs/heads/feat/old" \
     "bash -c 'git status'" \
     'bash -c "bash -c '\''bash -c \"git status\"'\''"'
   do
@@ -3081,14 +3095,19 @@ test_reference_transaction_git_hook_blocks_local_main_and_chains_user_hook() {
   rc_commit=$?
   err_spoof=$(_HARNESS_REF_TX_BUFFERED=1 _HARNESS_REF_TX_INPUT="" git -C "$repo" commit --allow-empty --no-verify -m "env spoof" 2>&1 >/dev/null)
   rc_spoof=$?
+  local err_pid_spoof rc_pid_spoof=0
+  err_pid_spoof=$(sh -c 'export _HARNESS_REF_TX_BUFFERED="pid:$$" _HARNESS_REF_TX_INPUT=""; exec "$1" prepared' _ "$hook_path" \
+    <<< "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/main" 2>&1 >/dev/null) || rc_pid_spoof=$?
   err_merge=$(git -C "$repo" merge --no-verify --no-edit feat/x 2>&1 >/dev/null)
   rc_merge=$?
   set -e
   [ "$rc_commit" -ne 0 ] || { echo "git commit --no-verify on main must fail via reference-transaction" >&2; return 1; }
   [ "$rc_spoof" -ne 0 ] || { echo "_HARNESS_REF_TX_BUFFERED=1 env spoof on main must fail via reference-transaction" >&2; return 1; }
+  [ "$rc_pid_spoof" -ne 0 ] || { echo "Exact pid:\$\$ _HARNESS_REF_TX_BUFFERED spoof must be wiped by unset and fail" >&2; return 1; }
   [ "$rc_merge" -ne 0 ] || { echo "git merge --no-verify on main must fail via reference-transaction" >&2; return 1; }
   assert_contains "$err_commit" "[alps-agy-harness] Blocked local update to protected branch 'main'" "Commit block must emit harness reason"
   assert_contains "$err_spoof" "[alps-agy-harness] Blocked local update to protected branch 'main'" "Env spoof block must emit harness reason"
+  assert_contains "$err_pid_spoof" "[alps-agy-harness] Blocked local update to protected branch 'main'" "Exact pid spoof block must emit harness reason"
   assert_contains "$err_merge" "[alps-agy-harness] Blocked local update to protected branch 'main'" "Merge block must emit harness reason"
   head_after=$(git -C "$repo" rev-parse HEAD)
   assert_eq "$head_before" "$head_after" "main HEAD OID must remain unchanged after blocked transactions"
@@ -3532,25 +3551,39 @@ with tempfile.TemporaryDirectory() as tmp:
         assert hrb.read_bytes() == orig_bytes
         assert not list((r_rb / ".git" / "hooks").glob("*.tmp.*"))
 
-    # 9. Concurrent thread calls to ensure_reference_transaction_hook via Barrier(2) must not collide
+    # 9. Concurrent thread calls to ensure_reference_transaction_hook via Barrier(2) inside os.replace must use distinct mkstemp files
     import threading
     r_conc = make_repo("r_conc")
     barrier = threading.Barrier(2)
+    replace_barrier = threading.Barrier(2)
+    orig_replace_conc = os.replace
+    seen_tmp_srcs = []
+    seen_lock = threading.Lock()
     results = []
     errors = []
+    def tracked_replace(src, dst):
+        with seen_lock:
+            seen_tmp_srcs.append(str(src))
+        replace_barrier.wait(timeout=5)
+        return orig_replace_conc(src, dst)
     def worker():
         try:
             barrier.wait(timeout=5)
             results.append(harness_core.ensure_reference_transaction_hook(r_conc))
         except Exception as exc:
             errors.append(exc)
-    t1 = threading.Thread(target=worker)
-    t2 = threading.Thread(target=worker)
-    t1.start(); t2.start()
-    t1.join(); t2.join()
+    os.replace = tracked_replace
+    try:
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start(); t2.start()
+        t1.join(); t2.join()
+    finally:
+        os.replace = orig_replace_conc
     assert not errors, errors
     assert len(results) == 2
     assert set(results) <= {"installed", "unchanged"}, results
+    assert len(seen_tmp_srcs) == 2 and seen_tmp_srcs[0] != seen_tmp_srcs[1], f"Expected 2 distinct mkstemp files, got {seen_tmp_srcs}"
     conc_hook = r_conc / ".git" / "hooks" / "reference-transaction"
     expected_standalone = (
         "#!/usr/bin/env bash\nunset _HARNESS_REF_TX_BUFFERED _HARNESS_REF_TX_INPUT\n"
@@ -3679,6 +3712,14 @@ EOF
     | PATH="$shim_dir:$PATH" "$PRE_COMMAND_GUARD")
   assert_json_field "$out" ".decision" "deny" "Failure on git remote check must deny git merge"
   assert_contains "$(printf '%s' "$out" | jq -r '.reason // ""')" "Unable to verify git remotes"
+
+  git -C "$repo" checkout feat/fail --quiet
+  out=$(jq -nc --arg ws "$repo" --arg cmd "git push origin main" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+    | PATH="$shim_dir:$PATH" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out" ".decision" "deny" "Failure on git remote check must deny explicit git push origin main from feature branch"
+  assert_contains "$(printf '%s' "$out" | jq -r '.reason // ""')" "Unable to verify git remotes"
+  git -C "$repo" checkout main --quiet
 
   # 2. Merge diff failure -> fail closed
   printf 'fail-diff' > "$fail_flag"

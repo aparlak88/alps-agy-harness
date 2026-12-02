@@ -2116,4 +2116,246 @@ with tempfile.TemporaryDirectory() as tmp_q:
 PYEOF
 }
 
+test_security_tree_sha_ignores_tests_and_docs_but_invalidates_on_runtime_surfaces() {
+  [ -x "$COMMON_SH" ] || { echo "common.sh missing or not executable" >&2; return 1; }
+  [ -x "$STAMP_GATE" ] || { echo "stamp-gate.sh missing or not executable" >&2; return 1; }
+  # shellcheck source=/dev/null
+  source "$COMMON_SH"
+
+  local parent_dir bare_remote repo
+  parent_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-secsha.XXXXXX")
+  echo "$parent_dir" >> "$_HARNESS_TEMP_TRACKER"
+  bare_remote="$parent_dir/remote.git"
+  git init --bare --quiet "$bare_remote"
+
+  repo=$(make_temp_repo)
+  git -C "$repo" remote add origin "$bare_remote"
+
+  # 1. Unborn repo returns UNBORN across bash helper, CLI subcommand, and python core
+  assert_eq "UNBORN" "$(harness_security_tree_sha "$repo")" "Unborn repo must return UNBORN from harness_security_tree_sha"
+  assert_eq "UNBORN" "$("$STAMP_GATE" security-tree-sha --workspace "$repo")" "Unborn repo must return UNBORN from security-tree-sha CLI"
+  local py_unborn
+  py_unborn=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.compute_security_tree_sha(Path(sys.argv[2])))' "$REPO_ROOT/scripts/lib" "$repo")
+  assert_eq "UNBORN" "$py_unborn" "Unborn repo must return UNBORN from compute_security_tree_sha"
+
+  # 2. Seed main and create feature branch with runtime/enforcement surfaces
+  cat <<'EOF' > "$repo/README.md"
+# Repo
+
+## Teknik Terimler Sözlüğü
+
+| Terim | Açıklama |
+| :--- | :--- |
+| **Test** | Deneme |
+EOF
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init main" --quiet
+  git -C "$repo" push -u origin main --quiet
+  git -C "$repo" checkout -b "feat/sec-sha" --quiet
+
+  mkdir -p "$repo/scripts" "$repo/sidecars" "$repo/rules" "$repo/agents" "$repo/hooks" "$repo/src"
+  echo '#!/usr/bin/env bash' > "$repo/scripts/guard.sh"
+  echo 'def run(): return 1' > "$repo/sidecars/daemon.py"
+  echo '# Rules' > "$repo/rules/AGENTS.md"
+  echo '# Reviewer' > "$repo/agents/security-reviewer.md"
+  echo '{"hooks":{}}' > "$repo/hooks/hooks.json"
+  echo 'export const v = 1;' > "$repo/src/app.ts"
+  git -C "$repo" add scripts sidecars rules agents hooks src
+  git -C "$repo" commit -m "feat: add runtime surfaces" --quiet
+
+  "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
+  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+  "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
+
+  local state_dir sec_sha_initial code_sha_initial
+  state_dir=$(harness_state_dir "$repo")
+  sec_sha_initial=$("$STAMP_GATE" security-tree-sha --workspace "$repo")
+  code_sha_initial=$("$STAMP_GATE" tree-sha --workspace "$repo")
+  assert_eq "$sec_sha_initial" "$(harness_security_tree_sha "$repo")" "CLI security-tree-sha must match common.sh helper"
+  assert_json_field "$state_dir/security-pass.json" ".securityTreeSha" "$sec_sha_initial" "security-pass.json must bind securityTreeSha"
+  "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+
+  # 3. Modify/add ONLY excluded paths -> codeTreeSha changes, securityTreeSha stays identical!
+  mkdir -p "$repo/tests" "$repo/docs/superpowers/specs" "$repo/docs/superpowers/plans" "$repo/docs/walkthroughs" "$repo/docs/canon"
+  echo 'assert_ok() { return 0; }' > "$repo/tests/test-unit.sh"
+  printf '# Spec\n\n## Teknik Terimler Sözlüğü\n\n- **Spec**: Tasarım\n' > "$repo/docs/superpowers/specs/2026-12-02-s.md"
+  printf '# Plan\n\n## Teknik Terimler Sözlüğü\n\n- **Plan**: Plan\n' > "$repo/docs/superpowers/plans/2026-12-02-p.md"
+  printf '# Walkthrough\n\n## Teknik Terimler Sözlüğü\n\n- **WT**: Özet\n' > "$repo/docs/walkthroughs/2026-12-02-w.md"
+  printf '# Lessons\n\n## Teknik Terimler Sözlüğü\n\n- **Ders**: Kural\n' > "$repo/docs/canon/lessons.md"
+  printf '# Parking Lot\n- Deferred\n' > "$repo/docs/parking-lot.md"
+  printf '\nExtra doc prose\n' >> "$repo/README.md"
+  git -C "$repo" add tests docs README.md
+  git -C "$repo" commit -m "test(docs): update tests and documentation only" --quiet
+
+  assert_eq "$sec_sha_initial" "$("$STAMP_GATE" security-tree-sha --workspace "$repo")" "tests/* and docs/* edits must NOT alter securityTreeSha"
+  if [ "$("$STAMP_GATE" tree-sha --workspace "$repo")" = "$code_sha_initial" ]; then
+    echo "tests/* and docs/superpowers/* edits MUST still alter codeTreeSha" >&2
+    return 1
+  fi
+
+  # Before re-stamping canon/tdd, verify-pr-stamps fails ONLY due to canon codeTreeSha
+  local stale_canon_err=""
+  if stale_canon_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+    echo "verify-pr-stamps must fail when canon codeTreeSha is stale" >&2
+    return 1
+  fi
+  assert_contains "$stale_canon_err" "canon-pass.json codeTreeSha" "Expected stale canon-pass.json error after test/doc commit"
+
+  # Re-stamp ONLY canon & tdd (leaving security-pass.json untouched) -> verify-pr-stamps PASSES!
+  "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
+  "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
+  "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+
+  # 4. Modifying runtime/enforcement files MUST invalidate securityTreeSha and block verify-pr-stamps
+  local surf
+  for surf in "scripts/guard.sh" "sidecars/daemon.py" "rules/AGENTS.md" "agents/security-reviewer.md" "hooks/hooks.json"; do
+    printf '# change\n' >> "$repo/$surf"
+    git -C "$repo" add "$surf"
+    git -C "$repo" commit -m "chore: touch $surf" --quiet
+    if [ "$("$STAMP_GATE" security-tree-sha --workspace "$repo")" = "$sec_sha_initial" ]; then
+      echo "Changing runtime surface $surf must change securityTreeSha" >&2
+      return 1
+    fi
+    "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
+    "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
+    local sec_err=""
+    if sec_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+      echo "verify-pr-stamps must fail when runtime surface $surf changed without re-stamping security" >&2
+      return 1
+    fi
+    assert_contains "$sec_err" "security-pass.json securityTreeSha" "Failure must report stale security-pass.json securityTreeSha after touching $surf"
+    "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+    "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+    sec_sha_initial=$("$STAMP_GATE" security-tree-sha --workspace "$repo")
+  done
+}
+
+test_security_incremental_audit_scope_and_rebase_fallback() {
+  [ -x "$COMMON_SH" ] || { echo "common.sh missing or not executable" >&2; return 1; }
+  [ -x "$STAMP_GATE" ] || { echo "stamp-gate.sh missing or not executable" >&2; return 1; }
+  # shellcheck source=/dev/null
+  source "$COMMON_SH"
+
+  local parent_dir bare_remote clone_dir repo
+  parent_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-secscope.XXXXXX")
+  echo "$parent_dir" >> "$_HARNESS_TEMP_TRACKER"
+  bare_remote="$parent_dir/remote.git"
+  clone_dir="$parent_dir/main-clone"
+  git init --bare --quiet "$bare_remote"
+
+  repo=$(make_temp_repo)
+  git -C "$repo" remote add origin "$bare_remote"
+  echo "# Init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" push -u origin main --quiet
+  git -C "$repo" checkout -b "feat/inc-sec" --quiet
+
+  # Commit C1 on feature branch
+  mkdir -p "$repo/scripts" "$repo/tests"
+  echo 'echo v1' > "$repo/scripts/a.sh"
+  git -C "$repo" add scripts/a.sh
+  git -C "$repo" commit -m "feat: c1" --quiet
+  local c1_oid mb_oid
+  c1_oid=$(git -C "$repo" rev-parse HEAD)
+  mb_oid=$(git -C "$repo" merge-base origin/main HEAD)
+
+  # 1. Before any security-pass.json -> full initial_audit
+  local scope_init
+  scope_init=$("$STAMP_GATE" security-scope --workspace "$repo")
+  assert_json_field "$scope_init" ".mode" "full" "Initial audit without stamp must use full mode"
+  assert_json_field "$scope_init" ".reason" "initial_audit" "Initial audit reason"
+  assert_json_field "$scope_init" ".diffRange" "origin/main..HEAD" "Initial audit diffRange"
+
+  # 2. Record FAIL on C1 -> zero tracked files created, auditedHeadOid & mergeBaseOid persisted
+  "$STAMP_GATE" security --verdict FAIL --critical 2 --important 1 --workspace "$repo"
+  assert_eq "" "$(git -C "$repo" status --porcelain)" "stamp-gate.sh security must leave zero untracked/modified tracked files"
+  [ ! -e "$repo/.harness-stamps" ] || { echo ".harness-stamps must not be created" >&2; return 1; }
+  local state_dir
+  state_dir=$(harness_state_dir "$repo")
+  assert_json_field "$state_dir/security-pass.json" ".verdict" "FAIL"
+  assert_json_field "$state_dir/security-pass.json" ".auditedHeadOid" "$c1_oid"
+  assert_json_field "$state_dir/security-pass.json" ".mergeBaseOid" "$mb_oid"
+
+  # 3. Advance to C2 (scripts/a.sh + tests/t.sh) -> incremental mode c1..HEAD with prior counts & filtered changedSecurityFiles
+  echo 'echo v2' > "$repo/scripts/a.sh"
+  echo 'echo test1' > "$repo/tests/t.sh"
+  git -C "$repo" add scripts/a.sh tests/t.sh
+  git -C "$repo" commit -m "feat: c2" --quiet
+  local c2_oid scope_inc
+  c2_oid=$(git -C "$repo" rev-parse HEAD)
+  scope_inc=$("$STAMP_GATE" security-scope --workspace "$repo")
+  assert_json_field "$scope_inc" ".mode" "incremental" "Descendant commit with same mergeBaseOid must use incremental mode"
+  assert_json_field "$scope_inc" ".reason" "ancestor_same_merge_base"
+  assert_json_field "$scope_inc" ".headOid" "$c2_oid"
+  assert_json_field "$scope_inc" ".auditedHeadOid" "$c1_oid"
+  assert_json_field "$scope_inc" ".diffRange" "${c1_oid}..HEAD"
+  assert_json_field "$scope_inc" ".priorVerdict" "FAIL"
+  assert_json_field "$scope_inc" ".priorCriticalCount" "2"
+  assert_json_field "$scope_inc" ".priorImportantCount" "1"
+  jq -e '(.changedFiles | index("scripts/a.sh") != null) and (.changedFiles | index("tests/t.sh") != null) and (.changedSecurityFiles == ["scripts/a.sh"])' <<<"$scope_inc" >/dev/null || {
+    echo "Unexpected changedFiles/changedSecurityFiles in incremental scope: $scope_inc" >&2
+    return 1
+  }
+
+  # 4. Stamp PASS on C2, then commit C3 (tests/t.sh only) -> incremental mode with stampFresh==true and empty changedSecurityFiles
+  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+  echo 'echo test2' > "$repo/tests/t.sh"
+  git -C "$repo" add tests/t.sh
+  git -C "$repo" commit -m "test: c3" --quiet
+  local scope_doc_only
+  scope_doc_only=$("$STAMP_GATE" security-scope --workspace "$repo")
+  assert_json_field "$scope_doc_only" ".mode" "incremental"
+  assert_json_field "$scope_doc_only" ".stampFresh" "true"
+  jq -e '.changedSecurityFiles == []' <<<"$scope_doc_only" >/dev/null || {
+    echo "Test-only commit must have empty changedSecurityFiles: $scope_doc_only" >&2
+    return 1
+  }
+
+  # 5. --audited-head safety: PASS rejected on historical OID, FAIL allowed & bound to historical securityTreeSha
+  if "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --audited-head "$c1_oid" --workspace "$repo" >/dev/null 2>&1; then
+    echo "PASS with historical --audited-head != HEAD must fail" >&2
+    return 1
+  fi
+  "$STAMP_GATE" security --verdict FAIL --critical 1 --important 0 --audited-head "$c1_oid" --workspace "$repo"
+  assert_json_field "$state_dir/security-pass.json" ".auditedHeadOid" "$c1_oid"
+  local c1_sec_sha
+  c1_sec_sha=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.compute_security_tree_sha(Path(sys.argv[2]), sys.argv[3]))' "$REPO_ROOT/scripts/lib" "$repo" "$c1_oid")
+  assert_json_field "$state_dir/security-pass.json" ".securityTreeSha" "$c1_sec_sha" "Historical --audited-head FAIL must bind securityTreeSha of that commit"
+
+  # 6. Non-ancestor (amend/rebase) fallback -> full mode (non_ancestor_head)
+  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+  git -C "$repo" commit --amend -m "test: c3 amended" --quiet
+  local scope_rebased
+  scope_rebased=$("$STAMP_GATE" security-scope --workspace "$repo")
+  assert_json_field "$scope_rebased" ".mode" "full" "Amended/rebased history must fall back to full mode"
+  assert_json_field "$scope_rebased" ".reason" "non_ancestor_head"
+  assert_json_field "$scope_rebased" ".diffRange" "origin/main..HEAD"
+
+  # 7. Merge-base change fallback -> advance origin/main & merge it while keeping auditedHeadOid as ancestor
+  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+  git clone --quiet "$bare_remote" "$clone_dir"
+  git -C "$clone_dir" config user.name "Harness Test"
+  git -C "$clone_dir" config user.email "harness@test.local"
+  echo "main update" > "$clone_dir/main.txt"
+  git -C "$clone_dir" add main.txt
+  git -C "$clone_dir" commit -m "feat: advance main" --quiet
+  git -C "$clone_dir" push origin main --quiet
+  git -C "$repo" fetch origin --quiet
+  git -C "$repo" merge --no-edit origin/main --quiet
+  local scope_mb_changed
+  scope_mb_changed=$("$STAMP_GATE" security-scope --workspace "$repo")
+  assert_json_field "$scope_mb_changed" ".mode" "full" "Changed merge-base must fall back to full mode"
+  assert_json_field "$scope_mb_changed" ".reason" "merge_base_changed"
+  assert_json_field "$scope_mb_changed" ".diffRange" "origin/main..HEAD"
+
+  # 8. Option-injection tampering in security-pass.json safely falls back to full initial_audit
+  jq -c '.auditedHeadOid = "--output=/tmp/evil"' "$state_dir/security-pass.json" > "$state_dir/security-pass.json.tmp"
+  mv "$state_dir/security-pass.json.tmp" "$state_dir/security-pass.json"
+  local scope_tamper
+  scope_tamper=$("$STAMP_GATE" security-scope --workspace "$repo")
+  assert_json_field "$scope_tamper" ".mode" "full" "Invalid/flag-like auditedHeadOid must safely fall back to full mode"
+  assert_json_field "$scope_tamper" ".reason" "initial_audit"
+}
+
 run_tests "$@"

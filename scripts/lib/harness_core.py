@@ -746,7 +746,7 @@ def compute_code_tree_sha(workspace: Path, ref: str = "HEAD") -> str:
     if verify.returncode != 0:
         return "UNBORN"
 
-    ls_res = _run_git(workspace, ["ls-tree", "-r", ref])
+    ls_res = _run_git(workspace, ["-c", "core.quotePath=true", "ls-tree", "-r", ref])
     if ls_res.returncode != 0:
         return "UNBORN"
 
@@ -756,6 +756,52 @@ def compute_code_tree_sha(workspace: Path, ref: str = "HEAD") -> str:
         if tab_idx != -1:
             rel_path = line[tab_idx + 1 :].rstrip("\r\n")
             if rel_path.startswith("docs/walkthroughs/") or rel_path == "docs/parking-lot.md":
+                continue
+        kept_lines.append(line)
+
+    hash_res = _run_git(workspace, ["hash-object", "--stdin"], stdin_data="".join(kept_lines))
+    return hash_res.stdout.strip() if hash_res.returncode == 0 else "UNBORN"
+
+
+SECURITY_TREE_EXCLUDED_PREFIXES = (
+    "tests/",
+    "docs/superpowers/",
+    "docs/walkthroughs/",
+    "docs/canon/",
+)
+SECURITY_TREE_EXCLUDED_FILES = frozenset(("docs/parking-lot.md", "README.md"))
+HEX_OID_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+
+
+def _is_security_tree_excluded(rel_path: str) -> bool:
+    """Return True when ``rel_path`` is a test or documentation surface excluded from ``securityTreeSha``."""
+    norm = _normalize_rel_path(rel_path) if "./" in rel_path else rel_path
+    return norm.startswith(SECURITY_TREE_EXCLUDED_PREFIXES) or norm in SECURITY_TREE_EXCLUDED_FILES
+
+
+def compute_security_tree_sha(workspace: Path, ref: str = "HEAD") -> str:
+    """Compute deterministic git tree SHA over runtime/enforcement/rule/agent/hook/plugin surfaces.
+
+    Excludes ``tests/*``, ``docs/superpowers/*``, ``docs/walkthroughs/*``,
+    ``docs/canon/*``, ``docs/parking-lot.md``, and ``README.md``. Returns
+    ``UNBORN`` when the target ref does not resolve.
+    """
+    if not ref or ref.startswith("-"):
+        return "UNBORN"
+    verify = _run_git(workspace, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
+    if verify.returncode != 0:
+        return "UNBORN"
+
+    ls_res = _run_git(workspace, ["-c", "core.quotePath=true", "ls-tree", "-r", ref])
+    if ls_res.returncode != 0:
+        return "UNBORN"
+
+    kept_lines: list[str] = []
+    for line in ls_res.stdout.splitlines(keepends=True):
+        tab_idx = line.find("\t")
+        if tab_idx != -1:
+            rel_path = line[tab_idx + 1 :].rstrip("\r\n")
+            if _is_security_tree_excluded(rel_path):
                 continue
         kept_lines.append(line)
 
@@ -1882,7 +1928,7 @@ def _parse_segment_wrappers(
             saw_assignment = True
             idx += 1
             continue
-        if not was_quoted and not saw_assignment and tok in ("{", "!", "then", "do", "else", "elif", "if", "while", "until", "noglob", "nocorrect", "-"):
+        if not was_quoted and not saw_assignment and tok in ("{", "!", "then", "do", "else", "elif", "if", "while", "until", "-"):
             idx += 1
             continue
         if not was_quoted and tok in ("noglob", "nocorrect"):
@@ -3533,11 +3579,6 @@ def _extract_cmd_substitutions(raw_seg: str, heredoc_mode: bool = False) -> tupl
     return subs, False
 
 
-def _expand_url_brace_candidates(candidate: str, max_items: int = 32, depth: int = 0) -> list[str]:
-    """Expand bounded ``{a,b}`` alternatives in a curl URL before authority splitting."""
-    if depth > 4 or "{" not in candidate:
-        return [candidate]
-    n = len(candidate)
 def _expand_url_brace_candidates(candidate: str, max_items: int = 32, depth: int = 0) -> tuple[list[str], bool]:
     """Expand curl ``{a,b}`` URL alternation groups into candidate URLs cleanly."""
     if depth > 4 or "{" not in candidate:
@@ -5929,17 +5970,22 @@ def _is_zero_int(val: Any) -> bool:
     return type(val) is int and val == 0
 
 
-def _evaluate_stamp_status(stamp_data: Optional[dict[str, Any]], current_sha: str, require_zero_findings: bool = False) -> tuple[str, str]:
+def _evaluate_stamp_status(
+    stamp_data: Optional[dict[str, Any]],
+    current_sha: str,
+    require_zero_findings: bool = False,
+    sha_field: str = "codeTreeSha",
+) -> tuple[str, str]:
     """Return ``(status, stamp_sha)`` where status is ``fresh|stale|fail|missing``."""
     if not isinstance(stamp_data, dict):
         return "missing", ""
     verdict = str(stamp_data.get("verdict", ""))
-    stamp_sha = str(stamp_data.get("codeTreeSha", ""))
+    stamp_sha = str(stamp_data.get(sha_field, ""))
     if verdict != "PASS":
         return "fail", stamp_sha
     if require_zero_findings and (not _is_zero_int(stamp_data.get("criticalCount")) or not _is_zero_int(stamp_data.get("importantCount"))):
         return "fail", stamp_sha
-    if current_sha == "UNBORN" or stamp_sha != current_sha:
+    if not stamp_sha or current_sha == "UNBORN" or stamp_sha != current_sha:
         return "stale", stamp_sha
     return "fresh", stamp_sha
 
@@ -5998,6 +6044,16 @@ def compute_tree_and_stamp_state(workspace: Path, existing_cache: Optional[dict[
     else:
         code_sha = compute_code_tree_sha(workspace)
 
+    if (
+        isinstance(existing_cache, dict)
+        and existing_cache.get("headOid") == head_oid
+        and isinstance(existing_cache.get("securityTreeSha"), str)
+        and existing_cache.get("securityTreeSha")
+    ):
+        security_sha = existing_cache["securityTreeSha"]
+    else:
+        security_sha = compute_security_tree_sha(workspace)
+
     state_dir = workspace / ".harness" / "state" / slug
     canon_data = read_json_file(state_dir / "canon-pass.json")
     sec_data = read_json_file(state_dir / "security-pass.json")
@@ -6006,7 +6062,9 @@ def compute_tree_and_stamp_state(workspace: Path, existing_cache: Optional[dict[
     pending_data = read_json_file(state_dir / "pr-audit-pending.json")
 
     canon_status, canon_sha = _evaluate_stamp_status(canon_data, code_sha, require_zero_findings=False)
-    sec_status, sec_sha = _evaluate_stamp_status(sec_data, code_sha, require_zero_findings=True)
+    sec_status, sec_sha = _evaluate_stamp_status(
+        sec_data, security_sha, require_zero_findings=True, sha_field="securityTreeSha"
+    )
     ui_status, ui_sha = _evaluate_ui_stamp_status(ui_data, code_sha)
     tdd_status, tdd_sha = _evaluate_tdd_stamp_status(tdd_data, code_sha)
 
@@ -6017,6 +6075,7 @@ def compute_tree_and_stamp_state(workspace: Path, existing_cache: Optional[dict[
         "branch": branch,
         "slug": slug,
         "codeTreeSha": code_sha,
+        "securityTreeSha": security_sha,
         "canonStampStatus": canon_status,
         "canonStampValid": canon_status == "fresh",
         "canonStampSha": canon_sha,
@@ -6046,8 +6105,9 @@ def verify_pr_stamps(
         return False, "Error: verify-pr-stamps failed: repository HEAD is UNBORN (no commits found)"
 
     current_sha = compute_code_tree_sha(workspace)
+    current_security_sha = compute_security_tree_sha(workspace)
 
-    if current_sha == "UNBORN":
+    if current_sha == "UNBORN" or current_security_sha == "UNBORN":
         return False, "Error: verify-pr-stamps failed: repository HEAD is UNBORN (no commits found)"
 
     state_dir = get_state_dir(workspace)
@@ -6074,15 +6134,15 @@ def verify_pr_stamps(
 
     sec_data = read_json_file(security_file) or {}
     sec_verdict = str(sec_data.get("verdict", ""))
-    sec_sha = str(sec_data.get("codeTreeSha", ""))
+    sec_sha = str(sec_data.get("securityTreeSha", ""))
     if sec_verdict != "PASS":
         return False, f"Error: verify-pr-stamps failed: security-pass.json verdict is '{sec_verdict}' (expected PASS)"
     if not _is_zero_int(sec_data.get("criticalCount")) or not _is_zero_int(sec_data.get("importantCount")):
         return False, "Error: verify-pr-stamps failed: security-pass.json has non-zero criticalCount or importantCount"
-    if sec_sha != current_sha:
+    if sec_sha != current_security_sha:
         return (
             False,
-            f"Error: verify-pr-stamps failed: security-pass.json codeTreeSha ({sec_sha}) does not match current HEAD codeTreeSha ({current_sha})",
+            f"Error: verify-pr-stamps failed: security-pass.json securityTreeSha ({sec_sha}) does not match current HEAD securityTreeSha ({current_security_sha})",
         )
 
     need_tdd, _ = requires_tdd_stamp(workspace, diff_files=tdd_diff_files if tdd_diff_files is not None else diff_files)
@@ -7114,6 +7174,7 @@ def evaluate_pre_command(
                                 if (wt_state_dir / "canon-pass.json").is_file() and (wt_state_dir / "security-pass.json").is_file():
                                     target_state_dir = wt_state_dir
                             target_tree_sha = compute_code_tree_sha(seg_ws, target_branch)
+                            target_security_sha = compute_security_tree_sha(seg_ws, target_branch)
 
                             canon_path = target_state_dir / "canon-pass.json"
                             sec_path = target_state_dir / "security-pass.json"
@@ -7128,12 +7189,20 @@ def evaluate_pre_command(
                             if (
                                 canon_data.get("verdict") != "PASS"
                                 or canon_data.get("codeTreeSha") != target_tree_sha
-                                or sec_data.get("verdict") != "PASS"
-                                or sec_data.get("codeTreeSha") != target_tree_sha
                             ):
                                 return {
                                     "decision": "deny",
                                     "reason": f"Local merge stamps for '{target_branch}' do not match target branch codeTreeSha ({target_tree_sha}) or verdict is not PASS",
+                                }
+                            if (
+                                sec_data.get("verdict") != "PASS"
+                                or not _is_zero_int(sec_data.get("criticalCount"))
+                                or not _is_zero_int(sec_data.get("importantCount"))
+                                or sec_data.get("securityTreeSha") != target_security_sha
+                            ):
+                                return {
+                                    "decision": "deny",
+                                    "reason": f"Local merge security-pass.json for '{target_branch}' does not match target branch securityTreeSha ({target_security_sha}) or verdict is not PASS",
                                 }
 
                             need_tdd, _ = requires_tdd_stamp(wt_for_branch or seg_ws, diff_files=all_merge_diff)
@@ -7657,7 +7726,7 @@ COORDINATOR_FIND_FORBIDDEN_FLAGS = frozenset(
     ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls")
 )
 COORDINATOR_STAMP_GATE_ALLOWED_SUBCMDS = frozenset(
-    ("swarm-coordinator", "swarm-quota", "dispatch", "select-model", "tree-sha", "verify-pr-stamps")
+    ("swarm-coordinator", "swarm-quota", "dispatch", "select-model", "tree-sha", "security-tree-sha", "security-scope", "verify-pr-stamps")
 )
 COORDINATOR_READ_ONLY_GIT_SUBCMDS = frozenset(
     (
@@ -10165,6 +10234,156 @@ def tdd_stamp_register(
     return True, "", 0
 
 
+def security_stamp_register(
+    workspace: Path,
+    verdict: str,
+    critical: int,
+    important: int,
+    audited_head: str = "",
+) -> tuple[bool, str, int]:
+    """Validate and atomically write ``security-pass.json`` bound to ``securityTreeSha``, ``auditedHeadOid``, and ``mergeBaseOid``."""
+    if verdict not in ("PASS", "FAIL"):
+        return False, f"Error: security --verdict must be PASS or FAIL (got '{verdict}')", 1
+    if type(critical) is not int or type(important) is not int or critical < 0 or important < 0:
+        return False, "Error: security --critical and --important must be non-negative integers", 1
+    if verdict == "PASS" and (critical != 0 or important != 0):
+        return (
+            False,
+            f"Error: security stamp cannot record PASS when criticalCount ({critical}) or importantCount ({important}) is non-zero",
+            1,
+        )
+
+    live_head = get_head_oid(workspace)
+    clean_head_arg = (audited_head or "").strip()
+    if clean_head_arg:
+        if clean_head_arg.startswith("-"):
+            return False, "Error: security --audited-head must be a valid commit OID or ref", 1
+        if live_head == "UNBORN":
+            return False, "Error: security --audited-head cannot be used on an UNBORN repository", 1
+        ver_res = _run_git(workspace, ["rev-parse", "--verify", "--quiet", f"{clean_head_arg}^{{commit}}"])
+        if ver_res.returncode != 0 or not HEX_OID_RE.fullmatch(ver_res.stdout.strip()):
+            return False, f"Error: security --audited-head '{clean_head_arg}' does not resolve to a commit", 1
+        target_oid = ver_res.stdout.strip()
+        anc_res = _run_git(workspace, ["merge-base", "--is-ancestor", target_oid, "HEAD"])
+        if anc_res.returncode != 0:
+            return False, f"Error: security --audited-head '{target_oid}' must be an ancestor of current HEAD", 1
+        if verdict == "PASS" and target_oid != live_head:
+            return (
+                False,
+                "Error: security stamp cannot record PASS for historical --audited-head other than current HEAD",
+                1,
+            )
+    else:
+        target_oid = "" if live_head == "UNBORN" else live_head
+
+    sec_sha = compute_security_tree_sha(workspace, target_oid or "HEAD")
+    base_ref = _resolve_base_branch(workspace)
+    merge_base_oid = ""
+    if base_ref and target_oid:
+        mb_res = _run_git(workspace, ["merge-base", base_ref, target_oid])
+        cand_mb = mb_res.stdout.strip()
+        if mb_res.returncode == 0 and HEX_OID_RE.fullmatch(cand_mb):
+            merge_base_oid = cand_mb
+
+    state_dir = get_state_dir(workspace)
+    payload = {
+        "verdict": verdict,
+        "securityTreeSha": sec_sha,
+        "auditedHeadOid": target_oid,
+        "mergeBaseOid": merge_base_oid,
+        "baseRef": base_ref,
+        "criticalCount": critical,
+        "importantCount": important,
+        "timestamp": utc_now_iso(),
+    }
+    with locked_state_file(state_dir, "security-pass"):
+        atomic_write_json(state_dir, "security-pass.json", payload)
+    return True, "", 0
+
+
+def compute_security_audit_scope(workspace: Path) -> dict[str, Any]:
+    """Compute read-only full vs. incremental delta security audit scope from ``security-pass.json``."""
+    base_ref = _resolve_base_branch(workspace)
+    head_oid = get_head_oid(workspace)
+    current_sec_sha = compute_security_tree_sha(workspace)
+
+    state_dir = _existing_state_dir(workspace)
+    sec_data = read_json_file(state_dir / "security-pass.json") if state_dir is not None else None
+    sec_status, _ = _evaluate_stamp_status(
+        sec_data, current_sec_sha, require_zero_findings=True, sha_field="securityTreeSha"
+    )
+
+    prior_verdict = str(sec_data.get("verdict") or "") if isinstance(sec_data, dict) else ""
+    raw_crit = sec_data.get("criticalCount") if isinstance(sec_data, dict) else None
+    raw_imp = sec_data.get("importantCount") if isinstance(sec_data, dict) else None
+    prior_crit = raw_crit if (type(raw_crit) is int and raw_crit >= 0) else None
+    prior_imp = raw_imp if (type(raw_imp) is int and raw_imp >= 0) else None
+    recorded_sec_sha = str(sec_data.get("securityTreeSha") or "") if isinstance(sec_data, dict) else ""
+
+    raw_audited = str(sec_data.get("auditedHeadOid") or "").strip() if isinstance(sec_data, dict) else ""
+    audited_head = raw_audited if HEX_OID_RE.fullmatch(raw_audited) else ""
+    raw_rec_mb = str(sec_data.get("mergeBaseOid") or "").strip() if isinstance(sec_data, dict) else ""
+    recorded_mb = raw_rec_mb if HEX_OID_RE.fullmatch(raw_rec_mb) else ""
+
+    current_mb = ""
+    if head_oid == "UNBORN" or not base_ref:
+        mode = "full"
+        reason = "unborn_or_missing_base"
+        diff_range = f"{base_ref}..HEAD" if base_ref else "HEAD"
+    else:
+        mb_res = _run_git(workspace, ["merge-base", base_ref, "HEAD"])
+        cand_mb = mb_res.stdout.strip()
+        if mb_res.returncode != 0 or not HEX_OID_RE.fullmatch(cand_mb):
+            mode = "full"
+            reason = "merge_base_unavailable"
+            diff_range = f"{base_ref}..HEAD"
+        else:
+            current_mb = cand_mb
+            if not audited_head or not recorded_mb:
+                mode = "full"
+                reason = "initial_audit"
+                diff_range = f"{base_ref}..HEAD"
+            elif recorded_mb != current_mb:
+                mode = "full"
+                reason = "merge_base_changed"
+                diff_range = f"{base_ref}..HEAD"
+            elif _run_git(workspace, ["merge-base", "--is-ancestor", audited_head, "HEAD"]).returncode != 0:
+                mode = "full"
+                reason = "non_ancestor_head"
+                diff_range = f"{base_ref}..HEAD"
+            else:
+                mode = "incremental"
+                reason = "ancestor_same_merge_base"
+                diff_range = f"{audited_head}..HEAD"
+
+    changed_files: list[str] = []
+    files_range = f"{current_mb}..HEAD" if (mode == "full" and current_mb) else diff_range
+    if head_oid != "UNBORN" and ".." in files_range:
+        diff_res = _run_git(workspace, ["-c", "core.quotePath=true", "diff", "--name-only", files_range])
+        if diff_res.returncode == 0:
+            changed_files = [line.strip() for line in diff_res.stdout.splitlines() if line.strip()]
+    changed_security_files = [f for f in changed_files if not _is_security_tree_excluded(f)]
+
+    return {
+        "mode": mode,
+        "reason": reason,
+        "baseRef": base_ref,
+        "headOid": head_oid,
+        "auditedHeadOid": audited_head,
+        "mergeBaseOid": current_mb,
+        "recordedMergeBaseOid": recorded_mb,
+        "diffRange": diff_range,
+        "securityTreeSha": current_sec_sha,
+        "recordedSecurityTreeSha": recorded_sec_sha,
+        "stampFresh": bool(sec_status == "fresh" and mode == "incremental"),
+        "priorVerdict": prior_verdict,
+        "priorCriticalCount": prior_crit,
+        "priorImportantCount": prior_imp,
+        "changedFiles": changed_files,
+        "changedSecurityFiles": changed_security_files,
+    }
+
+
 def _build_external_review_prompt(workspace: Path, kind: str, targets: Optional[list[str]] = None) -> str:
     """Build a focused, read-only review prompt for ``claude -p`` or ``agy -p``."""
     clean_targets = [_normalize_rel_path(t) for t in (targets or []) if _normalize_rel_path(t)]
@@ -11995,6 +12214,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_vpr = sub.add_parser("verify-pr-stamps")
     p_vpr.add_argument("--workspace", default=".")
 
+    p_sec_sha = sub.add_parser("security-tree-sha")
+    p_sec_sha.add_argument("--workspace", default=".")
+
+    p_sec_stamp = sub.add_parser("security-stamp")
+    p_sec_stamp.add_argument("--workspace", default=".")
+    p_sec_stamp.add_argument("--verdict", required=True)
+    p_sec_stamp.add_argument("--critical", type=int, required=True)
+    p_sec_stamp.add_argument("--important", type=int, required=True)
+    p_sec_stamp.add_argument("--audited-head", default="")
+
+    p_sec_scope = sub.add_parser("security-scope")
+    p_sec_scope.add_argument("--workspace", default=".")
+
     p_clear_pr = sub.add_parser("clear-pr-audit")
     p_clear_pr.add_argument("--workspace", default=".")
 
@@ -12144,6 +12376,27 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not ok:
             print(err, file=sys.stderr)
             return 1
+        return 0
+
+    if args.subcommand == "security-tree-sha":
+        print(compute_security_tree_sha(Path(args.workspace)))
+        return 0
+
+    if args.subcommand == "security-stamp":
+        ok, err, rc = security_stamp_register(
+            Path(args.workspace),
+            verdict=args.verdict,
+            critical=args.critical,
+            important=args.important,
+            audited_head=args.audited_head,
+        )
+        if not ok:
+            print(err, file=sys.stderr)
+            return rc
+        return 0
+
+    if args.subcommand == "security-scope":
+        print(json.dumps(compute_security_audit_scope(Path(args.workspace)), ensure_ascii=False))
         return 0
 
     if args.subcommand == "clear-pr-audit":

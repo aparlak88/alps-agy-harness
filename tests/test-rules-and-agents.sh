@@ -102,6 +102,8 @@ test_agents_md_no_frontmatter_and_under_8kb() {
   assert_contains "$content" "swarm-quota" "AGENTS.md must document stamp-gate.sh swarm-quota recovery"
   assert_contains "$content" "quota_resets" "AGENTS.md must reference quota_resets from swarm models"
   assert_contains "$content" "schedule" "AGENTS.md must reference native schedule wait for quota recovery"
+  assert_contains "$content" "security-scope" "AGENTS.md must reference incremental security-scope protocol"
+  assert_contains "$content" "securityTreeSha" "AGENTS.md must document production securityTreeSha freshness"
 }
 
 assert_platform_rule_contract() {
@@ -309,6 +311,9 @@ test_subagents_frontmatter_and_audit_contracts() {
   assert_contains "$sec_content" "InsecureSkipVerify" "security-reviewer Surface 7 must check InsecureSkipVerify flag"
   assert_contains "$sec_content" "docker-compose" "security-reviewer Surface 7 must inspect local docker-compose port bindings"
   assert_contains "$sec_content" "127.0.0.1:" "security-reviewer Surface 7 must prefer 127.0.0.1: loopback binding"
+  assert_contains "$sec_content" "security-scope" "security-reviewer must invoke stamp-gate.sh security-scope before auditing"
+  assert_contains "$sec_content" "securityTreeSha" "security-reviewer must document securityTreeSha freshness binding"
+  assert_contains "$sec_content" "auditedHeadOid" "security-reviewer must document incremental auditedHeadOid tracking"
   assert_contains "$sec_content" "stamp-gate.sh security" "security-reviewer must invoke stamp-gate.sh security"
   assert_contains "$sec_content" "--verdict PASS --critical 0 --important 0" "security-reviewer must document exact zero-finding PASS stamp command"
 

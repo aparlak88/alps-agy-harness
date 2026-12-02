@@ -97,6 +97,13 @@ flowchart TD
      - `new_oid != remote_oid` ise stderr'e açıklayıcı mesaj basılıp **`exit 1`** dönülür. Böylece `git pull` / `git fetch && git merge --ff-only origin/main` serbest kalırken, yerel `git commit` ve yerel `git merge` `--no-verify` ile bile engellenir.
 - **`harness-doctor` Denetimi:** `core.hooksPath` yapılandırılmışsa (ve `.git/hooks` dışına çekilmişse) `WARN`/`FAIL` üretir ve `reference-transaction` kancasının kurulu/zincirli olup olmadığını doğrular.
 
+### 4.4 Üretim Odaklı `securityTreeSha` ve Artımlı Güvenlik Yeniden Denetimi (`auditedHeadOid`)
+- **`compute_security_tree_sha(workspace, ref="HEAD")` (`scripts/lib/harness_core.py` & `harness_security_tree_sha` `scripts/hooks/common.sh`):** Yalnızca çalışma zamanı, koruma, kural, ajan, kanca ve eklenti yüzeylerini deterministik biçimde hash'ler; `tests/*`, `docs/superpowers/*`, `docs/walkthroughs/*`, `docs/canon/*`, `docs/parking-lot.md` ve `README.md` yollarını dışarıda bırakır.
+- **Damga Ayrımı:** `canon-pass.json`, `tdd-pass.json` ve `ui-pass.json` tazelik denetiminde `codeTreeSha` kullanmayı sürdürür; `security-pass.json` ise `verify_pr_stamps()`, yerel `git merge` kapısı ve `harness-daemon` `tree-state.json` önbelleğinde `securityTreeSha` üzerinden doğrulanır. Böylece yalnızca test veya doküman commit'leri yapıldığında mevcut geçerli `security-pass.json` bozulmaz.
+- **Artımlı Delta Kapsamı (`auditedHeadOid` + `mergeBaseOid`):** `stamp-gate.sh security` hem `PASS` hem `FAIL` durumlarında (izlenen `.harness-stamps/` dosyası oluşturmadan `.harness/state/<slug>/security-pass.json` içine) `auditedHeadOid` ve `mergeBaseOid` kaydeder; isteğe bağlı `--audited-head` bayrağı geçmiş bir ata commit üzerindeki temel bulgu sayısının tohumlanmasına (`PASS` engeli korunarak) izin verir.
+- **`stamp-gate.sh security-scope`:** Mevcut `auditedHeadOid` geçerli `HEAD`'in atasıysa (`git merge-base --is-ancestor`) ve `merge-base <base> HEAD` değişmemişse `mode: "incremental"` (`diffRange: "<auditedHeadOid>..HEAD"` + önceki açık bulgular + `changedSecurityFiles`) döndürür; ilk denetim, amend/rebase (`non_ancestor_head`) veya taban dal ilerlemesi (`merge_base_changed`) durumlarında tam `<base>..HEAD` kapsamına geri düşer.
+- **Yüzey Hizalaması:** `agents/security-reviewer.md`, `rules/AGENTS.md` (§10, `< 8 KB` sınırı korunarak) ve `skills/pre-pr-readiness/SKILL.md` artımlı `security-scope` + `securityTreeSha` protokolüne göre güncellenir; `daemon.py` sağlık imzasına `.git/config` ve `.git/hooks/reference-transaction` mtime takibi eklenir.
+
 ---
 
 ## 5. TDD Doğrulama Planı ve Kabul Kriterleri
@@ -105,12 +112,14 @@ flowchart TD
 1. `tests/test-command-hooks.sh` içine 5 temel bypass + `xargs`, `git -c`, `git config core.hooksPath`, `gh api`, `curl`/`wget` POST senaryoları `deny` beklentisiyle eklenir ve mevcut kodda FAIL ettiği doğrulanır.
 2. Daemon açık ve `HARNESS_DISABLE_DAEMON=1` kapalı modlarında parity testleri yazılır.
 3. Temp remote'lu Git deposunda `reference-transaction` kancasının `git commit` ve `git merge --no-verify` girişimlerini reddedip `git pull --ff-only` işlemine izin verdiği test edilir.
+4. `tests/test-stamp-and-common.sh` içinde `tests/*` ve `docs/*` değişikliklerinin `security-pass.json` damgasını bozmadığı, `scripts/*`/`sidecars/*`/`rules/*`/`agents/*`/`hooks/*` değişikliklerinin ise bozduğu ve `security-scope` artımlı/rebase geri dönüş dalları TDD ile doğrulanır.
 
 ### Kabul Kriterleri
 - Tüm yeni bypass komutları hem daemon üzerinden hem cold fallback üzerinden `deny` döner.
 - `git checkout main && git merge feat/x` (ve `git switch main && git push`) sanal dal takibiyle `deny` alır.
 - `reference-transaction` hook'u yerel `main` ilerletme girişimlerini `--no-verify` olsa dahi Git düzeyinde reddeder; remote'suz repolarda mevcut davranışı bozmaz; kullanıcı hook'u varsa zincirler.
-- `tests/run-all.sh` üzerindeki tüm mevcut + yeni testler `PASS` ve `exit 0` döner.
+- `securityTreeSha` yalnız test/doküman değişiminde kararlıdır; `security-scope` artımlı ve tam kapsam geri dönüş kurallarını (`ancestor_same_merge_base`, `non_ancestor_head`, `merge_base_changed`) eksiksiz uygular.
+- `tests/run-all.sh` üzerindeki tüm mevcut + yeni testler `PASS` ve `exit 0` döner (`rules/AGENTS.md < 8 KB`, core bundle `54` dosya).
 
 ---
 
@@ -123,3 +132,5 @@ flowchart TD
 | **Process Substitution (`<(...)`)** | Kabuğun bir komutun çıktısını geçici dosya tanımlayıcısı üzerinden başka bir komuta dosya gibi sunması sözdizimi. |
 | **`reference-transaction`** | Git'in referans güncellemelerini (`commit`, `merge`, `reset`, `update-ref`) `prepared`, `committed` ve `aborted` aşamalarında yakalayan ve `--no-verify` ile atlatılamayan çekirdek hook'u. |
 | **Virtual Branch State (Sanal Dal Durumu)** | Zincirlenmiş kabuk komutları yürütülmeden önce `checkout`/`switch` adımlarının sonraki komutlara etkisini öngören durum takibi. |
+| **Incremental Security Delta (`auditedHeadOid`)** | Daha önce tam denetimden geçmiş bir ata commit'ten (`auditedHeadOid`) güncel `HEAD` ucuna kadar yalnız değişen güvenlik yüzeylerini ve kapanan bulguları denetleyen artımlı tarama kipi. |
+| **`securityTreeSha`** | Testler ve dokümanlar dışlanarak yalnız çalışma zamanı, kural, ajan, kanca ve eklenti dosyaları üzerinden hesaplanan deterministik Git ağaç SHA özeti. |

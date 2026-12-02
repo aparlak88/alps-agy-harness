@@ -59,7 +59,7 @@ Okuyucunun IDE'yi açmadan tüm işi, mimari kararları ve her bir dosyadaki de�
    - Eğer hedef depoda `docs/walkthroughs/*` bilerek `.gitignore` altındaysa (`git check-ignore -q docs/walkthroughs/_probe.md` `0` dönüyorsa), `git add -f` yapmanıza gerek yoktur; `pre-command-guard.sh` yerel `<worktree>/docs/walkthroughs/*.md` dosyalarını en yeniden eskiye (`mtime`) tarayarak aynı `Ne`/`Neden` kapsam ve `## Teknik Terimler Sözlüğü` doğrulamasını uygular.
 
 > [!NOTE]
-> `codeTreeSha` hesabı `docs/walkthroughs/` ve `docs/parking-lot.md` dosyalarını otomatik olarak dışarıda bırakır; böylece walkthrough commit edildikten veya güncellendikten sonra denetim damgaları bozulmaz.
+> `codeTreeSha` hesabı `docs/walkthroughs/` ve `docs/parking-lot.md` dosyalarını dışarıda bırakırken, `securityTreeSha` hesabı bunlara ek olarak `tests/*`, `docs/superpowers/*`, `docs/canon/*` ve `README.md` yollarını da dışarıda bırakır; böylece test veya doküman güncellemelerinden sonra mevcut `security-pass.json` damgası bozulmaz.
 
 > [!IMPORTANT]
 > **Swarm Entegrasyon Dalı Kuralı:** Antigravity Swarm oturumunda paralel çalışan işçilerin dalları (`feat/<konu>-<işçi>`) doğrudan PR'a gönderilmez ve işçi başına ayrı Walkthrough üretilmez. Çoklu Swarm işçi dalları önce uzman **`integrator` Swarm işçisi** tarafından tek `feat/*` entegrasyon dalında birleştirilir (koordinatörün kendisi birleştirme veya dosya yazma yapmaz); ardından `integrator` bu entegrasyon dalı üzerinde tek bir bütünleşik `docs/walkthroughs/*.md` rehberini hazırlar, `canon-auditor` + `security-reviewer` + `tdd-pass` + koşullu `ui-pass` denetimlerini tek seferde damgalar ve `gh pr create` + `pr-auditor` adımlarını yürütür.
@@ -84,8 +84,8 @@ Okuyucunun IDE'yi açmadan tüm işi, mimari kararları ve her bir dosyadaki de�
    ```bash
    ./scripts/stamp-gate.sh dispatch --role "Security Review" --type "security-reviewer" --tier "critical_architecture_or_audit"
    ```
-2. `invoke_subagent` ile `security-reviewer` alt ajanını çalıştırın (`pro` model ve `MAX` efor ile çalışır).
-3. `Critical` ve `Important` bulgular 0 olduğunda damgalayın:
+2. `invoke_subagent` ile `security-reviewer` alt ajanını çalıştırın (`pro` model ve `MAX` efor ile çalışır). Ajan önce `./scripts/stamp-gate.sh security-scope` çıktısını okuyarak geçerli bir `auditedHeadOid` (ve değişmemiş `mergeBaseOid`) varsa yalnızca **artımlı `<auditedHeadOid>..HEAD`** farkını + açık bulguların kapanışını denetler; aksi halde tam `<base>..HEAD` denetimi yapar.
+3. `Critical` ve `Important` bulgular 0 olduğunda damgalayın (`PASS` ve `FAIL` durumlarında `securityTreeSha`, `auditedHeadOid` ve `mergeBaseOid` `.harness/state/<slug>/security-pass.json` içine yazılır):
    ```bash
    ./scripts/stamp-gate.sh security --verdict PASS --critical 0 --important 0
    ```
@@ -122,7 +122,7 @@ Bu adım **yalnızca** dal farkında üretim UI dosyaları (`.html`, `.tsx`, `.c
 
 ## 2. Son Kapı Doğrulaması
 
-Damgaların güncel `codeTreeSha` ile tam eşleştiğini doğrulamak için:
+Damgaların güncel `codeTreeSha` ve `securityTreeSha` özetleriyle tam eşleştiğini doğrulamak için:
 ```bash
 ./scripts/stamp-gate.sh verify-pr-stamps
 ```

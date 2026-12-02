@@ -27,8 +27,10 @@ usage() {
   cat >&2 <<'EOF'
 Usage:
   stamp-gate.sh tree-sha [--workspace <dir>]
+  stamp-gate.sh security-tree-sha [--workspace <dir>]
+  stamp-gate.sh security-scope [--workspace <dir>]
   stamp-gate.sh canon --verdict PASS|FAIL [--plan <path>] [--allow-file <relpath> ...] [--workspace <dir>]
-  stamp-gate.sh security --verdict PASS|FAIL --critical <n> --important <n> [--workspace <dir>]
+  stamp-gate.sh security --verdict PASS|FAIL --critical <n> --important <n> [--audited-head <commit>] [--workspace <dir>]
   stamp-gate.sh tdd --verdict PASS|FAIL --critical-gaps <n> --important-gaps <n> --provider claude-cli|agy-cli|subagent --model <id> [--effort <level>] [--file <relpath> ...] [--workspace <dir>]
   stamp-gate.sh review --kind spec-plan|tdd [--provider claude|agy] [--model <id>] [--effort <level>] [--target <relpath> ...] [--auto-stamp] [--workspace <dir>]
   stamp-gate.sh ui --verdict PASS|FAIL --p0 <n> --p1 <n> [--target <relpath> ...] [--workspace <dir>]
@@ -92,6 +94,22 @@ cmd_tree_sha() {
     exit 1
   fi
   harness_code_tree_sha "$WORKSPACE"
+}
+
+cmd_security_tree_sha() {
+  if [ $# -gt 0 ]; then
+    echo "Error: unexpected arguments for security-tree-sha: $*" >&2
+    exit 1
+  fi
+  harness_security_tree_sha "$WORKSPACE"
+}
+
+cmd_security_scope() {
+  if [ $# -gt 0 ]; then
+    echo "Error: unexpected arguments for security-scope: $*" >&2
+    exit 1
+  fi
+  python3 -B "$(harness_core_python)" security-scope --workspace "$WORKSPACE"
 }
 
 cmd_canon() {
@@ -175,6 +193,7 @@ cmd_security() {
   local verdict=""
   local critical=""
   local important=""
+  local audited_head=""
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -205,6 +224,15 @@ cmd_security() {
         important="${1#--important=}"
         shift
         ;;
+      --audited-head)
+        [ $# -ge 2 ] || { echo "Error: --audited-head requires a commit OID or ref" >&2; exit 1; }
+        audited_head="$2"
+        shift 2
+        ;;
+      --audited-head=*)
+        audited_head="${1#--audited-head=}"
+        shift
+        ;;
       *)
         echo "Error: unknown argument for security: $1" >&2
         exit 1
@@ -232,26 +260,12 @@ cmd_security() {
     exit 1
   fi
 
-  local state_dir tree_sha ts json_payload
-  state_dir="$(harness_state_dir "$WORKSPACE")"
-  tree_sha="$(harness_code_tree_sha "$WORKSPACE")"
-  ts="$(utc_now)"
-
-  json_payload="$(jq -nc \
-    --arg verdict "$verdict" \
-    --arg sha "$tree_sha" \
-    --argjson critical "$critical" \
-    --argjson important "$important" \
-    --arg ts "$ts" \
-    '{
-      verdict: $verdict,
-      codeTreeSha: $sha,
-      criticalCount: $critical,
-      importantCount: $important,
-      timestamp: $ts
-    }')"
-
-  atomic_write_json "$state_dir" "security-pass.json" "$json_payload"
+  python3 -B "$(harness_core_python)" security-stamp \
+    --workspace="$WORKSPACE" \
+    --verdict="$verdict" \
+    --critical="$critical" \
+    --important="$important" \
+    --audited-head="$audited_head"
 }
 
 cmd_context7() {
@@ -1017,6 +1031,12 @@ cmd_swarm_quota() {
 case "$SUBCMD" in
   tree-sha)
     cmd_tree_sha ${SUB_ARGS[@]+"${SUB_ARGS[@]}"}
+    ;;
+  security-tree-sha)
+    cmd_security_tree_sha ${SUB_ARGS[@]+"${SUB_ARGS[@]}"}
+    ;;
+  security-scope)
+    cmd_security_scope ${SUB_ARGS[@]+"${SUB_ARGS[@]}"}
     ;;
   canon)
     cmd_canon ${SUB_ARGS[@]+"${SUB_ARGS[@]}"}

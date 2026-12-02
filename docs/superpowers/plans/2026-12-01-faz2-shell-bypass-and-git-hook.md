@@ -248,6 +248,22 @@ git commit -m "feat(git-hook): install idempotent reference-transaction hook and
 
 ---
 
+## Task 4: Üretim Odaklı `securityTreeSha`, Artımlı `auditedHeadOid` Kapsamı ve Denetim Kapanışları (TDD)
+
+**Files:**
+- Modify: `scripts/lib/harness_core.py`, `scripts/hooks/common.sh`, `scripts/stamp-gate.sh`, `sidecars/harness-daemon/daemon.py`
+- Modify: `agents/security-reviewer.md`, `rules/AGENTS.md`, `skills/pre-pr-readiness/SKILL.md`
+- Modify: `tests/test-stamp-and-common.sh`, `tests/test-rules-and-agents.sh`, `tests/test-sidecar-daemon.sh`, `tests/test-command-hooks.sh`
+
+- [ ] **Step 1: Önce başarısız olan (`RED`) testleri ekle**
+  1. `tests/test-stamp-and-common.sh`: `test_security_tree_sha_ignores_tests_and_docs_but_invalidates_on_runtime_surfaces` ve `test_security_incremental_audit_scope_and_rebase_fallback`.
+  2. `tests/test-rules-and-agents.sh`, `tests/test-sidecar-daemon.sh`, `tests/test-command-hooks.sh`: `security-scope`/`securityTreeSha` sözleşmeleri, daemon `securityTreeSha` tazelik paritesi, timeout zaman sınır kanıtı (`< 2000ms`), `exec` PID spoof `unset` kanıtı, failing `git remote` + `git push origin main`, `git branch -dr`/`git config` varyasyonları ve `os.replace` içinde `Barrier(2)` eşzamanlılık testi.
+- [ ] **Step 2: Hedefli RED koşusunu doğrula (`bash tests/test-stamp-and-common.sh`)**
+- [ ] **Step 3: Uygulamayı ve açık Canon/TDD düzeltmelerini tamamla**
+- [ ] **Step 4: Hedefli testler + son commit üzerinde tek `/bin/bash tests/run-all.sh` koşusunu geçir ve artımlı `3e76667..HEAD` denetimiyle damgala.**
+
+---
+
 ## Self-Review Özeti
 
 1. **Spec Kapsamı:** Özyinelemeli `-c` açılımı (derinlik `<= 3`) ve `eval`/`source <(...)`/`$var`/`xargs`/`git -c`/`git config core.hooksPath`/`gh api`/`curl`/`wget` bypass kuralları (Task 1), `pushd` + sanal dal (`checkout`/`switch`) takibi ve daemon/fallback paritesi (Task 2), `session-start` üzerinden ortak `.git/hooks/reference-transaction` kurulumu, `.user` dosyası üretmeden kullanıcı hook zincirleme, remote'suz repo muafiyeti ve `harness-doctor` `git_hooks` / `core.hooksPath` denetimi (Task 3) eksiksiz kapsanmıştır.
@@ -266,3 +282,5 @@ git commit -m "feat(git-hook): install idempotent reference-transaction hook and
 | **`reference-transaction`** | Git'in tüm referans güncellemelerini (`commit`, `merge`, `reset`, `update-ref`) `prepared` aşamasında yakalayan ve `--no-verify` ile atlatılamayan çekirdek hook katmanı. |
 | **Virtual Branch State (Sanal Dal Durumu)** | Zincirlenmiş kabuk komutları (`&&`, `;`, `||`) yürütülmeden önce `git checkout`/`git switch` adımlarının sonraki komutlara etkisini öngören etkin dal kümesi takibi. |
 | **Sentinel Marker** | Mevcut kullanıcı kancalarını ezmeden veya `.user` yedeği üretmeden harness kod bloğunu ayıran başlangıç/bitiş yorum işaretçisi. |
+| **Incremental Security Delta (`auditedHeadOid`)** | Ata commit (`auditedHeadOid`) ile `HEAD` arasındaki yalnız değişen güvenlik yüzeylerini ve açık bulgu kapanışını denetleyen artımlı tarama kipi. |
+| **`securityTreeSha`** | `tests/*` ve dokümanlar dışlanarak yalnız çalışma zamanı, kural, ajan, kanca ve eklenti dosyalarından hesaplanan deterministik Git ağaç SHA özeti. |
