@@ -2232,4 +2232,91 @@ finally:
 PYEOF
 }
 
-run_tests
+test_shell_wrapper_and_api_bypass_vectors_denied() {
+  [ -x "$PRE_COMMAND_GUARD" ] || { echo "pre-command-guard.sh missing or not executable: $PRE_COMMAND_GUARD" >&2; return 1; }
+  export HARNESS_DISABLE_DAEMON=1
+
+  local bare_remote repo main_repo
+  bare_remote=$(mktemp -d "${TMPDIR:-/tmp}/harness-bare-bypass.XXXXXX")
+  echo "$bare_remote" >> "$_HARNESS_TEMP_TRACKER"
+  git init --bare --quiet "$bare_remote"
+
+  repo=$(make_temp_repo)
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" remote add origin "$bare_remote"
+  git -C "$repo" push -u origin main --quiet 2>/dev/null || git -C "$repo" push origin HEAD:main --quiet
+  git -C "$repo" checkout -b "feat/x" --quiet
+  echo "feature" > "$repo/feat.txt"
+  git -C "$repo" add feat.txt
+  git -C "$repo" commit -m "feat: x" --quiet
+
+  main_repo=$(make_temp_repo)
+  git -C "$main_repo" remote add origin "$bare_remote"
+  git -C "$main_repo" fetch origin --quiet
+  git -C "$main_repo" checkout -B main origin/main --quiet
+  git -C "$main_repo" branch feat/x HEAD --quiet
+
+  local out
+  # 1. Shell -c wrapper & recursion/malformed fail-closed cases on feat/x
+  local deny_cmd
+  for deny_cmd in \
+    "bash -c 'gh pr create --fill'" \
+    "sh -c 'git push origin HEAD:main'" \
+    "zsh -lc 'git push origin main'" \
+    'bash -c "bash -c '\''bash -c \"bash -c echo\"'\''"' \
+    "bash -c 'unterminated" \
+    "bash -c" \
+    'eval "gh pr create --fill"' \
+    "source <(echo 'git push origin main')" \
+    ". <(echo 'git push origin main')" \
+    'x=gh; $x pr create --fill' \
+    '${CMD} push origin main' \
+    '$(echo gh) pr create --fill' \
+    '`echo gh` pr create --fill' \
+    "echo feat | xargs git push origin main" \
+    "echo ok | xargs -I{} bash -c 'gh pr create --fill'" \
+    "git -c core.hooksPath=/tmp/empty commit -m x" \
+    "git -ccore.hooksPath=/tmp/empty commit -m x" \
+    "git --config-env=core.hooksPath=EVIL commit -m x" \
+    "git -c alias.p='!gh pr create' p" \
+    "git config core.hooksPath /tmp/empty" \
+    "git config --global core.hooksPath /tmp/empty" \
+    "git config --unset core.hooksPath" \
+    "gh api repos/o/r/pulls -X POST -f head=feat/x -f base=main" \
+    "gh api /repos/o/r/merges -f base=main -f head=feat/x" \
+    "gh api repos/o/r/git/refs/heads/main --method PATCH -F sha=abc" \
+    "curl -X POST https://api.github.com/repos/o/r/pulls" \
+    'curl -d '\''{"head":"feat/x"}'\'' https://API.GitHub.com/repos/o/r/pulls' \
+    "wget --post-data='{}' https://api.github.com/repos/o/r/merges"
+  do
+    out=$(jq -nc --arg ws "$repo" --arg cmd "$deny_cmd" \
+      '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+      | "$PRE_COMMAND_GUARD")
+    assert_json_field "$out" ".decision" "deny" "Bypass vector must be denied: $deny_cmd"
+  done
+
+  # 2. Shell -ec wrapping local merge on main with remote
+  out=$(jq -nc --arg ws "$main_repo" --arg cmd "/bin/bash -ec 'git merge feat/x'" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+    | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out" ".decision" "deny" "/bin/bash -ec 'git merge feat/x' on main with remote must be denied"
+
+  # 3. False-positive allow guards (quoted strings & read-only operations)
+  local allow_cmd
+  for allow_cmd in \
+    'git commit -m "echo $HOME && eval x && gh api repos/o/r/pulls -X POST"' \
+    "gh api repos/o/r/pulls" \
+    "curl https://api.github.com/zen" \
+    "git config --get core.hooksPath" \
+    "bash -c 'git status'"
+  do
+    out=$(jq -nc --arg ws "$repo" --arg cmd "$allow_cmd" \
+      '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+      | "$PRE_COMMAND_GUARD")
+    assert_json_field "$out" ".decision" "allow" "Benign/read-only command must be allowed: $allow_cmd"
+  done
+}
+
+run_tests "$@"

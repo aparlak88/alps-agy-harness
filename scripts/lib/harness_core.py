@@ -30,6 +30,7 @@ import stat
 import subprocess
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
@@ -1087,8 +1088,10 @@ def _is_shell_builtin_cd(raw_words: list[tuple[str, bool, bool]]) -> tuple[bool,
     return False, portable_wrapper
 
 
-def iter_command_segments_with_possible_cwds(cmd_line: str, initial_cwd: Path) -> list[tuple[list[str], list[Path]]]:
-    """Parse command segments returning conservative possible CWD branches across conditional/failing ``cd``."""
+def _iter_command_segments_with_possible_cwds_detailed(
+    cmd_line: str, initial_cwd: Path
+) -> list[tuple[list[str], list[Path], str, str]]:
+    """Parse command segments returning ``(tokens, possible_cwds, delim, raw_seg)`` across conditional/failing ``cd``."""
     try:
         init_real = Path(os.path.realpath(str(initial_cwd)))
     except OSError:
@@ -1100,7 +1103,7 @@ def iter_command_segments_with_possible_cwds(cmd_line: str, initial_cwd: Path) -
     case_stack: list[bool] = []
     cwd_stack: list[tuple[list[tuple[Path, Path]], list[tuple[Path, Path]], bool, int, list[bool]]] = []
     prev_delim = ""
-    out: list[tuple[list[str], list[Path]]] = []
+    out: list[tuple[list[str], list[Path], str, str]] = []
 
     def _dedup_states(states: list[tuple[Path, Path]]) -> list[tuple[Path, Path]]:
         seen: set[tuple[str, str]] = set()
@@ -1158,7 +1161,7 @@ def iter_command_segments_with_possible_cwds(cmd_line: str, initial_cwd: Path) -
             pipeline_uncertain = False
 
         if cleaned:
-            out.append((cleaned, _dedup_paths([cw for cw, _ in possible_states])))
+            out.append((cleaned, _dedup_paths([cw for cw, _ in possible_states]), delim, raw_seg))
             if is_shell_cd and cleaned[0] == "cd" and delim not in ("|", "|&", "&"):
                 valid_next: list[tuple[Path, Path]] = []
                 all_guaranteed = cd_wrapper_portable
@@ -1196,6 +1199,461 @@ def iter_command_segments_with_possible_cwds(cmd_line: str, initial_cwd: Path) -
         prev_delim = delim
 
     return out
+
+
+def iter_command_segments_with_possible_cwds(cmd_line: str, initial_cwd: Path) -> list[tuple[list[str], list[Path]]]:
+    """Parse command segments returning conservative possible CWD branches across conditional/failing ``cd``."""
+    return [(seg, cwds) for seg, cwds, _, _ in _iter_command_segments_with_possible_cwds_detailed(cmd_line, initial_cwd)]
+
+
+MAX_SHELL_RECURSION_DEPTH = 3
+_SHELL_C_EXES = frozenset(("bash", "sh", "zsh", "dash"))
+_XARGS_BLOCKED_TARGETS = frozenset(("git", "gh", "sh", "bash", "zsh", "dash"))
+
+
+def _extract_shell_c_payload(tokens: list[str]) -> Optional[str]:
+    """Return payload string for ``bash/sh/zsh/dash -c`` invocations, ``''`` if missing, or ``None``."""
+    if not tokens:
+        return None
+    exe = os.path.basename(tokens[0])
+    if exe not in _SHELL_C_EXES:
+        return None
+    i = 1
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "--":
+            return None
+        if tok in ("-o", "+o", "--rcfile", "--init-file"):
+            i += 2
+            continue
+        if tok.startswith("--"):
+            i += 1
+            continue
+        if tok.startswith("+") and len(tok) > 1:
+            i += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            if "c" in tok[1:]:
+                return tokens[i + 1] if i + 1 < n else ""
+            i += 1
+            continue
+        return None
+    return None
+
+
+def _first_command_word_info(raw_seg: str) -> Optional[tuple[str, bool]]:
+    """Return ``(word, was_quoted)`` for the command-position token after assignments and wrappers."""
+    raw_words = _scan_leading_unquoted_words(raw_seg)
+    idx = 0
+    saw_assignment = False
+    while idx < len(raw_words):
+        tok, was_quoted, lhs_quoted = raw_words[idx]
+        if not lhs_quoted and "=" in tok and tok.split("=", 1)[0].isidentifier():
+            saw_assignment = True
+            idx += 1
+            continue
+        if not was_quoted and not saw_assignment and tok in ("{", "!", "then", "do", "else", "elif", "if", "while", "until"):
+            idx += 1
+            continue
+        base = os.path.basename(tok)
+        if not was_quoted and base == "time":
+            idx += 1
+            while idx < len(raw_words) and raw_words[idx][0].startswith("-"):
+                ttok = raw_words[idx][0]
+                if ttok == "--":
+                    idx += 1
+                    break
+                if ttok in _TIME_LONG_VAL or _short_flag_needs_next_arg(ttok, _TIME_SHORT_VAL):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if not was_quoted and base in ("builtin", "nohup"):
+            idx += 1
+            if idx < len(raw_words) and raw_words[idx][0] == "--":
+                idx += 1
+            continue
+        if not was_quoted and base == "exec":
+            idx += 1
+            while idx < len(raw_words) and raw_words[idx][0].startswith("-"):
+                if raw_words[idx][0] == "--":
+                    idx += 1
+                    break
+                idx += 2 if _short_flag_needs_next_arg(raw_words[idx][0], "a") else 1
+            continue
+        if not was_quoted and base == "command":
+            probe_idx = idx + 1
+            is_query = False
+            while probe_idx < len(raw_words) and raw_words[probe_idx][0].startswith("-"):
+                ctok = raw_words[probe_idx][0]
+                if ctok == "--":
+                    probe_idx += 1
+                    break
+                if not ctok.startswith("--") and ("v" in ctok[1:] or "V" in ctok[1:]):
+                    is_query = True
+                    break
+                probe_idx += 1
+            if is_query:
+                return tok, was_quoted
+            idx = probe_idx
+            continue
+        if not was_quoted and base == "sudo":
+            idx += 1
+            while idx < len(raw_words) and raw_words[idx][0].startswith("-"):
+                stok = raw_words[idx][0]
+                if stok == "--":
+                    idx += 1
+                    break
+                if stok in ("--user", "--group", "--host", "--prompt", "--chdir", "--other-user") or _short_flag_needs_next_arg(
+                    stok, "ughpDU"
+                ):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if not was_quoted and base == "env":
+            idx += 1
+            while idx < len(raw_words):
+                etok, _, elhs_quoted = raw_words[idx]
+                if etok == "--":
+                    idx += 1
+                    break
+                if etok in ("--unset", "--chdir") or _short_flag_needs_next_arg(etok, "uCP"):
+                    idx += 2
+                elif etok.startswith("-"):
+                    idx += 1
+                elif not elhs_quoted and "=" in etok and etok.split("=", 1)[0].isidentifier():
+                    idx += 1
+                else:
+                    break
+            continue
+        return tok, was_quoted
+    return None
+
+
+def _has_github_api_host(tok: str) -> bool:
+    """Return True if ``tok`` references ``api.github.com`` (case-insensitive)."""
+    candidate = tok
+    if tok.startswith("--") and "=" in tok:
+        candidate = tok.split("=", 1)[1]
+    lower = candidate.lower()
+    if "api.github.com" not in lower:
+        return False
+    if "://" in candidate:
+        host = (urllib.parse.urlsplit(candidate).hostname or "").lower()
+        return host == "api.github.com"
+    return bool(re.search(r"(?:^|[@/])api\.github\.com(?:[:/]|$)", lower))
+
+
+def _detect_direct_shell_bypass(raw_seg: str, tokens: list[str], delim: str = "") -> Optional[str]:
+    """Detect direct shell, git config/alias, xargs, and GitHub API write bypass vectors."""
+    cmd_info = _first_command_word_info(raw_seg)
+    if cmd_info is not None:
+        cmd_word, was_quoted = cmd_info
+        if not was_quoted:
+            if (cmd_word == "$" and delim == "(") or re.search(r"\$[A-Za-z_0-9@*?#!\-{(`]|`", cmd_word):
+                return f"Blocked dynamic variable or command substitution in command position: '{cmd_word}'."
+
+    if not tokens:
+        return None
+    cmd_base = os.path.basename(tokens[0])
+
+    if cmd_base == "eval":
+        return "Blocked 'eval' dynamic shell execution."
+
+    if cmd_base in ("source", "."):
+        if (delim == "(" and raw_seg.rstrip().endswith(("<", ">"))) or any(
+            "<(" in t or ">(" in t for t in tokens[1:]
+        ):
+            return f"Blocked '{cmd_base}' with process substitution."
+
+    if tokens[0].startswith(("<(", ">(")):
+        return "Blocked process substitution in command position."
+
+    if cmd_base == "xargs":
+        xargs_val_short = ("-I", "-L", "-n", "-P", "-d", "-E", "-s", "-R", "-S", "-J", "-a")
+        xargs_val_long = (
+            "--max-args",
+            "--max-procs",
+            "--replace",
+            "--delimiter",
+            "--eof",
+            "--max-lines",
+            "--max-chars",
+            "--arg-file",
+        )
+        i = 1
+        n = len(tokens)
+        while i < n:
+            tok = tokens[i]
+            if tok == "--":
+                i += 1
+                break
+            if tok in xargs_val_short or tok in xargs_val_long:
+                i += 2
+                continue
+            if tok.startswith("-") and len(tok) > 2 and tok[:2] in xargs_val_short:
+                i += 1
+                continue
+            if tok.startswith("--") and "=" in tok:
+                i += 1
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            break
+        while i < n and os.path.basename(tokens[i]) in ("env", "sudo", "command", "nohup", "time"):
+            i += 1
+        if i < n:
+            target_base = os.path.basename(tokens[i])
+            if target_base in _XARGS_BLOCKED_TARGETS:
+                return f"Blocked 'xargs' targeting restricted command '{target_base}'."
+
+    if cmd_base == "git":
+        i = 1
+        n = len(tokens)
+        subcmd = ""
+        subcmd_idx = -1
+        while i < n:
+            tok = tokens[i]
+            if tok == "-c":
+                kv = tokens[i + 1] if i + 1 < n else ""
+                key = kv.split("=", 1)[0].strip().lower()
+                if key.startswith("alias.") or key == "core.hookspath" or key.startswith("core.hookspath."):
+                    return f"Blocked 'git -c {key}' config override."
+                i += 2
+                continue
+            if tok.startswith("-c") and len(tok) > 2:
+                kv = tok[2:]
+                key = kv.split("=", 1)[0].strip().lower()
+                if key.startswith("alias.") or key == "core.hookspath" or key.startswith("core.hookspath."):
+                    return f"Blocked 'git -c {key}' config override."
+                i += 1
+                continue
+            if tok == "--config-env":
+                kv = tokens[i + 1] if i + 1 < n else ""
+                key = kv.split("=", 1)[0].strip().lower()
+                if key.startswith("alias.") or key == "core.hookspath" or key.startswith("core.hookspath."):
+                    return f"Blocked 'git --config-env={key}' config override."
+                i += 2
+                continue
+            if tok.startswith("--config-env="):
+                kv = tok[len("--config-env=") :]
+                key = kv.split("=", 1)[0].strip().lower()
+                if key.startswith("alias.") or key == "core.hookspath" or key.startswith("core.hookspath."):
+                    return f"Blocked 'git --config-env={key}' config override."
+                i += 1
+                continue
+            if tok in ("-C", "--work-tree", "--git-dir", "--namespace", "--super-prefix"):
+                i += 2
+                continue
+            if tok.startswith(("-C", "--work-tree=", "--git-dir=", "--namespace=", "--super-prefix=")):
+                i += 1
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            subcmd = tok
+            subcmd_idx = i
+            break
+
+        if subcmd == "config" and subcmd_idx >= 0:
+            read_flags = frozenset(
+                ("--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "--get-color", "--get-colorbool")
+            )
+            write_flags = frozenset(("--unset", "--unset-all", "--replace-all", "--add"))
+            val_flags = frozenset(("--file", "-f", "--blob", "--type", "--default"))
+            has_read_flag = False
+            has_write_flag = False
+            pos_args: list[str] = []
+            j = subcmd_idx + 1
+            saw_dd = False
+            while j < n:
+                rtok = tokens[j]
+                if not saw_dd and rtok == "--":
+                    saw_dd = True
+                    j += 1
+                    continue
+                if not saw_dd and rtok in read_flags:
+                    has_read_flag = True
+                    j += 1
+                    continue
+                if not saw_dd and rtok in write_flags:
+                    has_write_flag = True
+                    j += 1
+                    continue
+                if not saw_dd and rtok in val_flags:
+                    j += 2
+                    continue
+                if not saw_dd and rtok.startswith("-"):
+                    j += 1
+                    continue
+                pos_args.append(rtok)
+                j += 1
+            if not has_read_flag and pos_args:
+                cfg_key = pos_args[0].split("=", 1)[0].strip().lower()
+                if cfg_key == "core.hookspath" and (has_write_flag or len(pos_args) >= 2 or "=" in pos_args[0]):
+                    return "Blocked 'git config' modifying or unsetting core.hooksPath."
+
+    if cmd_base == "gh" and len(tokens) >= 2 and tokens[1] == "api":
+        method: Optional[str] = None
+        has_write_flag = False
+        endpoints: list[str] = []
+        gh_val_flags = ("-H", "--header", "-q", "--jq", "-t", "--template", "--hostname", "--cache", "-R", "--repo")
+        gh_write_flags = ("-f", "-F", "--field", "--raw-field", "--input")
+        j = 2
+        n = len(tokens)
+        while j < n:
+            tok = tokens[j]
+            if tok == "--":
+                endpoints.extend(tokens[j + 1 :])
+                break
+            if tok in ("-X", "--method"):
+                if j + 1 < n:
+                    method = tokens[j + 1].upper()
+                j += 2
+                continue
+            if tok.startswith("--method="):
+                method = tok.split("=", 1)[1].upper()
+                j += 1
+                continue
+            if tok.startswith("-X") and len(tok) > 2:
+                method = tok[2:].upper()
+                j += 1
+                continue
+            if tok in gh_write_flags:
+                has_write_flag = True
+                j += 2
+                continue
+            if tok.startswith(("--field=", "--raw-field=", "--input=")) or (len(tok) > 2 and tok[:2] in ("-f", "-F")):
+                has_write_flag = True
+                j += 1
+                continue
+            if tok in gh_val_flags:
+                j += 2
+                continue
+            if tok.startswith(("--header=", "--jq=", "--template=", "--hostname=", "--cache=", "--repo=")) or (
+                len(tok) > 2 and tok[:2] in ("-H", "-q", "-t", "-R")
+            ):
+                j += 1
+                continue
+            if tok.startswith("-"):
+                j += 1
+                continue
+            endpoints.append(tok)
+            j += 1
+
+        is_write = (method not in ("GET", "HEAD")) if method is not None else has_write_flag
+        if is_write:
+            for ep in endpoints:
+                norm_path = urllib.parse.urlsplit(ep).path.lstrip("/").lower()
+                if re.search(r"(?:^|/)(pulls|merges|git/refs|refs)(?:/|$)", norm_path):
+                    return f"Blocked 'gh api' write request to protected GitHub endpoint '{ep}'."
+
+    if cmd_base in ("curl", "wget"):
+        has_github_host = any(_has_github_api_host(tok) for tok in tokens[1:])
+        if has_github_host:
+            explicit_method: Optional[str] = None
+            has_implicit_write = False
+            j = 1
+            n = len(tokens)
+            while j < n:
+                tok = tokens[j]
+                if tok in ("-X", "--request", "--method"):
+                    if j + 1 < n:
+                        explicit_method = tokens[j + 1].upper()
+                    j += 2
+                    continue
+                if tok.startswith(("--request=", "--method=")):
+                    explicit_method = tok.split("=", 1)[1].upper()
+                    j += 1
+                    continue
+                if tok.startswith("-X") and len(tok) > 2:
+                    explicit_method = tok[2:].upper()
+                    j += 1
+                    continue
+                if tok in (
+                    "-d",
+                    "--data",
+                    "--data-raw",
+                    "--data-binary",
+                    "--data-ascii",
+                    "--data-urlencode",
+                    "-F",
+                    "--form",
+                    "--form-string",
+                    "--json",
+                    "-T",
+                    "--upload-file",
+                    "--post-data",
+                    "--post-file",
+                    "--body-data",
+                    "--body-file",
+                ) or tok.startswith(
+                    (
+                        "-d",
+                        "-F",
+                        "-T",
+                        "--data=",
+                        "--data-raw=",
+                        "--data-binary=",
+                        "--data-ascii=",
+                        "--data-urlencode=",
+                        "--form=",
+                        "--form-string=",
+                        "--json=",
+                        "--upload-file=",
+                        "--post-data=",
+                        "--post-file=",
+                        "--body-data=",
+                        "--body-file=",
+                    )
+                ):
+                    has_implicit_write = True
+                j += 1
+
+            is_write = (explicit_method not in ("GET", "HEAD")) if explicit_method is not None else has_implicit_write
+            if is_write:
+                return f"Blocked '{cmd_base}' write request targeting api.github.com."
+
+    return None
+
+
+def _expand_shell_c_segments(
+    cmd_line: str, initial_cwd: Path, depth: int = 0
+) -> tuple[list[tuple[list[str], list[Path], str]], Optional[str]]:
+    """Recursively expand ``bash/sh/zsh/dash -c`` segments up to ``MAX_SHELL_RECURSION_DEPTH``."""
+    if depth > MAX_SHELL_RECURSION_DEPTH:
+        return ([], f"Blocked nested shell execution exceeding max recursion depth ({MAX_SHELL_RECURSION_DEPTH}).")
+
+    expanded: list[tuple[list[str], list[Path], str]] = []
+    for seg, cwds, delim, raw_seg in _iter_command_segments_with_possible_cwds_detailed(cmd_line, initial_cwd):
+        bypass_reason = _detect_direct_shell_bypass(raw_seg, seg, delim=delim)
+        if bypass_reason:
+            return ([], bypass_reason)
+
+        exe_base = os.path.basename(seg[0]) if seg else ""
+        if depth > 0 or exe_base in _SHELL_C_EXES:
+            try:
+                shlex.split(raw_seg)
+            except ValueError:
+                return ([], "Blocked malformed or unterminated shell -c command.")
+
+        payload = _extract_shell_c_payload(seg)
+        if payload is not None:
+            if not payload.strip():
+                return ([], "Blocked empty or missing shell -c payload.")
+            for seg_cwd in cwds:
+                sub_segs, sub_deny = _expand_shell_c_segments(payload, seg_cwd, depth + 1)
+                if sub_deny:
+                    return ([], sub_deny)
+                expanded.extend(sub_segs)
+            continue
+
+        expanded.append((seg, cwds, delim))
+
+    return (expanded, None)
 
 
 def extract_install_packages(tokens: list[str]) -> list[str]:
@@ -2454,6 +2912,11 @@ def evaluate_pre_command(
         if pending_ask_reason:
             return {"decision": "force_ask", "reason": pending_ask_reason}
 
+    expanded_segments, expand_deny = _expand_shell_c_segments(cmd_line, initial_cwd)
+    if expand_deny:
+        return {"decision": "deny", "reason": expand_deny}
+
+    segments_with_cwd = [(seg, seg_cwd) for seg, cwds, _ in expanded_segments for seg_cwd in cwds]
     if not segments_with_cwd:
         return {"decision": "allow"}
 
