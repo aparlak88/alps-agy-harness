@@ -3952,7 +3952,14 @@ def _is_trusted_coordinator_exe(raw_exe: str) -> bool:
             return False
         trusted_real = COORDINATOR_TRUSTED_BIN_PREFIXES + ("/opt/homebrew/Cellar/", "/usr/local/Cellar/", "/System/")
         if not any(real.startswith(pref) for pref in trusted_real):
-            return False
+            if any(real.startswith(pref) for pref in ("/usr/lib/", "/usr/libexec/")):
+                try:
+                    if os.stat(real).st_uid != 0:
+                        return False
+                except OSError:
+                    return False
+            else:
+                return False
     return True
 
 

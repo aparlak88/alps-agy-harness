@@ -37,6 +37,35 @@ _td_cleanup() {
   _cleanup_harness_temp_dirs
 }
 
+_resolve_perf_budget_ms() {
+  local default_ms="${1:-2000}"
+  local budget_ms="${HARNESS_PERF_BUDGET_MS:-$default_ms}"
+  case "$budget_ms" in
+    ''|*[!0-9]*) budget_ms="$default_ms" ;;
+  esac
+  printf '%s\n' "$((10#$budget_ms))"
+}
+
+_assert_perf_budget_ms() {
+  local elapsed_ms="$1"
+  local default_ms="$2"
+  local label="$3"
+  case "$elapsed_ms" in
+    ''|*[!0-9]*)
+      echo "${label} produced non-numeric elapsed time '${elapsed_ms}'" >&2
+      return 1
+      ;;
+  esac
+  elapsed_ms=$((10#$elapsed_ms))
+  local budget_ms
+  budget_ms=$(_resolve_perf_budget_ms "$default_ms")
+  if [ "$elapsed_ms" -ge "$budget_ms" ]; then
+    echo "${label} took ${elapsed_ms}ms (budget=${budget_ms}ms)" >&2
+    return 1
+  fi
+  return 0
+}
+
 _wait_for_socket_health() {
   local sock="$1"
   local max_tries="${2:-40}"
@@ -46,7 +75,7 @@ _wait_for_socket_health() {
       return 0
     fi
     sleep 0.1
-    ((i++))
+    i=$((i + 1))
   done
   return 1
 }
@@ -61,7 +90,7 @@ _wait_for_file_jq() {
       return 0
     fi
     sleep 0.1
-    ((i++))
+    i=$((i + 1))
   done
   return 1
 }
@@ -236,16 +265,205 @@ PYEOF
     return 1
   fi
 
-  long_dir="/tmp/hd-long-$(python3 -c 'print("x"*105)')"
+  long_dir="/tmp/hd-long-$(python3 -c 'print("x"*110)')"
   local long_err
   long_err=$(HARNESS_DAEMON_SOCK="$long_dir/d.sock" HARNESS_DAEMON_DATA_DIR="$data_dir" HARNESS_SKIP_SHELL_PATH_SYNC="1" \
     python3 -B "$DAEMON_PY" 2>&1 || true)
   assert_contains "$long_err" "sun_path limit" "Over-long socket path must fail with explicit sun_path limit guard"
   if HARNESS_DAEMON_SOCK="$long_dir/d.sock" HARNESS_DAEMON_DATA_DIR="$data_dir" HARNESS_SKIP_SHELL_PATH_SYNC="1" \
     python3 -B "$DAEMON_PY" >/dev/null 2>&1; then
-    echo "Daemon must refuse over-long Unix socket path on macOS" >&2
+    echo "Daemon must refuse over-long Unix socket path on Darwin/Linux" >&2
     return 1
   fi
+
+  PYTHONPATH="$REPO_ROOT/sidecars/harness-daemon" python3 - << 'PYEOF'
+import errno, pathlib, socket, sys, tempfile
+import daemon
+
+def check(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+check(daemon.UNIX_PATH_MAX_DARWIN == 104, f"Expected 104, got {daemon.UNIX_PATH_MAX_DARWIN}")
+check(daemon.UNIX_PATH_MAX_LINUX == 108, f"Expected 108, got {daemon.UNIX_PATH_MAX_LINUX}")
+
+orig_platform = sys.platform
+try:
+    for plat, limit in (("darwin", 104), ("linux", 108)):
+        sys.platform = plat
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            suffix = "/d.sock"
+            base = len(td) + 1 + len(suffix)
+            # Exact boundary (limit bytes): must fail with ValueError("... sun_path limit ...")
+            bad_pad = "a" * (limit - base)
+            bad_sock = pathlib.Path(td) / bad_pad / "d.sock"
+            check(len(str(bad_sock).encode("utf-8")) == limit, "bad_sock byte length mismatch")
+            try:
+                daemon.validate_and_prepare_socket_dir(bad_sock)
+                raise AssertionError(f"Expected ValueError at exact {limit}-byte boundary on {plat}")
+            except ValueError as exc:
+                check(f"{plat} {limit}-byte sun_path limit ({limit} bytes)" in str(exc), f"Unexpected ValueError message: {exc}")
+
+            # One byte below limit (limit - 1 bytes): must pass length check
+            ok_pad = "b" * (limit - 1 - base)
+            ok_sock = pathlib.Path(td) / ok_pad / "d.sock"
+            check(len(str(ok_sock).encode("utf-8")) == limit - 1, "ok_sock byte length mismatch")
+            daemon.validate_and_prepare_socket_dir(ok_sock)
+
+            # Multibyte UTF-8 path: char length < limit while UTF-8 byte length == limit must fail
+            rem = limit - base
+            mb_pad = ("\u00e9" * (rem // 2)) + ("a" * (rem % 2))
+            mb_sock = pathlib.Path(td) / mb_pad / "d.sock"
+            check(len(str(mb_sock)) < limit, f"Expected char len < {limit}, got {len(str(mb_sock))}")
+            check(len(str(mb_sock).encode("utf-8")) == limit, "mb_sock byte length mismatch")
+            try:
+                daemon.validate_and_prepare_socket_dir(mb_sock)
+                raise AssertionError(f"Expected ValueError for multibyte UTF-8 {limit}-byte socket on {plat}")
+            except ValueError as exc:
+                check(f"{plat} {limit}-byte sun_path limit ({limit} bytes)" in str(exc), f"Unexpected ValueError message: {exc}")
+finally:
+    sys.platform = orig_platform
+
+# Cross-check constants against host AF_UNIX sun_path pre-check / kernel bind() behavior
+if orig_platform == "darwin" or orig_platform.startswith("linux"):
+    host_limit = daemon.UNIX_PATH_MAX_DARWIN if orig_platform == "darwin" else daemon.UNIX_PATH_MAX_LINUX
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        suffix = "/k.sock"
+        base = len(td.encode("utf-8")) + 1 + len(suffix.encode("utf-8"))
+        ok_sock = pathlib.Path(td) / ("k" * (host_limit - 1 - base)) / "k.sock"
+        ok_sock.parent.mkdir(parents=True, exist_ok=True)
+        check(len(str(ok_sock).encode("utf-8")) == host_limit - 1, "kernel ok_sock byte length mismatch")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(ok_sock))
+        finally:
+            srv.close()
+
+        bad_sock = pathlib.Path(td) / ("k" * (host_limit - base)) / "k.sock"
+        bad_sock.parent.mkdir(parents=True, exist_ok=True)
+        check(len(str(bad_sock).encode("utf-8")) == host_limit, "kernel bad_sock byte length mismatch")
+        srv_bad = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            try:
+                srv_bad.bind(str(bad_sock))
+                raise AssertionError(f"Host unexpectedly allowed {host_limit}-byte AF_UNIX bind on {orig_platform}")
+            except OSError as exc:
+                if "too long" not in str(exc).lower() and exc.errno != errno.ENAMETOOLONG:
+                    raise AssertionError(f"Expected AF_UNIX path-too-long OSError, got {exc!r}")
+        finally:
+            srv_bad.close()
+PYEOF
+
+  # Verify HARNESS_PERF_BUDGET_MS defaults/fallbacks, gate helper, and root uid 0 SKIP polarity
+  assert_eq "2000" "$( (unset HARNESS_PERF_BUDGET_MS; _resolve_perf_budget_ms) )" "Unset HARNESS_PERF_BUDGET_MS must default to 2000"
+  assert_eq "500" "$( (unset HARNESS_PERF_BUDGET_MS; _resolve_perf_budget_ms 500) )" "Unset HARNESS_PERF_BUDGET_MS must honor custom fallback default 500"
+  assert_eq "2000" "$(HARNESS_PERF_BUDGET_MS="" _resolve_perf_budget_ms)" "Empty HARNESS_PERF_BUDGET_MS must fall back to 2000"
+  assert_eq "500" "$(HARNESS_PERF_BUDGET_MS="" _resolve_perf_budget_ms 500)" "Empty HARNESS_PERF_BUDGET_MS must fall back to custom default 500"
+  assert_eq "2000" "$(HARNESS_PERF_BUDGET_MS="invalid" _resolve_perf_budget_ms)" "Non-numeric HARNESS_PERF_BUDGET_MS must fall back to 2000"
+  assert_eq "500" "$(HARNESS_PERF_BUDGET_MS="invalid" _resolve_perf_budget_ms 500)" "Non-numeric HARNESS_PERF_BUDGET_MS must fall back to custom default 500"
+  assert_eq "5000" "$(HARNESS_PERF_BUDGET_MS="5000" _resolve_perf_budget_ms)" "Valid numeric HARNESS_PERF_BUDGET_MS must be honored"
+  assert_eq "5000" "$(HARNESS_PERF_BUDGET_MS="5000" _resolve_perf_budget_ms 500)" "Valid numeric HARNESS_PERF_BUDGET_MS must override custom fallback default 500"
+  assert_eq "800" "$(HARNESS_PERF_BUDGET_MS="0800" _resolve_perf_budget_ms)" "Leading-zero HARNESS_PERF_BUDGET_MS must normalize to base-10 (not octal)"
+  HARNESS_PERF_BUDGET_MS="0800" _assert_perf_budget_ms 799 500 "hook" || { echo "799ms must pass base-10 0800ms budget" >&2; return 1; }
+  (unset HARNESS_PERF_BUDGET_MS; _assert_perf_budget_ms 499 500 "hook") || { echo "499ms must pass 500ms default budget" >&2; return 1; }
+  if (unset HARNESS_PERF_BUDGET_MS; _assert_perf_budget_ms 500 500 "hook" >/dev/null 2>&1); then
+    echo "500ms must fail 500ms default budget" >&2
+    return 1
+  fi
+  HARNESS_PERF_BUDGET_MS="5000" _assert_perf_budget_ms 600 500 "hook" || { echo "600ms must pass when HARNESS_PERF_BUDGET_MS=5000" >&2; return 1; }
+  if HARNESS_PERF_BUDGET_MS="invalid" _assert_perf_budget_ms 500 500 "hook" >/dev/null 2>&1; then
+    echo "500ms must fail when HARNESS_PERF_BUDGET_MS=invalid falls back to 500ms" >&2
+    return 1
+  fi
+  if _assert_perf_budget_ms "" 500 "hook" >/dev/null 2>&1 || _assert_perf_budget_ms "abc" 500 "hook" >/dev/null 2>&1; then
+    echo "Non-numeric/empty elapsed_ms must fail closed in _assert_perf_budget_ms" >&2
+    return 1
+  fi
+
+  # Verify call-site wiring for perf budget and shared root skip guard across test suites (anchored to prevent self-match)
+  assert_eq "1" "$(grep -cE '^[[:space:]]+_assert_perf_budget_ms "\$t_ms" 500 "post-command-hooks" \|\| return 1$' "$REPO_ROOT/tests/test-sidecar-daemon.sh")" \
+    "test-sidecar-daemon.sh must call _assert_perf_budget_ms 500 at post-command-hooks site"
+  assert_eq "1" "$(grep -cE '^[[:space:]]+_assert_perf_budget_ms "\$t_ms" 2000 "session-start with daemon auto-start \(possible FD pipe block\)" \|\| return 1$' "$REPO_ROOT/tests/test-sidecar-daemon.sh")" \
+    "test-sidecar-daemon.sh must call _assert_perf_budget_ms 2000 at session-start site"
+  assert_eq "0" "$(grep -cE '^[[:space:]]+if \[ "\$t_ms" -ge ' "$REPO_ROOT/tests/test-sidecar-daemon.sh" || true)" \
+    "test-sidecar-daemon.sh must not regress to inline t_ms -ge threshold checks"
+  # Positive control: regex must detect the canonical quoted id -u == 0 guard in test-helpers.sh, and find 0 inline duplicates in suites
+  local id_guard_re='\[[[:space:]]*"?(\$\(id -u\)|\$(\{)?EUID(\})?)"?[[:space:]]*(-eq|=|==)[[:space:]]*"?0'
+  assert_eq "1" "$(grep -cE "$id_guard_re" "$REPO_ROOT/tests/test-helpers.sh")" "Positive control: id-guard regex must match canonical test-helpers.sh guard"
+  assert_eq "0" "$(grep -cE "$id_guard_re" "$REPO_ROOT/tests/test-sidecar-daemon.sh" || true)" "test-sidecar-daemon.sh must not duplicate inline id -u or EUID checks"
+  assert_eq "0" "$(grep -cE "$id_guard_re" "$REPO_ROOT/tests/test-stamp-and-common.sh" || true)" "test-stamp-and-common.sh must not duplicate inline id -u or EUID checks"
+
+  python3 - "$REPO_ROOT/tests/test-sidecar-daemon.sh" "$REPO_ROOT/tests/test-stamp-and-common.sh" << 'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+expectations = [
+    (
+        Path(sys.argv[1]),
+        [("chmod 0644 \"$mock_graphify\"", "http://localhost/event/graphify", "fail-exec", "return 1")],
+    ),
+    (
+        Path(sys.argv[2]),
+        [
+            (".agent/skills/impeccable/scripts/impeccable", "$STAMP_GATE", "--verdict PASS", "return 1"),
+            ("chmod 0644 \"$nonexec_bin\"", "swarm-quota attempt-resume", "Failed to execute agy CLI"),
+        ],
+    ),
+]
+for path, site_markers in expectations:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    found = 0
+    for idx, line in enumerate(lines):
+        m = re.match(r"^(\s*)if _should_skip_nonexec_mode_for_root;\s*then\s*$", line)
+        if m:
+            if found >= len(site_markers):
+                raise AssertionError(f"{path}: unexpected extra _should_skip_nonexec_mode_for_root guard at line {idx+1}")
+            indent = m.group(1)
+            then_line = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+            else_line = lines[idx + 2].strip() if idx + 2 < len(lines) else ""
+            if then_line != ":":
+                raise AssertionError(f"{path}:{idx+2} expected ':' pass-through in root-skip then branch, got {then_line!r}")
+            if else_line != "else":
+                raise AssertionError(f"{path}:{idx+3} expected 'else' branch, got {else_line!r}")
+            else_lines = []
+            fi_found = False
+            for j in range(idx + 3, min(len(lines), idx + 35)):
+                if lines[j] == f"{indent}fi":
+                    fi_found = True
+                    break
+                else_lines.append(lines[j])
+            if not fi_found:
+                raise AssertionError(f"{path}:{idx+1} matching '{indent}fi' not found within 35 lines")
+            else_block = "\n".join(else_lines)
+            required = site_markers[found]
+            if not all(mk in else_block for mk in required):
+                raise AssertionError(f"{path}:{idx+4} else branch missing required markers {required}")
+            found += 1
+    if found != len(site_markers):
+        raise AssertionError(f"{path}: expected {len(site_markers)} _should_skip_nonexec_mode_for_root guards, found {found}")
+PYEOF
+
+  local fake_id_dir skip_out skip_rc=0 nonroot_dir nonroot_out nonroot_rc=0
+  fake_id_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-fakeid.XXXXXX")
+  nonroot_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-nonroot.XXXXXX")
+  _TD_DIRS+=("$fake_id_dir" "$nonroot_dir")
+  printf '#!/usr/bin/env bash\necho 0\n' > "$fake_id_dir/id"
+  printf '#!/usr/bin/env bash\necho 1000\n' > "$nonroot_dir/id"
+  chmod +x "$fake_id_dir/id" "$nonroot_dir/id"
+  skip_out=$(
+    PATH="$fake_id_dir:$PATH"
+    _should_skip_nonexec_mode_for_root 2>&1
+  ) || skip_rc=$?
+  assert_eq "0" "$skip_rc" "Root uid 0 guard must return 0 when uid == 0"
+  assert_contains "$skip_out" "SKIP: root (uid 0)" "Root uid 0 guard must emit SKIP message"
+
+  nonroot_out=$(
+    PATH="$nonroot_dir:$PATH"
+    _should_skip_nonexec_mode_for_root 2>&1
+  ) || nonroot_rc=$?
+  assert_eq "1" "$nonroot_rc" "Root uid 0 guard must return 1 when uid != 0"
+  assert_eq "" "$nonroot_out" "Root uid 0 guard must emit nothing when uid != 0"
 
   SEC_DIR="$sym_sock_dir" PYTHONPATH="$REPO_ROOT/sidecars/harness-daemon" python3 - << 'PYEOF'
 import os, pathlib, types
@@ -465,7 +683,7 @@ while True:
   local i=0
   while [ "$i" -lt 30 ] && { [ ! -S "$sock_hang" ] || [ ! -S "$sock_bad" ]; }; do
     sleep 0.05
-    ((i++))
+    i=$((i + 1))
   done
 
   local p_edit_main p_pkg p_start
@@ -559,10 +777,7 @@ if proc.returncode != 0 or proc.stdout.strip() != "{}":
 print(dt)
 ' "$POST_COMMAND_HOOKS" "$p_merge") || { echo "post-command-hooks failed" >&2; return 1; }
 
-  if [ "$t_ms" -ge 500 ]; then
-    echo "Expected post-command-hooks to return in < 500ms, took ${t_ms}ms" >&2
-    return 1
-  fi
+  _assert_perf_budget_ms "$t_ms" 500 "post-command-hooks" || return 1
 
   # Wait until run 1 is actively running behind release1
   local tries_s=0
@@ -627,18 +842,22 @@ EOF
     return 1
   }
 
-  chmod 0644 "$mock_graphify"
-  curl -fsS --unix-socket "$sock_path" -H "Content-Type: application/json" -X POST \
-    --data-binary "$(jq -nc --arg ws "$repo" '{workspace: $ws, reason: "fail-exec"}')" \
-    "http://localhost/event/graphify" >/dev/null
-  _wait_for_file_jq "$repo/.harness/cache/graphify-status.json" '.reason == "fail-exec" and .state == "failed" and .exitCode == 1' 60 || {
-    echo "Expected failed state with exitCode 1 on non-executable graphify mock" >&2
-    return 1
-  }
-  grep -q "graphify invocation failed:" "$repo/.harness/logs/graphify-hook.log" || {
-    echo "Expected graphify invocation failed error in graphify-hook.log" >&2
-    return 1
-  }
+  if _should_skip_nonexec_mode_for_root; then
+    :
+  else
+    chmod 0644 "$mock_graphify"
+    curl -fsS --unix-socket "$sock_path" -H "Content-Type: application/json" -X POST \
+      --data-binary "$(jq -nc --arg ws "$repo" '{workspace: $ws, reason: "fail-exec"}')" \
+      "http://localhost/event/graphify" >/dev/null
+    _wait_for_file_jq "$repo/.harness/cache/graphify-status.json" '.reason == "fail-exec" and .state == "failed" and .exitCode == 1' 60 || {
+      echo "Expected failed state with exitCode 1 on non-executable graphify mock" >&2
+      return 1
+    }
+    grep -q "graphify invocation failed:" "$repo/.harness/logs/graphify-hook.log" || {
+      echo "Expected graphify invocation failed error in graphify-hook.log" >&2
+      return 1
+    }
+  fi
 
   PYTHONPATH="$REPO_ROOT/sidecars/harness-daemon:$REPO_ROOT/scripts/lib" DAEMON_DATA="$data_dir" python3 - << 'PYEOF'
 import os, pathlib
@@ -899,7 +1118,7 @@ test_harness_ignore_and_workspace_ttl_eviction() {
       return 0
     fi
     sleep 0.1
-    ((i++))
+    i=$((i + 1))
   done
   echo "Workspace was not evicted after TTL" >&2
   return 1
@@ -981,13 +1200,14 @@ EOF
 {"mcpServers":{"jev":{},"context7":{},"csharp-lsp":{},"typescript-lsp":{},"playwright":{},"graphify":{},"revenuecat":{},"filesystem":{}}}
 EOF
   printf '#!/usr/bin/env bash\nexit 0\n' > "$bin_dir/gh"
-  chmod +x "$bin_dir/gh"
+  printf '#!/usr/bin/env bash\necho "uv 0.5.0"\n' > "$bin_dir/uv"
+  chmod +x "$bin_dir/gh" "$bin_dir/uv"
 
   local secret_val="ts_live_super_secret_daemon_999"
 
   local doc_off
   doc_off=$(TYPESAFE_API_KEY="$secret_val" HARNESS_CONFIG_DIR="$cfg_dir" HARNESS_GH_BIN="$bin_dir/gh" \
-    HARNESS_DAEMON_SOCK="$sock_dir/none.sock" "$DOCTOR_SH" --workspace "$repo" --json)
+    PATH="$bin_dir:$PATH" HARNESS_DAEMON_SOCK="$sock_dir/none.sock" "$DOCTOR_SH" --workspace "$repo" --json)
   assert_json_field "$doc_off" ".healthy" "true"
   assert_json_field "$doc_off" '.checks[] | select(.name=="harness_daemon") | .status' "INFO"
   assert_not_contains "$doc_off" "$secret_val" "Doctor output must never leak TYPESAFE_API_KEY"
@@ -1006,7 +1226,7 @@ EOF
 
   local doc_on
   doc_on=$(TYPESAFE_API_KEY="$secret_val" HARNESS_CONFIG_DIR="$cfg_dir" HARNESS_GH_BIN="$bin_dir/gh" \
-    HARNESS_DAEMON_SOCK="$sock_path" "$DOCTOR_SH" --workspace "$repo" --json)
+    PATH="$bin_dir:$PATH" HARNESS_DAEMON_SOCK="$sock_path" "$DOCTOR_SH" --workspace "$repo" --json)
   assert_json_field "$doc_on" ".healthy" "true"
   assert_json_field "$doc_on" '.checks[] | select(.name=="harness_daemon") | .status' "OK"
   assert_not_contains "$doc_on" "$secret_val" "Doctor output must never leak TYPESAFE_API_KEY"
@@ -1059,7 +1279,7 @@ while True:
   local i=0
   while [ "$i" -lt 30 ] && [ ! -S "$rogue_sock" ]; do
     sleep 0.05
-    ((i++))
+    i=$((i + 1))
   done
 
   # 1. Unsafe 0755 permissions on socket dir -> client hook and probe_daemon_health must refuse
@@ -1223,29 +1443,28 @@ test_workspace_plugin_auto_start_daemon_and_fd_isolation() {
   p_start=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}')
 
   # Run session-start inside $() with HARNESS_AUTO_START_DAEMON=1; verify detached FDs don't hang pipe
-  local res_file="$repo/.autostart-out.json"
+  local res_file="$repo/.autostart-out.json" budget_sec
+  budget_sec=$(( ( 10#$(_resolve_perf_budget_ms 2000) + 999 ) / 1000 + 2 ))
+  [ "$budget_sec" -ge 5 ] || budget_sec=5
   t_ms=$(HARNESS_AUTO_START_DAEMON=1 \
     HARNESS_DAEMON_SOCK="$sock_path" \
     HARNESS_DAEMON_DATA_DIR="$data_dir" \
     HARNESS_SKIP_SHELL_PATH_SYNC="1" \
     python3 -B -c 'import subprocess, sys, time
 t0 = time.monotonic()
-proc = subprocess.run([sys.argv[1]], input=sys.argv[2], text=True, capture_output=True, timeout=5)
+proc = subprocess.run([sys.argv[1]], input=sys.argv[2], text=True, capture_output=True, timeout=int(sys.argv[4]))
 dt = int((time.monotonic() - t0) * 1000)
 if proc.returncode != 0:
     sys.stderr.write(proc.stderr)
     sys.exit(1)
 open(sys.argv[3], "w", encoding="utf-8").write(proc.stdout)
 print(dt)
-' "$SESSION_START" "$p_start" "$res_file") || { echo "session-start auto-start failed" >&2; return 1; }
+' "$SESSION_START" "$p_start" "$res_file" "$budget_sec") || { echo "session-start auto-start failed" >&2; return 1; }
 
   start_out=$(cat "$res_file")
   assert_contains "$(printf '%s' "$start_out" | jq -r '.injectSteps[0].systemMessage.systemMessage')" "Active Git Branch: main"
 
-  if [ "$t_ms" -ge 2000 ]; then
-    echo "session-start with daemon auto-start took ${t_ms}ms (possible FD pipe block)" >&2
-    return 1
-  fi
+  _assert_perf_budget_ms "$t_ms" 2000 "session-start with daemon auto-start (possible FD pipe block)" || return 1
 
   [ -S "$sock_path" ] || { echo "Auto-started daemon socket missing: $sock_path" >&2; return 1; }
   local health_json
@@ -1800,7 +2019,7 @@ EOF
   [ -f "$started_flag" ] || { echo "stamp-gate.sh pause --workspace . did not trigger daemon auto-resume" >&2; return 1; }
 
   # I6: Wait deterministically for >=4 completed watcherCycles AND >=0.35s (past 0.3s stale threshold) behind barrier
-  local c0 now_c cur_cyc waited_steps
+  local c0 cur_cyc waited_steps
   c0=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health" | jq -r '.watcherCycles // 0')
   waited_steps=0
   while [ "$waited_steps" -lt 40 ]; do

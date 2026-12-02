@@ -269,6 +269,15 @@ EOF
   [ -s "$tmp_repo/android-screen.png" ] || { echo "android-screen.png missing" >&2; return 1; }
 }
 
+_write_mock_uv() {
+  local bin_dir="$1"
+  cat <<'EOF' > "$bin_dir/uv"
+#!/usr/bin/env bash
+echo "uv 0.5.0"
+EOF
+  chmod +x "$bin_dir/uv"
+}
+
 test_harness_doctor_json_and_zero_secret_leakage() {
   local tmp_repo
   tmp_repo="$(make_temp_repo)"
@@ -315,6 +324,7 @@ fi
 exit 0
 EOF
   chmod +x "$mock_bin_dir/gh"
+  _write_mock_uv "$mock_bin_dir"
 
   local secret_key="ts_live_secret_98765"
 
@@ -323,6 +333,7 @@ EOF
   text_out=$(TYPESAFE_API_KEY="$secret_key" \
              HARNESS_CONFIG_DIR="$mock_config_dir" \
              HARNESS_GH_BIN="$mock_bin_dir/gh" \
+             PATH="$mock_bin_dir:$PATH" \
              "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo")
   local rc_text=$?
   assert_eq "0" "$rc_text" "Doctor should exit 0 on fully healthy environment"
@@ -338,6 +349,7 @@ EOF
   json_out=$(TYPESAFE_API_KEY="$secret_key" \
              HARNESS_CONFIG_DIR="$mock_config_dir" \
              HARNESS_GH_BIN="$mock_bin_dir/gh" \
+             PATH="$mock_bin_dir:$PATH" \
              "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json)
   local rc_json=$?
   assert_eq "0" "$rc_json" "Doctor --json should exit 0 on healthy environment"
@@ -375,6 +387,7 @@ EOF
   fail_out=$(TYPESAFE_API_KEY="$secret_key" \
              HARNESS_CONFIG_DIR="$broken_config_dir" \
              HARNESS_GH_BIN="$mock_bin_dir/gh" \
+             PATH="$mock_bin_dir:$PATH" \
              "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo")
   local rc_fail=$?
   set -e
@@ -409,6 +422,7 @@ EOF
                      HARNESS_CONFIG_DIR="$missing_key_config_dir" \
                      HARNESS_TYPESAFE_KEY_FILE="$tmp_repo/nonexistent-key" \
                      HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                     PATH="$mock_bin_dir:$PATH" \
                      "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json)
   local rc_missing_json=$?
   set -e
@@ -425,6 +439,7 @@ EOF
                      HARNESS_CONFIG_DIR="$missing_key_config_dir" \
                      HARNESS_TYPESAFE_KEY_FILE="$tmp_repo/nonexistent-key" \
                      HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                     PATH="$mock_bin_dir:$PATH" \
                      "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo")
   local rc_missing_text=$?
   set -e
@@ -443,6 +458,7 @@ EOF
                    HARNESS_CONFIG_DIR="$missing_key_config_dir" \
                    HARNESS_TYPESAFE_KEY_FILE="$whitespace_key_file" \
                    HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                   PATH="$mock_bin_dir:$PATH" \
                    "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json)
   local rc_whitespace=$?
   set -e
@@ -457,6 +473,7 @@ EOF
   missing_gh_out=$(TYPESAFE_API_KEY="$secret_key" \
                    HARNESS_CONFIG_DIR="$mock_config_dir" \
                    HARNESS_GH_BIN="/nonexistent/gh" \
+                   PATH="$mock_bin_dir:$PATH" \
                    "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo")
   set -e
   assert_contains "$missing_gh_out" "Fix: brew install gh" "Group 1 CLI remediation must start with Fix:"
@@ -489,6 +506,7 @@ EOF
 exit 0
 EOF
   chmod +x "$mock_bin_dir/gh"
+  _write_mock_uv "$mock_bin_dir"
 
   # Create an iOS project file in workspace: xcrun missing must become FAIL
   mkdir -p "$tmp_repo/ios-app/App.xcodeproj"
@@ -499,6 +517,7 @@ EOF
                  HARNESS_CONFIG_DIR="$mock_config_dir" \
                  HARNESS_GH_BIN="$mock_bin_dir/gh" \
                  HARNESS_XCRUN_BIN="/nonexistent/xcrun" \
+                 PATH="$mock_bin_dir:$PATH" \
                  "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo")
   local rc_ios=$?
   set -e
@@ -533,12 +552,14 @@ EOF
 exit 0
 EOF
   chmod +x "$mock_bin_dir/gh"
+  _write_mock_uv "$mock_bin_dir"
 
   # 1. Healthy baseline workspace includes subagent_frontmatter = OK
   local ok_json
   ok_json=$(TYPESAFE_API_KEY="test_key" \
             HARNESS_CONFIG_DIR="$mock_config_dir" \
             HARNESS_GH_BIN="$mock_bin_dir/gh" \
+            PATH="$mock_bin_dir:$PATH" \
             "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json)
   assert_json_field "$ok_json" ".healthy" "true"
   assert_json_field "$ok_json" '.checks[] | select(.name=="subagent_frontmatter") | .status' "OK"
@@ -563,6 +584,7 @@ EOF
   bad_call_mcp_json=$(TYPESAFE_API_KEY="test_key" \
                       HARNESS_CONFIG_DIR="$mock_config_dir" \
                       HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                      PATH="$mock_bin_dir:$PATH" \
                       "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$bad_ws" --json)
   local rc_bad1=$?
   set -e
@@ -590,6 +612,7 @@ EOF
   bad_inherit_json=$(TYPESAFE_API_KEY="test_key" \
                      HARNESS_CONFIG_DIR="$mock_config_dir" \
                      HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                     PATH="$mock_bin_dir:$PATH" \
                      "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$bad_ws" --json)
   local rc_bad2=$?
   set -e
@@ -626,12 +649,14 @@ EOF
 exit 0
 EOF
   chmod +x "$mock_bin_dir/gh"
+  _write_mock_uv "$mock_bin_dir"
 
   # 1. Global/standalone workspace without .agents/plugins or .agents/plugins.json must NOT emit swarm_install_advisory
   local standalone_json
   standalone_json=$(TYPESAFE_API_KEY="test_key" \
                     HARNESS_CONFIG_DIR="$mock_config_dir" \
                     HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                    PATH="$mock_bin_dir:$PATH" \
                     "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json)
   assert_json_field "$standalone_json" ".healthy" "true"
   local advisory_absent
@@ -647,6 +672,7 @@ EOF
   proj_json=$(TYPESAFE_API_KEY="test_key" \
               HARNESS_CONFIG_DIR="$mock_config_dir" \
               HARNESS_GH_BIN="$mock_bin_dir/gh" \
+              PATH="$mock_bin_dir:$PATH" \
               "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$proj_ws" --json) || rc_proj=$?
   assert_eq "0" "$rc_proj" "Doctor must exit 0 when swarm_install_advisory INFO is emitted"
   assert_json_field "$proj_json" ".healthy" "true"
@@ -656,12 +682,13 @@ EOF
   advisory_msg=$(printf '%s\n' "$proj_json" | jq -r '.checks[] | select(.name=="swarm_install_advisory") | "\(.message) \(.fix // "")"')
   assert_contains "$advisory_msg" "Swarm" "swarm_install_advisory must mention Swarm"
   assert_contains "$advisory_msg" "--recurse-submodules" "swarm_install_advisory must mention --recurse-submodules"
-  assert_contains "$advisory_msg" "~/.gemini/config/plugins" "swarm_install_advisory must recommend global install path"
+  assert_contains "$advisory_msg" '~''/.gemini/config/plugins' "swarm_install_advisory must recommend global install path"
 
   local proj_text
   proj_text=$(TYPESAFE_API_KEY="test_key" \
               HARNESS_CONFIG_DIR="$mock_config_dir" \
               HARNESS_GH_BIN="$mock_bin_dir/gh" \
+              PATH="$mock_bin_dir:$PATH" \
               "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$proj_ws")
   assert_contains "$proj_text" "[INFO] swarm_install_advisory:" "Doctor text output must display [INFO] swarm_install_advisory"
 
@@ -678,6 +705,7 @@ EOF
   pjson_out=$(TYPESAFE_API_KEY="test_key" \
               HARNESS_CONFIG_DIR="$mock_config_dir" \
               HARNESS_GH_BIN="$mock_bin_dir/gh" \
+              PATH="$mock_bin_dir:$PATH" \
               "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$proj_json_ws" --json)
   assert_json_field "$pjson_out" ".healthy" "true"
   assert_json_field "$pjson_out" '.checks[] | select(.name=="swarm_install_advisory") | .status' "INFO"
@@ -688,6 +716,7 @@ EOF
   ignored_out=$(TYPESAFE_API_KEY="test_key" \
                 HARNESS_CONFIG_DIR="$mock_config_dir" \
                 HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                PATH="$mock_bin_dir:$PATH" \
                 "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$proj_json_ws" --json)
   assert_json_field "$ignored_out" ".healthy" "true"
   assert_json_field "$ignored_out" '.checks[] | select(.name=="install_mode") | .status' "INFO"
@@ -720,12 +749,14 @@ EOF
 exit 0
 EOF
   chmod +x "$mock_bin_dir/gh"
+  _write_mock_uv "$mock_bin_dir"
 
   # 1. Backend workspace without Impeccable -> impeccable_ui = INFO, healthy = true
   local backend_json
   backend_json=$(TYPESAFE_API_KEY="test_key" \
                  HARNESS_CONFIG_DIR="$mock_cfg" \
                  HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                 PATH="$mock_bin_dir:$PATH" \
                  env -u HARNESS_IMPECCABLE_BIN -u HARNESS_IMPECCABLE_SKILL_DIR \
                  "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json)
   assert_json_field "$backend_json" ".healthy" "true"
@@ -738,6 +769,7 @@ EOF
   warn_json=$(TYPESAFE_API_KEY="test_key" \
               HARNESS_CONFIG_DIR="$mock_cfg" \
               HARNESS_GH_BIN="$mock_bin_dir/gh" \
+              PATH="$mock_bin_dir:$PATH" \
               env -u HARNESS_IMPECCABLE_BIN -u HARNESS_IMPECCABLE_SKILL_DIR \
               "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json) || rc_warn=$?
   assert_eq "0" "$rc_warn" "Missing Impeccable on UI workspace must warn without failing doctor"
@@ -752,6 +784,7 @@ EOF
   ok_json=$(TYPESAFE_API_KEY="test_key" \
             HARNESS_CONFIG_DIR="$mock_cfg" \
             HARNESS_GH_BIN="$mock_bin_dir/gh" \
+            PATH="$mock_bin_dir:$PATH" \
             env -u HARNESS_IMPECCABLE_BIN -u HARNESS_IMPECCABLE_SKILL_DIR \
             "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json)
   assert_json_field "$ok_json" ".healthy" "true"
@@ -783,6 +816,7 @@ EOF
 exit 0
 EOF
   chmod +x "$mock_bin_dir/gh"
+  _write_mock_uv "$mock_bin_dir"
 
   # 1. Antigravity plugins.json {"entries": [{"path": "..."}]} + .agents/plugins/ auto-discovery -> all 4 plugins OK
   mkdir -p "$tmp_repo/.agents"
@@ -798,6 +832,7 @@ EOF
   ok_json=$(TYPESAFE_API_KEY="test_key" \
             HARNESS_CONFIG_DIR="$mock_cfg" \
             HARNESS_GH_BIN="$mock_bin_dir/gh" \
+            PATH="$mock_bin_dir:$PATH" \
             "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json) || rc_ok=$?
   assert_eq "0" "$rc_ok" "Doctor must accept Antigravity plugins.json entries schema + .agents/plugins auto-discovery"
   assert_json_field "$ok_json" ".healthy" "true"
@@ -819,6 +854,7 @@ EOF
   excl_json=$(TYPESAFE_API_KEY="test_key" \
               HARNESS_CONFIG_DIR="$mock_cfg" \
               HARNESS_GH_BIN="$mock_bin_dir/gh" \
+              PATH="$mock_bin_dir:$PATH" \
               "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json)
   local rc_excl=$?
   set -e

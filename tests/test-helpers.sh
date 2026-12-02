@@ -103,6 +103,14 @@ make_temp_repo() {
   echo "$tmp_dir"
 }
 
+_should_skip_nonexec_mode_for_root() {
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "SKIP: root (uid 0) bypasses non-executable file mode check" >&2
+    return 0
+  fi
+  return 1
+}
+
 # Standard test runner: discovers and executes all test_* functions in caller script
 run_tests() {
   local pattern="${1:-test_}"
@@ -117,8 +125,12 @@ run_tests() {
   fi
 
   # Sort function names
-  IFS=$'\n' funcs=($(sort <<<"${funcs[*]}"))
-  unset IFS
+  local sorted_funcs=()
+  local fn_line
+  while IFS= read -r fn_line; do
+    [ -n "$fn_line" ] && sorted_funcs+=("$fn_line")
+  done < <(printf '%s\n' "${funcs[@]}" | sort)
+  funcs=("${sorted_funcs[@]}")
 
   local caller_name
   caller_name="$(basename "${BASH_SOURCE[1]:-$0}")"
@@ -141,6 +153,9 @@ run_tests() {
     if [ "$status" -eq 0 ]; then
       echo "PASS"
       passed=$((passed + 1))
+      if [ -n "$output" ] && printf '%s\n' "$output" | grep -q 'SKIP:'; then
+        printf '%s\n' "$output" | grep 'SKIP:' | sed 's/^/      /'
+      fi
     else
       echo "FAIL"
       failed=$((failed + 1))

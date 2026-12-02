@@ -132,4 +132,215 @@ test_helpers_temp_repo_cleanup_on_process_exit() {
   fi
 }
 
+test_master_runner_exit_codes_and_bash4_arithmetic() {
+  local tmp_dir
+  tmp_dir=$(make_temp_repo)
+  mkdir -p "$tmp_dir/tests"
+  cp "$REPO_ROOT/tests/run-all.sh" "$tmp_dir/tests/run-all.sh"
+  cp "$REPO_ROOT/tests/test-helpers.sh" "$tmp_dir/tests/test-helpers.sh"
+  chmod +x "$tmp_dir/tests/run-all.sh"
+
+  # 1. Fail-closed guard when 0 test-*.sh suites exist
+  local empty_out rc_empty=0
+  empty_out=$(bash "$tmp_dir/tests/run-all.sh" 2>&1) || rc_empty=$?
+  assert_eq "1" "$rc_empty" "Master runner must exit 1 when no test-*.sh suites exist"
+  assert_contains "$empty_out" "No test suites found" "Master runner must emit clear message when no test suites exist"
+
+  # 2. Alphabetical execution order (test-a.sh must execute before test-b.sh) & sort pipeline presence
+  local order_file="$tmp_dir/order.txt"
+  cat <<'EOF' > "$tmp_dir/tests/test-b.sh"
+#!/usr/bin/env bash
+printf 'b' >> "$ORDER_FILE"
+EOF
+  cat <<'EOF' > "$tmp_dir/tests/test-a.sh"
+#!/usr/bin/env bash
+printf 'a' >> "$ORDER_FILE"
+EOF
+  chmod +x "$tmp_dir/tests/test-b.sh" "$tmp_dir/tests/test-a.sh"
+
+  local order_rc=0
+  ORDER_FILE="$order_file" bash "$tmp_dir/tests/run-all.sh" >/dev/null 2>&1 || order_rc=$?
+  assert_eq "0" "$order_rc" "Master runner must exit 0 when alphabetical suites pass"
+  assert_eq "ab" "$(cat "$order_file")" "Master runner must execute test suites in alphabetical order"
+  grep -q '| sort' "$REPO_ROOT/tests/run-all.sh" || { echo "tests/run-all.sh must sort discovered suites" >&2; return 1; }
+  rm -f "$tmp_dir/tests/test-a.sh" "$tmp_dir/tests/test-b.sh" "$order_file"
+
+  # 3. Pass/fail exit codes and summary counts
+  cat <<'EOF' > "$tmp_dir/tests/test-pass.sh"
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$tmp_dir/tests/test-pass.sh"
+
+  local pass_out rc_pass=0
+  pass_out=$(bash "$tmp_dir/tests/run-all.sh" 2>&1) || rc_pass=$?
+  assert_eq "0" "$rc_pass" "Master runner must exit 0 when all suites pass"
+  assert_contains "$pass_out" "1 passed, 0 failed, 1 total" "Master runner must report 1 passed, 0 failed, 1 total"
+
+  # 3b. Interpreter propagation: /bin/bash run-all.sh must execute child suites via $BASH, not PATH bash
+  local fake_bin_dir="$tmp_dir/fake-bin"
+  mkdir -p "$fake_bin_dir"
+  cat <<'EOF' > "$fake_bin_dir/bash"
+#!/bin/sh
+echo "WRONG_PATH_BASH_INVOKED" >&2
+exit 99
+EOF
+  chmod +x "$fake_bin_dir/bash"
+  local prop_out prop_rc=0
+  prop_out=$(PATH="$fake_bin_dir:$PATH" /bin/bash "$tmp_dir/tests/run-all.sh" 2>&1) || prop_rc=$?
+  assert_eq "0" "$prop_rc" "Master runner invoked via /bin/bash must propagate /bin/bash to child suites rather than PATH bash"
+  assert_not_contains "$prop_out" "WRONG_PATH_BASH_INVOKED" "run-all.sh must not resolve child bash via PATH"
+
+  cat <<'EOF' > "$tmp_dir/tests/test-fail.sh"
+#!/usr/bin/env bash
+exit 1
+EOF
+  chmod +x "$tmp_dir/tests/test-fail.sh"
+
+  local fail_out rc_fail=0
+  fail_out=$(bash "$tmp_dir/tests/run-all.sh" 2>&1) || rc_fail=$?
+  assert_eq "1" "$rc_fail" "Master runner must exit 1 when any suite fails"
+  assert_contains "$fail_out" "1 passed, 1 failed, 2 total" "Master runner must report 1 passed, 1 failed, 2 total"
+
+  # 4. run_tests() alphabetical sort verification (6 scrambled functions) & empty-pattern fail-closed check
+  local helper_order_file="$tmp_dir/helper_order.txt"
+  cat <<'EOF' > "$tmp_dir/helper-sort-test.sh"
+#!/usr/bin/env bash
+source "$HELPER_PATH"
+test_m() { printf 'm' >> "$HELPER_ORDER_FILE"; }
+test_z() { printf 'z' >> "$HELPER_ORDER_FILE"; }
+test_b() { printf 'b' >> "$HELPER_ORDER_FILE"; }
+test_y() { printf 'y' >> "$HELPER_ORDER_FILE"; }
+test_a() { printf 'a' >> "$HELPER_ORDER_FILE"; }
+test_c() { printf 'c' >> "$HELPER_ORDER_FILE"; }
+run_tests "$@"
+EOF
+  chmod +x "$tmp_dir/helper-sort-test.sh"
+  local helper_rc=0
+  HELPER_PATH="$REPO_ROOT/tests/test-helpers.sh" HELPER_ORDER_FILE="$helper_order_file" bash "$tmp_dir/helper-sort-test.sh" >/dev/null 2>&1 || helper_rc=$?
+  assert_eq "0" "$helper_rc" "run_tests() must exit 0 when sorted helper tests pass"
+  assert_eq "abcmyz" "$(cat "$helper_order_file")" "run_tests() must execute scrambled test_* functions in alphabetical order"
+  grep -q '| sort' "$REPO_ROOT/tests/test-helpers.sh" || { echo "tests/test-helpers.sh must sort discovered test functions" >&2; return 1; }
+
+  local no_match_out no_match_rc=0
+  no_match_out=$(HELPER_PATH="$REPO_ROOT/tests/test-helpers.sh" HELPER_ORDER_FILE="$helper_order_file" bash "$tmp_dir/helper-sort-test.sh" "test_nonexistent_" 2>&1) || no_match_rc=$?
+  assert_eq "1" "$no_match_rc" "run_tests() must exit 1 when pattern matches 0 tests"
+  assert_contains "$no_match_out" "No tests found matching pattern" "run_tests() must report missing test pattern"
+
+  : > "$helper_order_file"
+  local empty_pat_rc=0
+  HELPER_PATH="$REPO_ROOT/tests/test-helpers.sh" HELPER_ORDER_FILE="$helper_order_file" bash "$tmp_dir/helper-sort-test.sh" "" >/dev/null 2>&1 || empty_pat_rc=$?
+  assert_eq "0" "$empty_pat_rc" "run_tests '' must default to 'test_' pattern and exit 0"
+  assert_eq "abcmyz" "$(cat "$helper_order_file")" "run_tests '' must execute all 6 scrambled test_* functions alphabetically"
+
+  # 5. run_tests() must surface SKIP: messages (without leaking non-SKIP stdout/stderr) even when test exits 0
+  cat <<'EOF' > "$tmp_dir/helper-skip-test.sh"
+#!/usr/bin/env bash
+source "$HELPER_PATH"
+test_skip_surface() {
+  echo "NORMAL_OUTPUT_SHOULD_STAY_HIDDEN"
+  echo "SKIP: root (uid 0) bypasses non-executable file mode check" >&2
+  return 0
+}
+run_tests "$@"
+EOF
+  chmod +x "$tmp_dir/helper-skip-test.sh"
+  local skip_surface_out skip_surface_rc=0
+  skip_surface_out=$(HELPER_PATH="$REPO_ROOT/tests/test-helpers.sh" bash "$tmp_dir/helper-skip-test.sh" 2>&1) || skip_surface_rc=$?
+  assert_eq "0" "$skip_surface_rc" "run_tests() must exit 0 when skipped test passes"
+  assert_contains "$skip_surface_out" "SKIP: root (uid 0)" "run_tests() must surface SKIP: messages on passing runs"
+  assert_not_contains "$skip_surface_out" "NORMAL_OUTPUT_SHOULD_STAY_HIDDEN" "run_tests() must suppress non-SKIP output on passing runs"
+
+  local inc_matches="" inc_rc=0
+  inc_matches=$(grep -rnE '\(\([[:space:]]*((\+\+|--)[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*|[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*(\+\+|--))[[:space:]]*\)\)' "$REPO_ROOT/scripts" "$REPO_ROOT/tests") || inc_rc=$?
+  [ "$inc_rc" -eq 0 ] || [ "$inc_rc" -eq 1 ] || { echo "grep arithmetic check failed with exit $inc_rc" >&2; return 1; }
+  assert_eq "" "$inc_matches" "scripts/ and tests/ must not contain increment/decrement ((...)) arithmetic (unsafe under set -euo pipefail in Bash 4+)"
+}
+
+test_github_actions_ci_workflow_contract() {
+  local wf_file="$REPO_ROOT/.github/workflows/test.yml"
+  [ -f "$wf_file" ] || { echo "CI workflow missing: $wf_file" >&2; return 1; }
+
+  python3 - "$wf_file" <<'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+
+def fail(msg: str) -> None:
+    raise AssertionError(msg)
+
+if "harness-doctor.sh" in text:
+    fail("CI workflow must NOT run harness-doctor.sh until Faz 4 tiering")
+if "self-hosted" in text:
+    fail("CI workflow must NOT route PR jobs to self-hosted runners")
+if "continue-on-error" in text:
+    fail("CI workflow must not declare continue-on-error anywhere (raw or templated)")
+if "|| true" in text:
+    fail("CI workflow must not suppress failures with || true")
+if not re.search(
+    r"(?ms)^on:\s*\n  push:\s*\n    branches:\s*\[main\]\s*\n  pull_request:\s*\n    branches:\s*\[main\]\s*\n  workflow_dispatch:\s*$",
+    text,
+):
+    fail("CI workflow must scope push and pull_request triggers to [main] with workflow_dispatch")
+if not re.search(
+    r"(?ms)^concurrency:\s*\n  group:\s*\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.ref\s*\}\}\s*\n  cancel-in-progress:\s*true\s*$",
+    text,
+):
+    fail("CI workflow must declare concurrency group cancelling stale runs in-progress")
+if not re.search(r"(?m)^permissions:\s*\n  contents:\s*read\s*\n\njobs:\s*$", text):
+    fail("CI workflow must declare strict top-level 'permissions: contents: read'")
+
+jobs: dict[str, str] = {}
+jobs_m = re.search(r"(?ms)^jobs:\s*\n(.*)\Z", text)
+if not jobs_m:
+    fail("CI workflow missing top-level 'jobs:' block")
+for jm in re.finditer(r"(?ms)^  ([a-zA-Z0-9_-]+):\s*\n(.*?)(?=^  [a-zA-Z0-9_-]+:\s*\n|\Z)", jobs_m.group(1)):
+    if jm.group(1) in jobs:
+        fail(f"Duplicate job key: {jm.group(1)}")
+    jobs[jm.group(1)] = jm.group(2)
+if set(jobs.keys()) != {"test", "test-macos"}:
+    fail(f"Expected exact job set {{'test', 'test-macos'}}, got {set(jobs.keys())!r}")
+
+expected_checkout = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4"
+all_uses = re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*(.+)$", text)
+if len(all_uses) != 2 or any(u.strip() != expected_checkout for u in all_uses):
+    fail(f"Every uses entry must equal {expected_checkout!r}, got {all_uses!r}")
+if "${{" in re.sub(r"(?m)^  group:\s*\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.ref\s*\}\}\s*$", "", text):
+    fail("CI workflow must not contain ${{ ... }} outside concurrency.group (blocks shell injection)")
+if re.search(r"(?m)^[a-zA-Z0-9_-]+:", jobs_m.group(1)):
+    fail("CI workflow must not declare trailing top-level keys after jobs:")
+
+for jname, jbody in jobs.items():
+    for forbidden in ("permissions:", "needs:"):
+        if re.search(rf"(?m)^    {forbidden}", jbody):
+            fail(f"Job '{jname}' must not declare job-level '{forbidden}'")
+    if re.search(r"(?m)^        if:", jbody):
+        fail(f"Job '{jname}' must not declare step-level 'if:'")
+    if not re.search(r"(?ms)^      - uses: " + re.escape(expected_checkout) + r"\n        with:\n          persist-credentials: false\s*$", jbody):
+        fail(f"Job '{jname}' checkout step must pin exact SHA with persist-credentials: false")
+    if not re.search(r'(?ms)^    env:\s*\n      HARNESS_PERF_BUDGET_MS: "5000"\s*\n', jbody):
+        fail(f"Job '{jname}' env must set HARNESS_PERF_BUDGET_MS: \"5000\"")
+
+test_body = jobs["test"]
+if re.search(r"(?m)^    if:", test_body):
+    fail("test job must not declare job-level 'if:'")
+if not re.search(r"(?m)^    runs-on:\s*ubuntu-latest\s*$", test_body) or not re.search(r"(?m)^    timeout-minutes:\s*30\s*$", test_body):
+    fail("test job must specify runs-on: ubuntu-latest and timeout-minutes: 30")
+if not re.search(r"(?m)^        run:\s*shellcheck -S warning scripts/\*\.sh scripts/hooks/\*\.sh tests/\*\.sh\s*$", test_body):
+    fail("test job must run exact 'shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh'")
+if not re.search(r"(?m)^        run:\s*bash tests/run-all\.sh\s*$", test_body):
+    fail("test job must run exact 'bash tests/run-all.sh'")
+
+macos_body = jobs["test-macos"]
+if not re.search(r"(?m)^    if:\s*github\.event_name == 'workflow_dispatch'\s*$", macos_body):
+    fail("test-macos job must be gated strictly on github.event_name == 'workflow_dispatch'")
+if not re.search(r"(?m)^    runs-on:\s*macos-latest\s*$", macos_body) or not re.search(r"(?m)^    timeout-minutes:\s*30\s*$", macos_body):
+    fail("test-macos job must specify runs-on: macos-latest and timeout-minutes: 30")
+if not re.search(r"(?m)^        run:\s*/bin/bash tests/run-all\.sh\s*$", macos_body):
+    fail("test-macos job must run exact '/bin/bash tests/run-all.sh'")
+PYEOF
+}
+
 run_tests "$@"

@@ -22,8 +22,10 @@ if [ ${#test_files[@]} -eq 0 ]; then
 fi
 
 # Sort test files alphabetically
-IFS=$'\n' sorted_files=($(sort <<<"${test_files[*]}"))
-unset IFS
+sorted_files=()
+while IFS= read -r line; do
+  [ -n "$line" ] && sorted_files+=("$line")
+done < <(printf '%s\n' "${test_files[@]}" | sort)
 
 echo "=================================================="
 echo " Alps AGY Harness - Test Suite Runner"
@@ -34,12 +36,12 @@ for tf in "${sorted_files[@]}"; do
   rel_path="${tf#$REPO_ROOT/}"
   echo ""
   echo ">>> [SUITE] $rel_path"
-  ((total++))
-  if bash "$tf"; then
-    ((passed++))
+  total=$((total + 1))
+  if "${BASH:-bash}" "$tf"; then
+    passed=$((passed + 1))
     echo ">>> [PASS] $rel_path"
   else
-    ((failed++))
+    failed=$((failed + 1))
     echo ">>> [FAIL] $rel_path" >&2
   fi
 done

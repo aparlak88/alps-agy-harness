@@ -617,6 +617,7 @@ test_harness_read_stdin_whitespace_and_large_utf8_on_bin_bash() {
 
   python3 -B - "$COMMON_SH" "$repo" <<'PY'
 import json
+import os
 import subprocess
 import sys
 import time
@@ -657,6 +658,34 @@ assert dt2 < 2.0, f"UTF-8 harness_read_stdin too slow: {dt2:.3f}s"
 lines = p2.stdout.splitlines()
 assert lines[0] == repo, lines
 assert int(lines[1]) == len(payload), (lines[1], len(payload))
+
+# 3. HOOK_INPUT must NOT be exported to child env (prevents Linux E2BIG on >= 128 KiB payloads),
+#    while WORKSPACE_ROOT IS exported and HOOK_INPUT remains set in the current shell.
+clean_env = {k: v for k, v in os.environ.items() if k != "HOOK_INPUT"}
+p3 = subprocess.run(
+    [
+        "/bin/bash",
+        "-c",
+        'set -euo pipefail; source "$1"; harness_read_stdin; '
+        'python3 -c "import os, sys\n'
+        'if \'HOOK_INPUT\' in os.environ:\n'
+        '    raise AssertionError(\'HOOK_INPUT must not be exported\')\n'
+        'if os.environ.get(\'WORKSPACE_ROOT\') != sys.argv[1]:\n'
+        '    raise AssertionError(\'WORKSPACE_ROOT must be exported\')" "$WORKSPACE_ROOT"; '
+        'printf "%s" "${#HOOK_INPUT}"',
+        "_",
+        common_sh,
+    ],
+    input=payload,
+    text=True,
+    capture_output=True,
+    env=clean_env,
+    timeout=5,
+)
+if p3.returncode != 0:
+    raise AssertionError(p3.stderr)
+if int(p3.stdout) != len(payload):
+    raise AssertionError((p3.stdout, len(payload)))
 PY
 }
 
@@ -1004,8 +1033,7 @@ EOF
     "$STAMP_GATE" verify-pr-stamps --workspace "$native_repo"
 
   # 8. --target cannot bypass changed Web UI files when --verdict PASS, and non-executable repo scripts are not executed via /bin/sh
-  local partial_err
-  if partial_err=$(HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$repo/.missing-bin" "$STAMP_GATE" ui --workspace "$repo" --verdict PASS --p0 0 --p1 0 --target README.md 2>&1); then
+  if HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$repo/.missing-bin" "$STAMP_GATE" ui --workspace "$repo" --verdict PASS --p0 0 --p1 0 --target README.md >/dev/null 2>&1; then
     echo "stamp-gate ui --verdict PASS --target README.md must still scan changed Hero.html and require valid detector" >&2
     return 1
   fi
@@ -1017,10 +1045,14 @@ exit 0
 EOF
   # Deliberately NOT chmod +x: must NOT run via /bin/sh fallback
   echo "# Skill" > "$repo/.agent/skills/impeccable/SKILL.md"
-  if HARNESS_CONFIG_DIR="$mock_cfg" env -u HARNESS_IMPECCABLE_BIN -u HARNESS_IMPECCABLE_SKILL_DIR \
-      "$STAMP_GATE" ui --workspace "$repo" --verdict PASS --p0 0 --p1 0 --target README.md >/dev/null 2>&1; then
-    echo "Non-executable .agent/skills/impeccable/scripts/impeccable must not be executed via /bin/sh" >&2
-    return 1
+  if _should_skip_nonexec_mode_for_root; then
+    :
+  else
+    if HARNESS_CONFIG_DIR="$mock_cfg" env -u HARNESS_IMPECCABLE_BIN -u HARNESS_IMPECCABLE_SKILL_DIR \
+        "$STAMP_GATE" ui --workspace "$repo" --verdict PASS --p0 0 --p1 0 --target README.md >/dev/null 2>&1; then
+      echo "Non-executable .agent/skills/impeccable/scripts/impeccable must not be executed via /bin/sh" >&2
+      return 1
+    fi
   fi
 
   # 9. Angular .component.ts files classify as webFiles (not nativeFiles)
@@ -1854,15 +1886,19 @@ PYEOF
   assert_json_field "$quota_file" ".conversationId" "conv-explicit" "Explicit --conversation-id must override env fallback"
 
   # (o) Minor: Non-executable HARNESS_AGY_BIN triggers OSError branch safely
-  local nonexec_bin="$mock_dir/not-exec-agy"
-  printf '#!/usr/bin/env bash\necho nope\n' > "$nonexec_bin"
-  chmod 0644 "$nonexec_bin"
-  "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-os" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local out_oserr
-  out_oserr=$(HARNESS_AGY_BIN="$nonexec_bin" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_oserr" ".status" "waiting"
-  assert_contains "$(printf '%s' "$out_oserr" | jq -r '.lastAttemptError')" "Failed to execute agy CLI"
+  if _should_skip_nonexec_mode_for_root; then
+    :
+  else
+    local nonexec_bin="$mock_dir/not-exec-agy"
+    printf '#!/usr/bin/env bash\necho nope\n' > "$nonexec_bin"
+    chmod 0644 "$nonexec_bin"
+    "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
+    "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-os" --wait-seconds 0 --buffer-seconds 0 >/dev/null
+    local out_oserr
+    out_oserr=$(HARNESS_AGY_BIN="$nonexec_bin" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
+    assert_json_field "$out_oserr" ".status" "waiting"
+    assert_contains "$(printf '%s' "$out_oserr" | jq -r '.lastAttemptError')" "Failed to execute agy CLI"
+  fi
 
   # (l2) I4: Already-resumed state with past nextProbeEpoch must NOT re-launch agy
   rm -f "$invoked_flag"
