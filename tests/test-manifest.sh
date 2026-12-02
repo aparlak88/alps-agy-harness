@@ -277,8 +277,18 @@ if "self-hosted" in text:
     fail("CI workflow must NOT route PR jobs to self-hosted runners")
 if "continue-on-error" in text:
     fail("CI workflow must not declare continue-on-error anywhere (raw or templated)")
-if not re.search(r"(?m)^on:\s*\[push,\s*pull_request\]\s*$", text):
-    fail("CI workflow must declare exact 'on: [push, pull_request]'")
+if "|| true" in text:
+    fail("CI workflow must not suppress failures with || true")
+if not re.search(
+    r"(?ms)^on:\s*\n  push:\s*\n    branches:\s*\[main\]\s*\n  pull_request:\s*\n    branches:\s*\[main\]\s*\n  workflow_dispatch:\s*$",
+    text,
+):
+    fail("CI workflow must scope push and pull_request triggers to [main] with workflow_dispatch")
+if not re.search(
+    r"(?ms)^concurrency:\s*\n  group:\s*\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.ref\s*\}\}\s*\n  cancel-in-progress:\s*true\s*$",
+    text,
+):
+    fail("CI workflow must declare concurrency group cancelling stale runs in-progress")
 if not re.search(r"(?m)^permissions:\s*\n  contents:\s*read\s*\n\njobs:\s*$", text):
     fail("CI workflow must declare strict top-level 'permissions: contents: read'")
 
@@ -290,44 +300,46 @@ for jm in re.finditer(r"(?ms)^  ([a-zA-Z0-9_-]+):\s*\n(.*?)(?=^  [a-zA-Z0-9_-]+:
     if jm.group(1) in jobs:
         fail(f"Duplicate job key: {jm.group(1)}")
     jobs[jm.group(1)] = jm.group(2)
-if set(jobs.keys()) != {"lint", "test"}:
-    fail(f"Expected exact job set {{'lint', 'test'}}, got {set(jobs.keys())!r}")
+if set(jobs.keys()) != {"test", "test-macos"}:
+    fail(f"Expected exact job set {{'test', 'test-macos'}}, got {set(jobs.keys())!r}")
 
 expected_checkout = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4"
 all_uses = re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*(.+)$", text)
 if len(all_uses) != 2 or any(u.strip() != expected_checkout for u in all_uses):
     fail(f"Every uses entry must equal {expected_checkout!r}, got {all_uses!r}")
-if "${{" in re.sub(r"(?m)^    runs-on:\s*\$\{\{\s*matrix\.os\s*\}\}\s*$", "", text):
-    fail("CI workflow must not contain ${{ ... }} outside test.runs-on (blocks multiline/single-line run: shell injection)")
+if "${{" in re.sub(r"(?m)^  group:\s*\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.ref\s*\}\}\s*$", "", text):
+    fail("CI workflow must not contain ${{ ... }} outside concurrency.group (blocks shell injection)")
 if re.search(r"(?m)^[a-zA-Z0-9_-]+:", jobs_m.group(1)):
     fail("CI workflow must not declare trailing top-level keys after jobs:")
 
 for jname, jbody in jobs.items():
-    for forbidden in ("permissions:", "if:", "needs:"):
+    for forbidden in ("permissions:", "needs:"):
         if re.search(rf"(?m)^    {forbidden}", jbody):
             fail(f"Job '{jname}' must not declare job-level '{forbidden}'")
+    if re.search(r"(?m)^        if:", jbody):
+        fail(f"Job '{jname}' must not declare step-level 'if:'")
     if not re.search(r"(?ms)^      - uses: " + re.escape(expected_checkout) + r"\n        with:\n          persist-credentials: false\s*$", jbody):
         fail(f"Job '{jname}' checkout step must pin exact SHA with persist-credentials: false")
-
-lint_body = jobs["lint"]
-if not re.search(r"(?m)^    runs-on:\s*ubuntu-latest\s*$", lint_body) or not re.search(r"(?m)^    timeout-minutes:\s*15\s*$", lint_body):
-    fail("lint job must specify runs-on: ubuntu-latest and timeout-minutes: 15")
-if re.search(r"(?m)^\s+if:", lint_body) or "|| true" in lint_body:
-    fail("lint job must not conditionally skip steps or suppress failures with || true")
-if not re.search(r"(?m)^        run:\s*shellcheck -S warning scripts/\*\.sh scripts/hooks/\*\.sh tests/\*\.sh\s*$", lint_body):
-    fail("lint job must run exact 'shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh'")
+    if not re.search(r'(?ms)^    env:\s*\n      HARNESS_PERF_BUDGET_MS: "5000"\s*\n', jbody):
+        fail(f"Job '{jname}' env must set HARNESS_PERF_BUDGET_MS: \"5000\"")
 
 test_body = jobs["test"]
-if not re.search(r"(?m)^    runs-on:\s*\$\{\{\s*matrix\.os\s*\}\}\s*$", test_body) or not re.search(r"(?m)^    timeout-minutes:\s*30\s*$", test_body):
-    fail("test job must specify runs-on: ${{ matrix.os }} and timeout-minutes: 30")
-if not re.search(r"(?ms)^    strategy:\s*\n      fail-fast: false\s*\n      matrix:\s*\n        os: \[macos-latest, ubuntu-latest\]\s*\n", test_body):
-    fail("test job strategy must equal exact fail-fast: false + os: [macos-latest, ubuntu-latest] (no include/exclude)")
-if not re.search(r'(?ms)^    env:\s*\n      HARNESS_PERF_BUDGET_MS: "5000"\s*\n', test_body):
-    fail('test job env must set HARNESS_PERF_BUDGET_MS: "5000"')
-if not re.search(r"(?ms)^      - name: [^\n]+\n        if: runner\.os == 'macOS'\n        run: /bin/bash tests/run-all\.sh\s*$", test_body):
-    fail("test job must run exact '/bin/bash tests/run-all.sh' on macOS")
-if not re.search(r"(?ms)^      - name: [^\n]+\n        if: runner\.os == 'Linux'\n        run: bash tests/run-all\.sh\s*$", test_body):
-    fail("test job must run exact 'bash tests/run-all.sh' on Linux")
+if re.search(r"(?m)^    if:", test_body):
+    fail("test job must not declare job-level 'if:'")
+if not re.search(r"(?m)^    runs-on:\s*ubuntu-latest\s*$", test_body) or not re.search(r"(?m)^    timeout-minutes:\s*30\s*$", test_body):
+    fail("test job must specify runs-on: ubuntu-latest and timeout-minutes: 30")
+if not re.search(r"(?m)^        run:\s*shellcheck -S warning scripts/\*\.sh scripts/hooks/\*\.sh tests/\*\.sh\s*$", test_body):
+    fail("test job must run exact 'shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh'")
+if not re.search(r"(?m)^        run:\s*bash tests/run-all\.sh\s*$", test_body):
+    fail("test job must run exact 'bash tests/run-all.sh'")
+
+macos_body = jobs["test-macos"]
+if not re.search(r"(?m)^    if:\s*github\.event_name == 'workflow_dispatch'\s*$", macos_body):
+    fail("test-macos job must be gated strictly on github.event_name == 'workflow_dispatch'")
+if not re.search(r"(?m)^    runs-on:\s*macos-latest\s*$", macos_body) or not re.search(r"(?m)^    timeout-minutes:\s*30\s*$", macos_body):
+    fail("test-macos job must specify runs-on: macos-latest and timeout-minutes: 30")
+if not re.search(r"(?m)^        run:\s*/bin/bash tests/run-all\.sh\s*$", macos_body):
+    fail("test-macos job must run exact '/bin/bash tests/run-all.sh'")
 PYEOF
 }
 

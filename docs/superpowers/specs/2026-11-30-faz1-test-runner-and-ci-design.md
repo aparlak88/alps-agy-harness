@@ -29,7 +29,7 @@ Mevcut test çalıştırıcısı (`tests/run-all.sh`) şu anda **9 test suite** 
 - `sidecars/harness-daemon/daemon.py` içinde platform-duyarlı `sun_path` sınırını uygulamak (`darwin` için `104` bayt `sun_path` alanı / güvenli sınır `103`, Linux için `108` bayt `sun_path` / güvenli sınır `107`) ve testi her iki platformda geçerli kılmak.
 - `HARNESS_PERF_BUDGET_MS` (varsayılan `2000`) ortam değişkeni ile performans eşiğini yapılandırılabilir yapmak.
 - `id -u` değeri `0` olan ortamlarda dosya/dizin izin reddi kontrollerini açık `SKIP` mesajıyla korumak.
-- Mevcut 6 `shellcheck` uyarısını temizlemek ve `.github/workflows/test.yml` altında hem `macos-latest` (`/bin/bash`) hem `ubuntu-latest` koşusuyla birlikte hata veren gerçek bir `shellcheck` adımı eklemek.
+- Mevcut 6 `shellcheck` uyarısını temizlemek ve `.github/workflows/test.yml` altında PR/main koşularını tek bir `ubuntu-latest` işinde (`shellcheck` + `bash tests/run-all.sh`) birleştirip `macos-latest` (`/bin/bash tests/run-all.sh`) işini isteğe bağlı `workflow_dispatch` kapısına bağlamak.
 
 ### Kapsam Dışı (Non-Goals)
 - Yeni güvenlik kancası mantığı, HMAC imzalama veya `harness-doctor` katman ayrımı yapmak (bunlar Faz 2–4 kapsamındadır).
@@ -71,9 +71,9 @@ Mevcut test çalıştırıcısı (`tests/run-all.sh`) şu anda **9 test suite** 
 4. **Shellcheck Temizliği ve GitHub Actions (`.github/workflows/test.yml`):**
    - `tests/run-all.sh` (L25), `tests/test-helpers.sh` (L120), `tests/test-plugin-bundle.sh` (L198), `tests/test-sidecar-daemon.sh` (L1803), `tests/test-stamp-and-common.sh` (L1008), `tests/test-utilities.sh` (L659) içindeki 6 uyarı düzeltilir.
    - `.github/workflows/test.yml`:
-     - `on: [push, pull_request]`
-     - `test` işi: `matrix.os: [macos-latest, ubuntu-latest]`; macOS'ta `/bin/bash tests/run-all.sh` (sistem Bash 3.2), Ubuntu'da `bash tests/run-all.sh` (`HARNESS_PERF_BUDGET_MS: 5000` opsiyonel CI toleransı).
-     - `lint` işi (`ubuntu-latest`): `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh` (hatada CI kırılır).
+     - Tetikleyiciler: `push: { branches: [main] }`, `pull_request: { branches: [main] }`, `workflow_dispatch:` + `concurrency` (`cancel-in-progress: true`) ile yinelenen PR koşuları engellenir.
+     - `test` işi (`ubuntu-latest`): `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh` (hatada CI kırılır) ve `bash tests/run-all.sh` (`HARNESS_PERF_BUDGET_MS: "5000"`).
+     - `test-macos` işi (`macos-latest`, `if: github.event_name == 'workflow_dispatch'`): elle tetiklendiğinde `/bin/bash tests/run-all.sh` çalıştırır (rutin PR maliyetini sıfırlar).
 
 ---
 

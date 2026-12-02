@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** `tests/run-all.sh` ve test paketlerindeki Bash 4+ `((x++))` çökmesini, platform-bağımlı `sun_path` uzunluk kontrolünü, sabit zaman aşımı kırılganlığını, `root` (`id -u == 0`) izin atlamalarını ve 6 `shellcheck` uyarısını giderip `macos-latest` + `ubuntu-latest` üzerinde koşan GitHub Actions CI iş akışını (`.github/workflows/test.yml`) kurmak.
+**Goal:** `tests/run-all.sh` ve test paketlerindeki Bash 4+ `((x++))` çökmesini, platform-bağımlı `sun_path` uzunluk kontrolünü, sabit zaman aşımı kırılganlığını, `root` (`id -u == 0`) izin atlamalarını ve 6 `shellcheck` uyarısını giderip maliyet-eniyilenmiş GitHub Actions CI iş akışını (`.github/workflows/test.yml`: PR/`main` için tek `ubuntu-latest` lint+test işi, elle `workflow_dispatch` ile `macos-latest`) kurmak.
 
 **Architecture:** Mevcut 9 test paketindeki sonradan-artırmalı aritmetik (`((var++))`) tüm Bash sürümleriyle uyumlu `var=$((var + 1))` kalıbına dönüştürülür; `sidecars/harness-daemon/daemon.py` içindeki `sun_path` limiti Darwin (`104`) ve Linux (`108`) için platform-duyarlı hale getirilir; `HARNESS_PERF_BUDGET_MS` ve `id -u == 0` korumaları test kırılganlığını kaldırır. Yeni eklenen `.github/workflows/test.yml` dosyası çekirdek eklenti paket sayısını `53` ten `54` e çıkaracağından `tests/test-plugin-bundle.sh` kilidi buna göre güncellenir.
 
@@ -212,21 +212,20 @@ git commit -m "chore(lint): resolve all 6 shellcheck warnings with Bash 3.2 comp
 **Interfaces:**
 - Consumes: `tests/run-all.sh`, `shellcheck -S warning`, `tests/test-plugin-bundle.sh`
 - Produces:
-  - `.github/workflows/test.yml` (`on: [push, pull_request]`, `lint` + `test` matrisi: `macos-latest` & `ubuntu-latest`)
+  - `.github/workflows/test.yml` (`push`/`pull_request` -> `[main]` + `workflow_dispatch`, `concurrency.cancel-in-progress: true`, tek `ubuntu-latest` `test` işi + manuel `workflow_dispatch` `test-macos` işi)
   - `tests/test-plugin-bundle.sh:108` üzerinde güncellenmiş `54` çekirdek eklenti dosya sayısı kilidi
 
 - [ ] **Step 1: CI iş akışı sözleşme testini `tests/test-manifest.sh` içine ekle**
 
 `tests/test-manifest.sh` içine `test_github_actions_ci_workflow_contract()` ekle:
 - `[ -f "$REPO_ROOT/.github/workflows/test.yml" ]`
-- İçerik kontrolleri (`assert_contains`):
-  - `push` ve `pull_request`
-  - `macos-latest` ve `ubuntu-latest`
-  - `/bin/bash tests/run-all.sh` (macOS sistem Bash 3.2 koşusu)
-  - `bash tests/run-all.sh` (Linux koşusu)
-  - `HARNESS_PERF_BUDGET_MS`
-  - `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh`
-  - `|| true` ile `shellcheck` bastırması olmadığını doğrula (`assert_not_contains` `"shellcheck -S warning" ...` satırında `|| true` olmaması).
+- İçerik kontrolleri:
+  - `push` ve `pull_request` tetikleyicilerinin `[main]` ile sınırlı olması + `workflow_dispatch`
+  - `concurrency` grubu ve `cancel-in-progress: true`
+  - `test` (`ubuntu-latest`) işinde `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh` ve `bash tests/run-all.sh`
+  - `test-macos` (`macos-latest`) işinin `if: github.event_name == 'workflow_dispatch'` ile sınırlı olması ve `/bin/bash tests/run-all.sh` çalıştırması
+  - `HARNESS_PERF_BUDGET_MS: "5000"`
+  - `|| true`, `continue-on-error`, `self-hosted`, `harness-doctor.sh` yokluğu
 
 - [ ] **Step 2: Testin şu anda başarısız olduğunu doğrula**
 
@@ -238,30 +237,23 @@ Expected: FAIL — `.github/workflows/test.yml` henüz mevcut değil.
 - `.github/workflows/test.yml`:
   ```yaml
   name: Harness Test Suite & Lint
-  on: [push, pull_request]
+  on:
+    push:
+      branches: [main]
+    pull_request:
+      branches: [main]
+    workflow_dispatch:
+
+  concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
 
   permissions:
     contents: read
 
   jobs:
-    lint:
-      runs-on: ubuntu-latest
-      timeout-minutes: 15
-      steps:
-        - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-          with:
-            persist-credentials: false
-        - name: Install shellcheck
-          run: sudo apt-get update && sudo apt-get install -y shellcheck
-        - name: Run shellcheck
-          run: shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh
-
     test:
-      strategy:
-        fail-fast: false
-        matrix:
-          os: [macos-latest, ubuntu-latest]
-      runs-on: ${{ matrix.os }}
+      runs-on: ubuntu-latest
       timeout-minutes: 30
       env:
         HARNESS_PERF_BUDGET_MS: "5000"
@@ -269,15 +261,28 @@ Expected: FAIL — `.github/workflows/test.yml` henüz mevcut değil.
         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
           with:
             persist-credentials: false
-        - name: Install jq on Ubuntu
-          if: runner.os == 'Linux'
-          run: sudo apt-get update && sudo apt-get install -y jq
-        - name: Run test suite (macOS /bin/bash 3.2)
-          if: runner.os == 'macOS'
-          run: /bin/bash tests/run-all.sh
+        - name: Ensure shellcheck and jq are installed
+          run: |
+            if ! command -v shellcheck >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+              sudo apt-get update && sudo apt-get install -y shellcheck jq
+            fi
+        - name: Run shellcheck
+          run: shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh
         - name: Run test suite (Linux)
-          if: runner.os == 'Linux'
           run: bash tests/run-all.sh
+
+    test-macos:
+      if: github.event_name == 'workflow_dispatch'
+      runs-on: macos-latest
+      timeout-minutes: 30
+      env:
+        HARNESS_PERF_BUDGET_MS: "5000"
+      steps:
+        - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+          with:
+            persist-credentials: false
+        - name: Run test suite (macOS /bin/bash 3.2)
+          run: /bin/bash tests/run-all.sh
   ```
 - `tests/test-plugin-bundle.sh:108`:
   - `assert_eq "53" "$bundle_count" ...` -> `assert_eq "54" "$bundle_count" "Plugin bundle must have exactly 54 core files (excluding docs/superpowers/, docs/walkthroughs/, docs/canon/, docs/parking-lot.md)"`

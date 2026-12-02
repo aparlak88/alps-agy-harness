@@ -32,19 +32,19 @@
 ### Çapraz Platform CI ve Test Yürütücü Mimarisi
 ```mermaid
 flowchart LR
-    Trigger["GitHub Event (push / pull_request)"] --> Workflow[".github/workflows/test.yml"]
+    Trigger["GitHub Event (push/pull_request main, workflow_dispatch)"] --> Concurrency["concurrency: cancel-in-progress: true"]
+    Concurrency --> Workflow[".github/workflows/test.yml"]
 
-    subgraph LintJob ["lint Job (ubuntu-latest)"]
-        SC["shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh"]
+    subgraph UbuntuJob ["test Job (ubuntu-latest, HARNESS_PERF_BUDGET_MS=5000)"]
+        SC["shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh"] --> LinuxRunner["bash tests/run-all.sh (Bash 5.x)"]
     end
 
-    subgraph TestMatrix ["test Matrix Job (HARNESS_PERF_BUDGET_MS=5000)"]
-        MacRunner["macos-latest: /bin/bash tests/run-all.sh (Bash 3.2.57)"]
-        LinuxRunner["ubuntu-latest: bash tests/run-all.sh (Bash 5.x)"]
+    subgraph MacManualJob ["test-macos Job (workflow_dispatch only)"]
+        MacRunner["/bin/bash tests/run-all.sh (Bash 3.2.57)"]
     end
 
-    Workflow --> LintJob
-    Workflow --> TestMatrix
+    Workflow --> UbuntuJob
+    Workflow -->|workflow_dispatch| MacManualJob
 
     MacRunner --> RunAll["tests/run-all.sh (sorted_files loop & $((... + 1)))"]
     LinuxRunner --> RunAll
@@ -86,25 +86,51 @@ sequenceDiagram
 `git diff --name-status origin/main..HEAD` çıktısındaki (`docs/walkthroughs/*` ve `docs/parking-lot.md` hariç) **14 üretilen ve güncellenen dosyanın** tamamı aşağıda detaylandırılmıştır:
 
 ### `.github/workflows/test.yml` — [ÜRETİLDİ] (`CI / GitHub Actions İş Akışı`)
-- **Ne Değişti / Ne Üretildi?:** `push` ve `pull_request` olaylarında tetiklenen iki işli (`lint` için `timeout-minutes: 15`, `test` için `timeout-minutes: 30`) ve en az yetki ilkesiyle `permissions: contents: read` tanımlı GitHub Actions iş akışı oluşturuldu. Tüm `actions/checkout` adımları değişken etiket (`@v4`) yerine doğrulanmış 40 karakterlik değişmez commit SHA (`actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4`) ve `persist-credentials: false` ile sabitlendi. `lint` işi `ubuntu-latest` üzerinde `shellcheck` kurup `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh` komutunu hatayı bastırmadan (`|| true` olmadan) çalıştırır; `test` işi ise `fail-fast: false`, `runs-on: ${{ matrix.os }}` ve `HARNESS_PERF_BUDGET_MS: "5000"` ortam değişkeniyle `[macos-latest, ubuntu-latest]` matrisinde macOS'ta `/bin/bash tests/run-all.sh`, Linux'ta ise `jq` kurulumu sonrası `bash tests/run-all.sh` çalıştırır.
+- **Ne Değişti / Ne Üretildi?:** `push: { branches: [main] }`, `pull_request: { branches: [main] }` ve `workflow_dispatch` olaylarıyla tetiklenen, yinelenen PR koşularını önleyen `concurrency` (`cancel-in-progress: true`) grubuna sahip ve en az yetki ilkesiyle `permissions: contents: read` tanımlı maliyet-eniyilenmiş GitHub Actions iş akışı oluşturuldu. Tüm `actions/checkout` adımları değişken etiket (`@v4`) yerine doğrulanmış 40 karakterlik değişmez commit SHA (`actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4`) ve `persist-credentials: false` ile sabitlendi. PR/`main` koşularında çalışan tek `test` işi (`ubuntu-latest`, `timeout-minutes: 30`, `HARNESS_PERF_BUDGET_MS: "5000"`) `shellcheck` ve `jq` paketlerini sağlayıp önce hatayı bastırmadan (`|| true` olmadan) `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh`, ardından `bash tests/run-all.sh` çalıştırır. `test-macos` işi (`macos-latest`, `timeout-minutes: 30`) ise yalnızca `if: github.event_name == 'workflow_dispatch'` koşulunda `/bin/bash tests/run-all.sh` çalıştıracak şekilde kapılandı.
   ```yaml
+  on:
+    push:
+      branches: [main]
+    pull_request:
+      branches: [main]
+    workflow_dispatch:
+
+  concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
   permissions:
     contents: read
   ...
-  env:
-    HARNESS_PERF_BUDGET_MS: "5000"
-  steps:
-    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      with:
-        persist-credentials: false
-    - name: Run test suite (macOS /bin/bash 3.2)
-      if: runner.os == 'macOS'
-      run: /bin/bash tests/run-all.sh
-    - name: Run test suite (Linux)
-      if: runner.os == 'Linux'
-      run: bash tests/run-all.sh
+  jobs:
+    test:
+      runs-on: ubuntu-latest
+      timeout-minutes: 30
+      env:
+        HARNESS_PERF_BUDGET_MS: "5000"
+      steps:
+        - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+          with:
+            persist-credentials: false
+        - name: Run shellcheck
+          run: shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh
+        - name: Run test suite (Linux)
+          run: bash tests/run-all.sh
+
+    test-macos:
+      if: github.event_name == 'workflow_dispatch'
+      runs-on: macos-latest
+      timeout-minutes: 30
+      env:
+        HARNESS_PERF_BUDGET_MS: "5000"
+      steps:
+        - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+          with:
+            persist-credentials: false
+        - name: Run test suite (macOS /bin/bash 3.2)
+          run: /bin/bash tests/run-all.sh
   ```
-- **Neden Değişti / Neden Üretildi?:** Her PR ve push işleminde hem macOS sistem `/bin/bash` `3.2.57` hem Ubuntu `bash 5.x` uyumluluğunu ve katı `shellcheck` kapısını otomatik doğrulamak, aynı zamanda üçüncü parti CI eylemlerinde tedarik zinciri etiket değişimine ve gereksiz token kalıcılığına karşı değişmez SHA sabitlemesi + `persist-credentials: false` + `contents: read` (`security-reviewer` Kural 7b) sağlamak için üretildi; temiz CI runner'da yerel eklenti/araç eksikliklerinden beklenen başarısızlıklar üreten `harness-doctor.sh` Faz 4'e kadar kapsam dışında bırakıldı.
+- **Neden Değişti / Neden Üretildi?:** PR'larda aynı commit için çift (`push` + `pull_request`) koşu ve maliyetli `macos-latest` (10x tarife) ile ayrı `lint` VM başlatma giderlerini ortadan kaldırıp her PR/`main` itişinde `shellcheck` + tüm 9 test paketini tek bir `ubuntu-latest` koşucusunda doğrulamak, buna karşılık isteğe bağlı macOS `/bin/bash 3.2.57` CI doğrulamasını `workflow_dispatch` altında saklamak ve üçüncü parti CI eylemlerinde değişmez SHA sabitlemesi + `persist-credentials: false` + `contents: read` (`security-reviewer` Kural 7b) sağlamak için üretildi; temiz CI runner'da yerel eklenti/araç eksikliklerinden beklenen başarısızlıklar üreten `harness-doctor.sh` Faz 4'e kadar kapsam dışında bırakıldı.
 
 ### `docs/superpowers/specs/2026-11-30-faz1-test-runner-and-ci-design.md` — [ÜRETİLDİ] (`Tasarım Spesifikasyonu`)
 - **Ne Değişti / Ne Üretildi?:** Faz 1 kapsamındaki Bash 3.2/4+ aritmetik tuzağı, platform-duyarlı `sun_path` limiti, `HARNESS_PERF_BUDGET_MS`, `id -u == 0` koruma dalları, 6 `shellcheck` uyarısı ve `.github/workflows/test.yml` tasarım kararlarını (`ADR-01`–`ADR-03`), kapsam dışı/anti-hedefleri ve TDD kabul kriterlerini belgeleyen spesifikasyon dosyası eklendi ve sonuna `## Teknik Terimler Sözlüğü` konuldu.
@@ -165,7 +191,7 @@ sequenceDiagram
 - **Neden Değişti / Neden Üretildi?:** Tüm 9 test paketinin ortak giriş noktası olan `run_tests()` içinde `shellcheck` `SC2207` uyarısını macOS `/bin/bash` `3.2.57` uyumluluğunu bozmadan sıfırlamak, root ortamında atlanan alt kontrolleri yeşil çalıştırmada bile görünür kılmak ve `test-sidecar-daemon.sh` ile `test-stamp-and-common.sh` içindeki root `SKIP` mantığını tek yerde paylaşarak kod tekrarını önlemek için güncellendi.
 
 ### `tests/test-manifest.sh` — [GÜNCELLENDİ] (`Manifest ve Sözleşme Test Paketi`)
-- **Ne Değişti / Ne Üretildi?:** İki yeni regresyon/sözleşme testi eklendi: (1) `test_master_runner_exit_codes_and_bash4_arithmetic()` tek tırnaklı `<<'EOF'` heredoc ve ortam değişkenleri kullanarak geçici bir test deposunda `run-all.sh` ve `test-helpers.sh` kopyalarıyla boş `tests/` dizini (`exit 1` ve `"No test suites found"`), alfabetik yürütme sırası (`test-a.sh` sonra `test-b.sh` -> `"ab"` + `| sort` varlığı), `test-pass.sh` (`exit 0`, `"1 passed, 0 failed, 1 total"`), `#!/bin/sh` shebang'lı sahte `PATH` `bash` tuzağı altında `/bin/bash` yorumlayıcı yayılımı (`"${BASH:-bash}"`), `test-fail.sh` (`exit 1`, `"1 passed, 1 failed, 2 total"`), `run_tests()` fonksiyonunun 6 karışık isimli test fonksiyonunu (`test_m`, `test_z`, `test_b`, `test_y`, `test_a`, `test_c`) `"abcmyz"` sırasıyla çalıştırması, `run_tests ""` varsayılan desen davranışı, `SKIP:` satırlarının yeşil çalışmada yüzeye çıkarılırken normal satırların (`NORMAL_OUTPUT_SHOULD_STAY_HIDDEN`) gizli kalması ve eşleşmeyen desenle (`exit 1`, `"No tests found matching pattern"`) durmasını doğrular; ayrıca `scripts/` ve `tests/` içinde boşluklu ve ön-artırmalı `((++i))`/`(( i++ ))` kalıplarını yakalayıp `grep` çıkış kodu `2` hatasını gizlemeyen kontrolü uygular; (2) `test_github_actions_ci_workflow_contract()` `.github/workflows/test.yml` dosyasını harici bağımlılık olmadan özlü bölüm-kapsamlı Python 3 kontrolleriyle (`PYTHONOPTIMIZE`'dan etkilenmeyen açık `fail()` denetimleriyle) doğrulayarak `on: [push, pull_request]`, tekil üst düzey `permissions: contents: read`, tam iş kümesi (`{"lint", "test"}`), `jobs:` sonrası sütun-0 üst düzey anahtar yokluğu, yinelemeli iş anahtarı yokluğu, tüm `uses:` ve `run:` satırlarında doğrulanmış `actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4` + adım-bazlı `persist-credentials: false`, `runs-on: ${{ matrix.os }}` dışında çok satırlı olanlar dahil hiçbir `${{ ... }}` ifadesi olmaması, `continue-on-error`/`self-hosted`/`harness-doctor.sh` yokluğu, `lint` (`ubuntu-latest`, `timeout-minutes: 15`, `if:` ve `|| true` olmadan tam `shellcheck -S warning`) ve `test` (`runs-on: ${{ matrix.os }}`, `timeout-minutes: 30`, tam `fail-fast: false` + `os: [macos-latest, ubuntu-latest]`, `HARNESS_PERF_BUDGET_MS: "5000"`, `macOS` `/bin/bash tests/run-all.sh` ve `Linux` `bash tests/run-all.sh`) sözleşmelerini sabitler.
+- **Ne Değişti / Ne Üretildi?:** İki yeni regresyon/sözleşme testi eklendi: (1) `test_master_runner_exit_codes_and_bash4_arithmetic()` tek tırnaklı `<<'EOF'` heredoc ve ortam değişkenleri kullanarak geçici bir test deposunda `run-all.sh` ve `test-helpers.sh` kopyalarıyla boş `tests/` dizini (`exit 1` ve `"No test suites found"`), alfabetik yürütme sırası (`test-a.sh` sonra `test-b.sh` -> `"ab"` + `| sort` varlığı), `test-pass.sh` (`exit 0`, `"1 passed, 0 failed, 1 total"`), `#!/bin/sh` shebang'lı sahte `PATH` `bash` tuzağı altında `/bin/bash` yorumlayıcı yayılımı (`"${BASH:-bash}"`), `test-fail.sh` (`exit 1`, `"1 passed, 1 failed, 2 total"`), `run_tests()` fonksiyonunun 6 karışık isimli test fonksiyonunu (`test_m`, `test_z`, `test_b`, `test_y`, `test_a`, `test_c`) `"abcmyz"` sırasıyla çalıştırması, `run_tests ""` varsayılan desen davranışı, `SKIP:` satırlarının yeşil çalışmada yüzeye çıkarılırken normal satırların (`NORMAL_OUTPUT_SHOULD_STAY_HIDDEN`) gizli kalması ve eşleşmeyen desenle (`exit 1`, `"No tests found matching pattern"`) durmasını doğrular; ayrıca `scripts/` ve `tests/` içinde boşluklu ve ön-artırmalı `((++i))`/`(( i++ ))` kalıplarını yakalayıp `grep` çıkış kodu `2` hatasını gizlemeyen kontrolü uygular; (2) `test_github_actions_ci_workflow_contract()` `.github/workflows/test.yml` dosyasını harici bağımlılık olmadan özlü bölüm-kapsamlı Python 3 kontrolleriyle (`PYTHONOPTIMIZE`'dan etkilenmeyen açık `fail()` denetimleriyle) doğrulayarak `main` dalına kapsamlı `push`/`pull_request` + `workflow_dispatch` tetikleyicilerini, `cancel-in-progress: true` eşzamanlılık grubunu, tekil üst düzey `permissions: contents: read`, tam iş kümesini (`{"test", "test-macos"}`), `jobs:` sonrası sütun-0 üst düzey anahtar yokluğunu, yinelemeli iş anahtarı yokluğunu, tüm `uses:` satırlarında doğrulanmış `actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4` + adım-bazlı `persist-credentials: false`, `concurrency.group` dışında çok satırlı olanlar dahil hiçbir `${{ ... }}` ifadesi olmaması, `continue-on-error`/`|| true`/`self-hosted`/`harness-doctor.sh` yokluğu, `test` (`ubuntu-latest`, `timeout-minutes: 30`, `HARNESS_PERF_BUDGET_MS: "5000"`, `if:` olmadan tam `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh` ve `bash tests/run-all.sh`) ve `test-macos` (`macos-latest`, `if: github.event_name == 'workflow_dispatch'`, `timeout-minutes: 30`, `HARNESS_PERF_BUDGET_MS: "5000"`, `/bin/bash tests/run-all.sh`) sözleşmelerini sabitler.
 - **Neden Değişti / Neden Üretildi?:** `run-all.sh` (`${BASH:-bash}` yayılımı dahil) ve `run_tests()` sıralama/`SKIP:` semantiğinin, Bash 4+ aritmetik güvenliğinin ve `.github/workflows/test.yml` sözleşmesinin ek bağımlılık veya gereksiz özel ayrıştırıcı karmaşıklığı olmadan korunmasını sağlamak için eklendi.
 
 ### `tests/test-plugin-bundle.sh` — [GÜNCELLENDİ] (`Eklenti Paketi Doğrulama Testleri`)
@@ -213,7 +239,7 @@ sequenceDiagram
 | Test Dosyası / Senaryo | Kanıtladığı İş Kuralı veya Mimari Sınır | Sonuç |
 | :--- | :--- | :--- |
 | `tests/test-manifest.sh` (`test_master_runner_exit_codes_and_bash4_arithmetic`) | Sahte geçen/kalan suite'lerle `run-all.sh` çıkış kodlarını (`0` / `1`) ve repo genelinde `((var++))` yokluğunu kanıtlar (`11/11`). | `PASS` |
-| `tests/test-manifest.sh` (`test_github_actions_ci_workflow_contract`) | `.github/workflows/test.yml` matris (`macos-latest`/`ubuntu-latest`), `HARNESS_PERF_BUDGET_MS`, katı `shellcheck` ve `harness-doctor.sh` yokluğu sözleşmesini kanıtlar. | `PASS` |
+| `tests/test-manifest.sh` (`test_github_actions_ci_workflow_contract`) | `.github/workflows/test.yml` `main`-kapsamlı tetikleyici, `concurrency`, tek `ubuntu-latest` (`shellcheck` + `tests/run-all.sh`), `workflow_dispatch` kapılı `macos-latest`, `HARNESS_PERF_BUDGET_MS` ve `harness-doctor.sh` yokluğu sözleşmesini kanıtlar. | `PASS` |
 | `tests/test-sidecar-daemon.sh` | Darwin (`104`) / Linux (`108`) tam sınır `sun_path` `ValueError` korumasını, `HARNESS_PERF_BUDGET_MS` yedeklemesini, sahte `id=0` `SKIP` dalını ve doktor `uv` yalıtımını kanıtlar (`19/19`). | `PASS` |
 | `tests/test-stamp-and-common.sh` | `root` izin kontrolü korumasını, `SC2034` temizliğini ve `HOOK_INPUT` değişkeninin alt süreç `env`'ine export edilmediğini kanıtlar (`18/18`). | `PASS` |
 | `tests/test-plugin-bundle.sh` | `.github/workflows/test.yml` sonrası `54` çekirdek eklenti dosyası kilidini ve `SC2088` düzeltmesini kanıtlar (`3/3`). | `PASS` |
@@ -226,8 +252,8 @@ sequenceDiagram
   - Komut: `shellcheck -S warning scripts/*.sh scripts/hooks/*.sh tests/*.sh`
   - Gerçek Çıktı Özeti: `exit 0` (`0` uyarı, `0` hata).
 - **Tam Depo Test Koşusu (macOS `/bin/bash` `3.2.57`):**
-  - Komut: `./scripts/run-quiet.sh faz1-ci-fix -- /bin/bash tests/run-all.sh`
-  - Gerçek Çıktı Özeti: `✅ PASS [faz1-ci-fix] (süre: 435.3s, warnings: 0 — log: .harness/logs/last.log)` — **Overall Result: `9 passed, 0 failed, 9 total`** (toplam **110/110** test).
+  - Komut: `./scripts/run-quiet.sh faz1-ci-cost -- /bin/bash tests/run-all.sh`
+  - Gerçek Çıktı Özeti: `✅ PASS [faz1-ci-cost] (süre: 394.4s, warnings: 0 — log: .harness/logs/last.log)` — **Overall Result: `9 passed, 0 failed, 9 total`**.
 
 ---
 
