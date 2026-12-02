@@ -104,6 +104,14 @@ test_agents_md_no_frontmatter_and_under_8kb() {
   assert_contains "$content" "schedule" "AGENTS.md must reference native schedule wait for quota recovery"
   assert_contains "$content" "security-scope" "AGENTS.md must reference incremental security-scope protocol"
   assert_contains "$content" "securityTreeSha" "AGENTS.md must document production securityTreeSha freshness"
+
+  local sec10_block
+  sec10_block="$(awk '/^## 10\./{f=1} f && /^## 11\./{exit} f{print}' "$agents_md")"
+  assert_contains "$sec10_block" "security-scope" "AGENTS.md section 10 must contain security-scope"
+  assert_contains "$sec10_block" "securityTreeSha" "AGENTS.md section 10 must contain securityTreeSha"
+  assert_contains "$sec10_block" "claude -p" "AGENTS.md section 10 must document claude -p"
+  assert_contains "$sec10_block" "tdd-pass.json" "AGENTS.md section 10 must document tdd-pass.json"
+  assert_contains "$sec10_block" "ui-pass.json" "AGENTS.md section 10 must document ui-pass.json"
 }
 
 assert_platform_rule_contract() {
@@ -314,6 +322,13 @@ test_subagents_frontmatter_and_audit_contracts() {
   assert_contains "$sec_content" "security-scope" "security-reviewer must invoke stamp-gate.sh security-scope before auditing"
   assert_contains "$sec_content" "securityTreeSha" "security-reviewer must document securityTreeSha freshness binding"
   assert_contains "$sec_content" "auditedHeadOid" "security-reviewer must document incremental auditedHeadOid tracking"
+  local sec_step2 sec_step3
+  sec_step2="$(awk '/^## 2\./{f=1} f && /^## 3\./{exit} f{print}' "$AGENTS_DIR/security-reviewer.md")"
+  sec_step3="$(awk '/^## 3\./{f=1} f && /^## 4\./{exit} f{print}' "$AGENTS_DIR/security-reviewer.md")"
+  assert_contains "$sec_step2" "security-scope" "security-reviewer section 2 must invoke security-scope"
+  assert_contains "$sec_step2" "auditedHeadOid" "security-reviewer section 2 must document incremental auditedHeadOid diffing"
+  assert_contains "$sec_step3" "securityTreeSha" "security-reviewer section 3 must bind securityTreeSha"
+  assert_contains "$sec_step3" "--verdict PASS --critical 0 --important 0" "security-reviewer section 3 must document PASS stamp"
   assert_contains "$sec_content" "stamp-gate.sh security" "security-reviewer must invoke stamp-gate.sh security"
   assert_contains "$sec_content" "--verdict PASS --critical 0 --important 0" "security-reviewer must document exact zero-finding PASS stamp command"
 

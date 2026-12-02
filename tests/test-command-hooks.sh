@@ -2292,6 +2292,7 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
   printf 'url = "https://api.github.c[o-o]m/repos/o/r/pulls"\nrequest = POST\n' > "$cfg_dir/glob.cfg"
   printf 'url = "https://example.com/ok"\n' > "$cfg_dir/benign.cfg"
   printf 'request = "POST"\ndata = "{}"\n' > "$cfg_dir/post.cfg"
+  printf -- '-d '\''{"title":"x"}'\''\n' > "$cfg_dir/short-d.cfg"
   printf 'variable = h=api.git\nvariable = t=hub.com\nexpand-url = "https://{{h}}{{t}}/repos/o/r/pulls"\n' > "$cfg_dir/var.cfg"
   printf 'url = "https://api.github.com/repos/o/r/pulls"\n' > "$cfg_dir/nested-inner.cfg"
   printf 'config = "%s/nested-inner.cfg"\n' "$cfg_dir" > "$cfg_dir/nested-outer.cfg"
@@ -2747,7 +2748,43 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "wget -e 'postdata={}' https://api.github.com/repos/o/r/pulls:::Blocked 'wget' write request" \
     "curl -K $cfg_dir/post.cfg https://api.github.com/repos/o/r/pulls:::Blocked 'curl' write request" \
     "wget --config=$cfg_dir/post.cfg https://api.github.com/repos/o/r/pulls:::Blocked 'wget' write request" \
-    "curl -K $cfg_dir/var.cfg:::Blocked uninspectable 'curl --config'"
+    "curl -K $cfg_dir/var.cfg:::Blocked uninspectable 'curl --config'" \
+    "env 'a-b=1' gh pr create --fill:::PR creation blocked" \
+    "env 'BASH_FUNC_echo%%=() { :; }' bash -c 'echo hi':::Blocked 'BASH_FUNC_" \
+    "sudo 'FOO=1' git push origin main:::Direct push to main/master" \
+    "git --git-dir=.git --work-tree=$cfg_dir push origin main:::Direct push to main/master" \
+    "git clone -u 'sh -c x' . /tmp/c:::Blocked 'git clone -u'" \
+    "git clone -qu 'sh -c x' . /tmp/c:::Blocked 'git clone -u'" \
+    "curl -X POST 'https://u{1,2}{1,2}{1,2}{1,2}{1,2}{/x,@api.github.com}/repos/o/r/pulls':::Blocked 'curl' write request" \
+    "curl -K $cfg_dir/short-d.cfg https://api.github.com/repos/o/r/pulls:::Blocked 'curl' write request" \
+    "curl --variable m=POST --expand-request '{{m}}' https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl --expand-config $cfg_dir/benign.cfg https://example.com:::Blocked uninspectable 'curl --expand-config'" \
+    "wget --post-data=x -e \"input=$cfg_dir/urls-evil.txt\":::Blocked 'wget' input file" \
+    "=g'i't push origin main:::Direct push to main/master" \
+    '=g"h" pr create --fill:::PR creation blocked' \
+    "FOO=1 - git push origin main:::Direct push to main/master" \
+    '"noglob" gh pr create --fill:::PR creation blocked' \
+    '"-" git push origin main:::Direct push to main/master' \
+    "repeat 1 git push origin main:::Direct push to main/master" \
+    "git update-ref refs/remotes/origin/main HEAD:::Blocked 'git update-ref" \
+    "git update-ref refs/heads/main HEAD:::Blocked 'git update-ref" \
+    "git update-ref --stdin:::Blocked 'git update-ref --stdin'" \
+    $'x=a[\\$\\(gh\\ pr\\ create\\ --fill\\)]; ((x)):::arithmetic' \
+    'x="a[\$(gh pr create --fill)]"; y=abcd; echo "${y:$x:1}":::arithmetic' \
+    "bash /dev/s[t]din:::stdin/fd" \
+    "bash /d[e]v/stdin:::stdin/fd" \
+    "mapfile -C 'gh pr create' arr:::Blocked 'mapfile -C'" \
+    "zsh -o shin_stdin /dev/null:::stdin" \
+    "zsh --shin_stdin /dev/null:::stdin" \
+    "zsh +o noshinstdin /dev/null:::stdin" \
+    "dash -c '((gh pr create --fill)) >/dev/null':::PR creation blocked" \
+    "dash -c '! ((gh pr create --fill))':::PR creation blocked" \
+    "FOO=1 gh api -X POST \"\$EP\" -f a=b:::Blocked 'gh api' write request to dynamic endpoint" \
+    "env gh api -X POST \"\$EP\" -f a=b:::Blocked 'gh api' write request to dynamic endpoint" \
+    "command gh api graphql -f query=\"\$Q\":::Blocked 'gh api graphql'" \
+    'echo "$(function foo { case x in x) gh pr create --fill;; esac; }; foo)":::PR creation blocked' \
+    'echo "$(time -p case x in x) gh pr create --fill;; esac)":::PR creation blocked' \
+    'echo "$(repeat 1 case x in x) gh pr create --fill;; esac)":::PR creation blocked'
   do
     deny_cmd="${entry%:::*}"
     expected_reason="${entry##*:::}"
@@ -2829,7 +2866,7 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     'echo "$(echo ${x:-)} ; echo ok)"' \
     'bash script.sh ${x:-<<EOF}' \
     'source ./env.sh ${x:-<<EOF}' \
-    '">" gh pr create' \ \
+    '">" gh pr create' \
     'echo "$(echo "'"'"'")" ; echo done' \
     $'echo "${x:-"\'"}" ; echo done' \
     "{ echo ok; }" \
@@ -2852,6 +2889,7 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "git branch -d feat/old" \
     "git branch -dr origin/feat-old" \
     "git update-ref -d refs/heads/feat/old" \
+    "git clone -b u https://example.com/r.git /tmp/u" \
     "bash -c 'git status'" \
     'bash -c "bash -c '\''bash -c \"git status\"'\''"'
   do

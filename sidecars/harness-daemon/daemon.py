@@ -495,7 +495,7 @@ class HarnessDaemonState:
 
         cfg_dir = Path(os.environ.get("HARNESS_CONFIG_DIR") or (Path.home() / ".gemini" / "config"))
         key_file = Path(os.environ.get("HARNESS_TYPESAFE_KEY_FILE") or (Path.home() / ".config" / "typesafe" / "key"))
-        cfg_mtimes: dict[str, int] = {}
+        cfg_mtimes: dict[str, Any] = {}
         cfg_candidates = [
             cfg_dir / "mcp_config.json",
             cfg_dir / "config.json",
@@ -510,11 +510,11 @@ class HarnessDaemonState:
             cfg_candidates.append(git_base / "config")
             cfg_candidates.append(git_base / "hooks" / "reference-transaction")
         for cp in cfg_candidates:
-            if cp.is_file():
-                try:
-                    cfg_mtimes[str(cp)] = cp.stat().st_mtime_ns
-                except OSError:
-                    pass
+            try:
+                st = cp.lstat()
+                cfg_mtimes[str(cp)] = (st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
+            except OSError:
+                pass
 
         diag_mtime = 0
         if is_ios:
@@ -569,7 +569,7 @@ class HarnessDaemonState:
         # 1. Tree state & HEAD change detection
         tree_file_missing = not (cache_dir / "tree-state.json").is_file()
         prev_tree = cache_entry.get("treeState")
-        missing_sec_sha = not isinstance(prev_tree, dict) or not isinstance(prev_tree.get("securityTreeSha"), str)
+        missing_sec_sha = not isinstance(prev_tree, dict) or not prev_tree.get("securityTreeSha")
         if tree_file_missing or missing_sec_sha or sig["git"] != prev_sig.get("git") or sig["state"] != prev_sig.get("state"):
             new_tree = harness_core.compute_tree_and_stamp_state(ws_path, existing_cache=prev_tree)
             harness_core.atomic_write_json(cache_dir, "tree-state.json", new_tree)

@@ -946,8 +946,8 @@ EOF
 
   local new_head
   new_head=$(git -C "$repo" rev-parse HEAD)
-  _wait_for_file_jq "$tree_cache" ".headOid == \"$new_head\" and .canonStampStatus == \"stale\" and .tddStampStatus == \"stale\"" 50 || {
-    echo "tree-state.json did not invalidate stale stamps after new commit" >&2
+  _wait_for_file_jq "$tree_cache" ".headOid == \"$new_head\" and .canonStampStatus == \"stale\" and .securityStampStatus == \"stale\" and .securityStampValid == false and .tddStampStatus == \"stale\"" 50 || {
+    echo "tree-state.json did not invalidate stale stamps (including securityStampStatus) after new commit" >&2
     return 1
   }
 
@@ -955,6 +955,7 @@ EOF
   start_out=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | HARNESS_DAEMON_SOCK="$sock_path" "$SESSION_START")
   start_msg=$(printf '%s' "$start_out" | jq -r '.injectSteps[0].systemMessage.systemMessage')
   assert_contains "$start_msg" "[DAEMON STAMP NOTICE]" "SessionStart must warn when stamps are stale"
+  assert_contains "$start_msg" "security-pass" "SessionStart stale stamp notice must include security-pass"
   assert_contains "$start_msg" "tdd-pass" "SessionStart stale stamp notice must include tdd-pass"
 
   mkdir -p "$repo/docs/walkthroughs"
@@ -1066,6 +1067,32 @@ PY
   pr_after_test_out=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "gh pr create --fill"}}}' \
     | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD")
   assert_json_field "$pr_after_test_out" ".decision" "allow" "Re-stamping only canon+tdd after test-only commit must allow gh pr create without re-running security"
+
+  # TDD-I4 & S-M12: Empty securityTreeSha in cached treeState triggers rebuild, same-headOid cache reuse preserves securityTreeSha, and chmod 0644 on reference-transaction updates health.json
+  jq -c '.securityTreeSha = ""' "$tree_cache" > "$tree_cache.tmp" && mv "$tree_cache.tmp" "$tree_cache"
+  local pre_cycles
+  pre_cycles=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health" | jq -r '.watcherCycles // 0')
+  PYTHONPATH="$REPO_ROOT/scripts/lib:$REPO_ROOT/sidecars/harness-daemon" python3 - "$repo" <<'PY'
+import sys
+from pathlib import Path
+import harness_core
+ws = Path(sys.argv[1])
+head = harness_core.get_head_oid(ws)
+reused = harness_core.compute_tree_and_stamp_state(ws, existing_cache={"headOid": head, "codeTreeSha": "cached-code", "securityTreeSha": "cached-sec"})
+assert reused["codeTreeSha"] == "cached-code" and reused["securityTreeSha"] == "cached-sec", reused
+PY
+  curl -fsS --unix-socket "$sock_path" -H "Content-Type: application/json" -X POST \
+    --data-binary "$(jq -nc --arg ws "$repo" '{workspace: $ws}')" \
+    "http://localhost/event/workspace-touch" >/dev/null
+  # Trigger session-start to ensure hook exists, then chmod 0644 -> lstat ctime/mode change refreshes health.json
+  jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | HARNESS_DAEMON_SOCK="$sock_path" "$SESSION_START" >/dev/null
+  if ! _should_skip_nonexec_mode_for_root && [ -f "$repo/.git/hooks/reference-transaction" ]; then
+    chmod 0644 "$repo/.git/hooks/reference-transaction"
+    _wait_for_file_jq "$repo/.harness/cache/health.json" '[.warningChecks[]? | select(.name == "git_hooks" and (.message | contains("not executable")))] | length > 0' 40 || {
+      echo "chmod 0644 on reference-transaction hook did not refresh health.json warningChecks: $(cat "$repo/.harness/cache/health.json" 2>/dev/null || true) (pre_cycles=$pre_cycles)" >&2
+      return 1
+    }
+  fi
 }
 
 test_spec_package_index_and_doc_validation_cache() {

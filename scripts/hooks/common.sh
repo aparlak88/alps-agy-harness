@@ -289,7 +289,7 @@ harness_code_tree_sha() {
   fi
 
   local tab=$'\t'
-  git -C "$workspace" ls-tree -r HEAD \
+  git -C "$workspace" -c core.quotePath=true ls-tree -r HEAD \
     | { grep -Ev "${tab}docs/(walkthroughs/|parking-lot\\.md\$)" || true; } \
     | git -C "$workspace" hash-object --stdin
 }

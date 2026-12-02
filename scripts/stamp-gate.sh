@@ -109,7 +109,7 @@ cmd_security_scope() {
     echo "Error: unexpected arguments for security-scope: $*" >&2
     exit 1
   fi
-  python3 -B "$(harness_core_python)" security-scope --workspace "$WORKSPACE"
+  python3 -B "$(harness_core_python)" security-scope --workspace="$WORKSPACE"
 }
 
 cmd_canon() {

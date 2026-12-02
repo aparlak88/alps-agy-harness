@@ -3,7 +3,7 @@
 **Tarih:** 2026-11-30  
 **Dal:** `feat/faz2-shell-bypass-and-git-hook` *(Faz 1 sonrası)*  
 **Durum:** Onaylandı ve Uygulandı  
-**Kapsam:** `scripts/lib/harness_core.py`, `tests/test-command-hooks.sh`, `tests/test-sidecar-daemon.sh`, `tests/test-utilities.sh` *(`scripts/hooks/session-start.sh`, `scripts/hooks/pre-command-guard.sh` ve `sidecars/harness-daemon/daemon.py` aynı `harness_core` çekirdeğini paylaşır)*
+**Kapsam:** `scripts/lib/harness_core.py`, `scripts/hooks/common.sh`, `scripts/stamp-gate.sh`, `sidecars/harness-daemon/daemon.py`, `agents/security-reviewer.md`, `rules/AGENTS.md`, `skills/pre-pr-readiness/SKILL.md`, `tests/test-command-hooks.sh`, `tests/test-sidecar-daemon.sh`, `tests/test-utilities.sh`, `tests/test-stamp-and-common.sh`, `tests/test-rules-and-agents.sh`
 
 ---
 

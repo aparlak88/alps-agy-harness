@@ -568,7 +568,10 @@ test_context7_merge_and_workspace_flag_positions_and_clear_pr_audit() {
 }
 
 test_verify_pr_stamps_missing_and_fail_verdicts() {
+  [ -x "$COMMON_SH" ] || { echo "common.sh missing or not executable" >&2; return 1; }
   [ -x "$STAMP_GATE" ] || { echo "stamp-gate.sh missing or not executable" >&2; return 1; }
+  # shellcheck source=/dev/null
+  source "$COMMON_SH"
 
   local repo
   repo=$(make_temp_repo)
@@ -606,6 +609,52 @@ test_verify_pr_stamps_missing_and_fail_verdicts() {
 
   # Both PASS -> pass
   "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
+  "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+
+  # TDD-C1: Forged security-pass.json variations MUST all be rejected by verify-pr-stamps
+  local state_dir forged_err
+  state_dir=$(harness_state_dir "$repo")
+  local valid_sec valid_code_sha
+  valid_sec=$(cat "$state_dir/security-pass.json")
+  valid_code_sha=$("$STAMP_GATE" tree-sha --workspace "$repo")
+
+  # (a) PASS with criticalCount: 1
+  jq -c '.criticalCount = 1' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+    echo "verify-pr-stamps must reject forged PASS with criticalCount=1" >&2; return 1
+  fi
+  assert_contains "$forged_err" "non-zero criticalCount or importantCount" "Expected count error for forged criticalCount=1"
+
+  # (b) PASS with boolean importantCount: true
+  jq -c '.importantCount = true' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+    echo "verify-pr-stamps must reject forged PASS with boolean importantCount" >&2; return 1
+  fi
+  assert_contains "$forged_err" "non-zero criticalCount or importantCount" "Expected count error for boolean importantCount"
+
+  # (c) PASS with string criticalCount: "0"
+  jq -c '.criticalCount = "0"' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+    echo "verify-pr-stamps must reject forged PASS with string criticalCount" >&2; return 1
+  fi
+  assert_contains "$forged_err" "non-zero criticalCount or importantCount" "Expected count error for string criticalCount"
+
+  # (d) Legacy stamp containing only codeTreeSha without securityTreeSha
+  jq -c --arg csha "$valid_code_sha" 'del(.securityTreeSha) | .codeTreeSha = $csha' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+    echo "verify-pr-stamps must reject legacy security-pass.json lacking securityTreeSha" >&2; return 1
+  fi
+  assert_contains "$forged_err" "security-pass.json securityTreeSha" "Expected securityTreeSha mismatch for legacy stamp"
+
+  # (e) Wrong securityTreeSha even with matching codeTreeSha
+  jq -c --arg csha "$valid_code_sha" '.securityTreeSha = "0000000000000000000000000000000000000000" | .codeTreeSha = $csha' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+    echo "verify-pr-stamps must reject mismatched securityTreeSha" >&2; return 1
+  fi
+  assert_contains "$forged_err" "security-pass.json securityTreeSha" "Expected securityTreeSha mismatch error"
+
+  # Restore valid stamp -> verify passes again
+  printf '%s\n' "$valid_sec" > "$state_dir/security-pass.json"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 }
 
@@ -2137,6 +2186,13 @@ test_security_tree_sha_ignores_tests_and_docs_but_invalidates_on_runtime_surface
   local py_unborn
   py_unborn=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.compute_security_tree_sha(Path(sys.argv[2])))' "$REPO_ROOT/scripts/lib" "$repo")
   assert_eq "UNBORN" "$py_unborn" "Unborn repo must return UNBORN from compute_security_tree_sha"
+  local unborn_pass_err
+  if unborn_pass_err=$("$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo" 2>&1); then
+    echo "security --verdict PASS on UNBORN repo must fail" >&2
+    return 1
+  fi
+  assert_contains "$unborn_pass_err" "UNBORN" "UNBORN security PASS error should mention UNBORN"
+  [ ! -f "$(harness_state_dir "$repo")/security-pass.json" ] || { echo "UNBORN PASS rejection must not write security-pass.json" >&2; return 1; }
 
   # 2. Seed main and create feature branch with runtime/enforcement surfaces
   cat <<'EOF' > "$repo/README.md"
@@ -2228,6 +2284,58 @@ EOF
     "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
     sec_sha_initial=$("$STAMP_GATE" security-tree-sha --workspace "$repo")
   done
+
+  # 5. Near-miss paths (NOT excluded!) + non-ASCII UTF-8 paths under core.quotePath=false must alter securityTreeSha & preserve sh/py parity
+  mkdir -p "$repo/docs" "$repo/tests-utils" "$repo/sub/tests"
+  echo '# Guide' > "$repo/docs/guide.md"
+  echo 'echo helper' > "$repo/tests-utils/helper.sh"
+  echo 'echo nested test' > "$repo/sub/tests/unit.sh"
+  echo '# Nested README' > "$repo/sub/README.md"
+  echo 'export const v = 2;' > "$repo/src/app.ts"
+  echo 'export const tr = 1;' > "$repo/src/modül.ts"
+  git -C "$repo" config core.quotePath false
+  local nm_file
+  for nm_file in "docs/guide.md" "tests-utils/helper.sh" "sub/tests/unit.sh" "sub/README.md" "src/app.ts" "src/modül.ts"; do
+    git -C "$repo" add "$nm_file"
+    git -C "$repo" commit -m "chore: touch near-miss $nm_file" --quiet
+    local cur_sec_sh cur_sec_py cur_code_sh cur_code_py
+    cur_sec_sh=$(harness_security_tree_sha "$repo")
+    cur_code_sh=$(harness_code_tree_sha "$repo")
+    cur_sec_py=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.compute_security_tree_sha(Path(sys.argv[2])))' "$REPO_ROOT/scripts/lib" "$repo")
+    cur_code_py=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.compute_code_tree_sha(Path(sys.argv[2])))' "$REPO_ROOT/scripts/lib" "$repo")
+    assert_eq "$cur_sec_py" "$cur_sec_sh" "Bash/Python securityTreeSha parity mismatch on $nm_file"
+    assert_eq "$cur_code_py" "$cur_code_sh" "Bash/Python codeTreeSha parity mismatch on $nm_file"
+    if [ "$cur_sec_py" = "$sec_sha_initial" ]; then
+      echo "Near-miss path $nm_file MUST change securityTreeSha" >&2
+      return 1
+    fi
+    "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
+    "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
+    if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
+      echo "verify-pr-stamps must fail after modifying near-miss $nm_file without re-stamping security" >&2
+      return 1
+    fi
+    "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+    "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+    sec_sha_initial="$cur_sec_py"
+  done
+
+  # Python normalization & unexpected CLI args coverage
+  python3 -B - "$REPO_ROOT/scripts/lib" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import harness_core
+assert harness_core._is_security_tree_excluded("./tests/x.sh") is True
+assert harness_core._is_security_tree_excluded("./src/x.ts") is False
+assert harness_core.HEX_OID_RE.fullmatch("a" * 64) is not None
+assert harness_core.HEX_OID_RE.fullmatch("a" * 40) is not None
+PY
+  if "$STAMP_GATE" security-tree-sha extra --workspace "$repo" >/dev/null 2>&1; then
+    echo "security-tree-sha must reject unexpected arguments" >&2; return 1
+  fi
+  if "$STAMP_GATE" security-scope extra --workspace "$repo" >/dev/null 2>&1; then
+    echo "security-scope must reject unexpected arguments" >&2; return 1
+  fi
 }
 
 test_security_incremental_audit_scope_and_rebase_fallback() {
@@ -2300,6 +2408,8 @@ test_security_incremental_audit_scope_and_rebase_fallback() {
 
   # 4. Stamp PASS on C2, then commit C3 (tests/t.sh only) -> incremental mode with stampFresh==true and empty changedSecurityFiles
   "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+  local c2_sec_sha
+  c2_sec_sha=$(jq -r '.securityTreeSha' "$state_dir/security-pass.json")
   echo 'echo test2' > "$repo/tests/t.sh"
   git -C "$repo" add tests/t.sh
   git -C "$repo" commit -m "test: c3" --quiet
@@ -2307,30 +2417,83 @@ test_security_incremental_audit_scope_and_rebase_fallback() {
   scope_doc_only=$("$STAMP_GATE" security-scope --workspace "$repo")
   assert_json_field "$scope_doc_only" ".mode" "incremental"
   assert_json_field "$scope_doc_only" ".stampFresh" "true"
+  assert_json_field "$scope_doc_only" ".recordedSecurityTreeSha" "$c2_sec_sha"
+  assert_json_field "$scope_doc_only" ".recordedMergeBaseOid" "$mb_oid"
   jq -e '.changedSecurityFiles == []' <<<"$scope_doc_only" >/dev/null || {
     echo "Test-only commit must have empty changedSecurityFiles: $scope_doc_only" >&2
     return 1
   }
 
-  # 5. --audited-head safety: PASS rejected on historical OID, FAIL allowed & bound to historical securityTreeSha
-  if "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --audited-head "$c1_oid" --workspace "$repo" >/dev/null 2>&1; then
-    echo "PASS with historical --audited-head != HEAD must fail" >&2
+  # 4b. Runtime commit after PASS -> incremental mode with stampFresh==false and changedSecurityFiles non-empty
+  echo 'echo v3' > "$repo/scripts/a.sh"
+  git -C "$repo" add scripts/a.sh
+  git -C "$repo" commit -m "feat: c4 runtime change" --quiet
+  local scope_runtime_stale
+  scope_runtime_stale=$("$STAMP_GATE" security-scope --workspace "$repo")
+  assert_json_field "$scope_runtime_stale" ".mode" "incremental"
+  assert_json_field "$scope_runtime_stale" ".stampFresh" "false"
+  jq -e '.changedSecurityFiles == ["scripts/a.sh"]' <<<"$scope_runtime_stale" >/dev/null || {
+    echo "Runtime commit must set stampFresh=false and list scripts/a.sh: $scope_runtime_stale" >&2
     return 1
+  }
+
+  # 5. --audited-head & stamp-gate validation: invalid/non-ancestor flags must fail and preserve existing stamp
+  local snap_before err_v
+  snap_before=$(cat "$state_dir/security-pass.json")
+  if err_v=$("$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --audited-head "$c1_oid" --workspace "$repo" 2>&1); then
+    echo "PASS with historical --audited-head != HEAD must fail" >&2; return 1
   fi
+  assert_contains "$err_v" "other than current HEAD" "Historical PASS error mismatch"
+
+  if "$STAMP_GATE" security --verdict FAIL --critical 1 --important 0 --audited-head >/dev/null 2>&1; then
+    echo "Missing --audited-head arg must fail" >&2; return 1
+  fi
+  if "$STAMP_GATE" security --verdict MAYBE --critical 0 --important 0 --workspace "$repo" >/dev/null 2>&1; then
+    echo "Invalid verdict MAYBE must fail" >&2; return 1
+  fi
+  if "$STAMP_GATE" security --verdict FAIL --critical -1 --important 0 --workspace "$repo" >/dev/null 2>&1; then
+    echo "Negative critical count must fail" >&2; return 1
+  fi
+  if err_v=$("$STAMP_GATE" security --verdict FAIL --critical 1 --important 0 --audited-head "-bad" --workspace "$repo" 2>&1); then
+    echo "Flag-like --audited-head must fail" >&2; return 1
+  fi
+  assert_contains "$err_v" "valid commit OID"
+  if err_v=$("$STAMP_GATE" security --verdict FAIL --critical 1 --important 0 --audited-head "nonexistent-ref-xyz" --workspace "$repo" 2>&1); then
+    echo "Unresolvable --audited-head must fail" >&2; return 1
+  fi
+  assert_contains "$err_v" "does not resolve to a commit"
+
+  git -C "$repo" checkout -b "feat/side-branch" "$c1_oid" --quiet
+  echo "side" > "$repo/scripts/side.sh"
+  git -C "$repo" add scripts/side.sh
+  git -C "$repo" commit -m "feat: side branch" --quiet
+  local side_oid
+  side_oid=$(git -C "$repo" rev-parse HEAD)
+  git -C "$repo" checkout "feat/inc-sec" --quiet
+  if err_v=$("$STAMP_GATE" security --verdict FAIL --critical 1 --important 0 --audited-head "$side_oid" --workspace "$repo" 2>&1); then
+    echo "Non-ancestor --audited-head must fail" >&2; return 1
+  fi
+  assert_contains "$err_v" "must be an ancestor of current HEAD"
+  assert_eq "$snap_before" "$(cat "$state_dir/security-pass.json")" "Failed --audited-head calls must not alter existing security-pass.json"
+
   "$STAMP_GATE" security --verdict FAIL --critical 1 --important 0 --audited-head "$c1_oid" --workspace "$repo"
   assert_json_field "$state_dir/security-pass.json" ".auditedHeadOid" "$c1_oid"
   local c1_sec_sha
   c1_sec_sha=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.compute_security_tree_sha(Path(sys.argv[2]), sys.argv[3]))' "$REPO_ROOT/scripts/lib" "$repo" "$c1_oid")
   assert_json_field "$state_dir/security-pass.json" ".securityTreeSha" "$c1_sec_sha" "Historical --audited-head FAIL must bind securityTreeSha of that commit"
 
-  # 6. Non-ancestor (amend/rebase) fallback -> full mode (non_ancestor_head)
+  # 6. Non-ancestor (amend/rebase) fallback -> full mode (non_ancestor_head) and stampFresh==false
   "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
-  git -C "$repo" commit --amend -m "test: c3 amended" --quiet
+  git -C "$repo" commit --amend -m "feat: c4 amended" --quiet
   local scope_rebased
   scope_rebased=$("$STAMP_GATE" security-scope --workspace "$repo")
   assert_json_field "$scope_rebased" ".mode" "full" "Amended/rebased history must fall back to full mode"
   assert_json_field "$scope_rebased" ".reason" "non_ancestor_head"
   assert_json_field "$scope_rebased" ".diffRange" "origin/main..HEAD"
+  assert_json_field "$scope_rebased" ".stampFresh" "false" "Rebased history must set stampFresh=false even when tree matches"
+  jq -e '(.changedFiles | index("scripts/a.sh") != null) and (.changedFiles | index("tests/t.sh") != null) and (.changedSecurityFiles == ["scripts/a.sh"])' <<<"$scope_rebased" >/dev/null || {
+    echo "Full-mode changedFiles mismatch after rebase: $scope_rebased" >&2; return 1
+  }
 
   # 7. Merge-base change fallback -> advance origin/main & merge it while keeping auditedHeadOid as ancestor
   "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
@@ -2348,14 +2511,66 @@ test_security_incremental_audit_scope_and_rebase_fallback() {
   assert_json_field "$scope_mb_changed" ".mode" "full" "Changed merge-base must fall back to full mode"
   assert_json_field "$scope_mb_changed" ".reason" "merge_base_changed"
   assert_json_field "$scope_mb_changed" ".diffRange" "origin/main..HEAD"
+  assert_json_field "$scope_mb_changed" ".stampFresh" "false"
 
-  # 8. Option-injection tampering in security-pass.json safely falls back to full initial_audit
-  jq -c '.auditedHeadOid = "--output=/tmp/evil"' "$state_dir/security-pass.json" > "$state_dir/security-pass.json.tmp"
+  # 8. Baseline securityTreeSha mismatch, tamper variants, unborn_or_missing_base, merge_base_unavailable, and diff failure fail-closed
+  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+  jq -c '.securityTreeSha = ("1" * 40)' "$state_dir/security-pass.json" > "$state_dir/security-pass.json.tmp"
   mv "$state_dir/security-pass.json.tmp" "$state_dir/security-pass.json"
-  local scope_tamper
-  scope_tamper=$("$STAMP_GATE" security-scope --workspace "$repo")
-  assert_json_field "$scope_tamper" ".mode" "full" "Invalid/flag-like auditedHeadOid must safely fall back to full mode"
-  assert_json_field "$scope_tamper" ".reason" "initial_audit"
+  local scope_bt_mismatch
+  scope_bt_mismatch=$("$STAMP_GATE" security-scope --workspace "$repo")
+  assert_json_field "$scope_bt_mismatch" ".mode" "full"
+  assert_json_field "$scope_bt_mismatch" ".reason" "baseline_tree_mismatch"
+
+  jq -c '.mergeBaseOid = "bad" | .criticalCount = "0" | .importantCount = true' "$state_dir/security-pass.json" > "$state_dir/security-pass.json.tmp"
+  mv "$state_dir/security-pass.json.tmp" "$state_dir/security-pass.json"
+  local scope_tamper_mb
+  scope_tamper_mb=$("$STAMP_GATE" security-scope --workspace "$repo")
+  assert_json_field "$scope_tamper_mb" ".mode" "full"
+  assert_json_field "$scope_tamper_mb" ".reason" "initial_audit"
+  jq -e '.priorCriticalCount == null and .priorImportantCount == null' <<<"$scope_tamper_mb" >/dev/null || {
+    echo "Non-int tampered counts must normalize to null: $scope_tamper_mb" >&2; return 1
+  }
+
+  # Inject git diff failure -> security-scope must fail closed with exit 1 & diffError==true
+  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+  local diff_shim="$parent_dir/diff-fail-bin" real_git_bin
+  real_git_bin=$(command -v git)
+  mkdir -p "$diff_shim"
+  cat <<EOF > "$diff_shim/git"
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "diff" ]; then
+    echo "injected diff failure" >&2
+    exit 1
+  fi
+done
+exec "$real_git_bin" "\$@"
+EOF
+  chmod +x "$diff_shim/git"
+  local scope_diff_err="" diff_rc=0
+  scope_diff_err=$(PATH="$diff_shim:$PATH" "$STAMP_GATE" security-scope --workspace "$repo" 2>/dev/null) || diff_rc=$?
+  [ "$diff_rc" -ne 0 ] || { echo "security-scope must exit non-zero on git diff failure" >&2; return 1; }
+  assert_json_field "$scope_diff_err" ".diffError" "true"
+  assert_json_field "$scope_diff_err" ".mode" "full"
+  assert_json_field "$scope_diff_err" ".reason" "diff_failed"
+
+  # unborn_or_missing_base (repo without main/master) & merge_base_unavailable (orphan branch alongside main)
+  local nobase_repo orphan_repo
+  nobase_repo=$(make_temp_repo)
+  echo "x" > "$nobase_repo/x.txt"
+  git -C "$nobase_repo" checkout -b "feat/only" --quiet
+  git -C "$nobase_repo" add x.txt && git -C "$nobase_repo" commit -m "init" --quiet
+  assert_json_field "$("$STAMP_GATE" security-scope --workspace "$nobase_repo")" ".reason" "unborn_or_missing_base"
+
+  orphan_repo=$(make_temp_repo)
+  echo "m" > "$orphan_repo/m.txt"
+  git -C "$orphan_repo" add m.txt && git -C "$orphan_repo" commit -m "main" --quiet
+  git -C "$orphan_repo" checkout --orphan "feat/orphan" --quiet
+  git -C "$orphan_repo" rm -rf . --quiet || true
+  echo "o" > "$orphan_repo/o.txt"
+  git -C "$orphan_repo" add o.txt && git -C "$orphan_repo" commit -m "orphan" --quiet
+  assert_json_field "$("$STAMP_GATE" security-scope --workspace "$orphan_repo")" ".reason" "merge_base_unavailable"
 }
 
 run_tests "$@"
