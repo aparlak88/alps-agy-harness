@@ -1543,6 +1543,10 @@ def _tokenize_raw_segments_with_heredocs(cmd_line: str) -> tuple[list[tuple[str,
                 current.append(c)
                 i += 1
                 continue
+            if at_token_start and c == "!" and re.match(r"^!+\(\(", cmd_line[i:]):
+                current.append("!")
+                i += 1
+                continue
             if at_token_start and c == "(" and i + 1 < n and cmd_line[i + 1] == "(":
                 end_pos, ok = _skip_cmd_sub_span(cmd_line, i, is_arith_cmd=True)
                 if ok:
@@ -3950,7 +3954,8 @@ def _inspect_url_file(
         if "api.github.com" in low or "github.com" in low:
             return True, False
         for word in re.split(r"""[\s"']+""", text):
-            if word and _has_github_api_host(word):
+            cleaned_word = re.sub(r"^-*(?:url|expand[-_]?url)\s*[:=]\s*", "", word, flags=re.IGNORECASE)
+            if word and (_has_github_api_host(word) or (cleaned_word and _has_github_api_host(cleaned_word))):
                 return True, False
         if is_curl_cfg:
             next_seen = seen_set | {cand_real}
@@ -3964,7 +3969,7 @@ def _inspect_url_file(
                 norm_wkey = dir_key.replace("-", "").replace("_", "")
                 if dir_key == "variable" or dir_key.startswith("expand-") or (norm_wkey.startswith("expand") and norm_wkey != "expand"):
                     return False, True
-                curl_bool_short = frozenset("sSfLkviIgGN012346qnjJOpRBZ#")
+                curl_other_val_short = frozenset("AbcCDeEHmoPQrtUuwxyYz")
                 if raw_key.startswith("-") and not raw_key.startswith("--") and len(raw_key) >= 2:
                     for pos, sc in enumerate(raw_key[1:]):
                         rem = raw_key[1 + pos + 1 :]
@@ -4008,7 +4013,7 @@ def _inspect_url_file(
                             if sub_gh or sub_uninsp:
                                 return sub_gh, sub_uninsp
                             break
-                        elif sc not in curl_bool_short:
+                        elif sc in curl_other_val_short:
                             break
                 if cfg_state is not None and not (raw_key.startswith("-") and not raw_key.startswith("--") and len(raw_key) >= 2):
                     if norm_wkey in (
@@ -5425,7 +5430,7 @@ def _expand_shell_c_segments(
         if (
             "$((" in raw_seg
             or re.sub(
-                r"^(?:!\s*|\{\s*|(?:if|elif|while|until|then|else|do|for)\b\s*)+",
+                r"^(?:!+\s*|\{\s*|time(?:\s+(?:-[a-zA-Z]+|--))*\s*|(?:if|elif|while|until|then|else|do|for)\b\s*)+",
                 "",
                 _strip_unquoted_redirections(raw_seg).lstrip(),
             ).startswith("((")
@@ -5468,7 +5473,11 @@ def _expand_shell_c_segments(
 
         if parent_shell in ("sh", "dash", "ash"):
             core_sh = _strip_unquoted_redirections(raw_seg).strip()
-            core_sh = re.sub(r"^(?:!\s*|\{\s*|(?:if|elif|while|until|then|else|do)\b\s*)+", "", core_sh).strip()
+            core_sh = re.sub(
+                r"^(?:!+\s*|\{\s*|time(?:\s+(?:-[a-zA-Z]+|--))*\s*|(?:if|elif|while|until|then|else|do)\b\s*)+",
+                "",
+                core_sh,
+            ).strip()
             if core_sh.startswith("((") and core_sh.endswith("))"):
                 for seg_cwd in cwds:
                     sub_segs, sub_deny = _expand_shell_c_segments(

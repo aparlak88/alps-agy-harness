@@ -2374,6 +2374,10 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
   printf -- '-sd '\''{}'\''\n' > "$cfg_dir/cluster-d.cfg"
   printf -- '-sX POST\n' > "$cfg_dir/cluster-x.cfg"
   printf -- '-sK %s/nested-inner.cfg\n' "$cfg_dir" > "$cfg_dir/cluster-k.cfg"
+  printf -- '-ad '\''{}'\''\n' > "$cfg_dir/cluster-ad.cfg"
+  printf -- '-lX POST\n' > "$cfg_dir/cluster-lx.cfg"
+  printf -- '-aK %s/nested-inner.cfg\n' "$cfg_dir" > "$cfg_dir/cluster-ak.cfg"
+  printf 'url=api.github.c{o,o}m/repos/o/r/pulls\n' > "$cfg_dir/nospace-glob.cfg"
   mkfifo "$cfg_dir/fifo.cfg"
 
   local out
@@ -2874,7 +2878,15 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "bash //proc/self/fd/0:::stdin/fd" \
     'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; ! ((s))'\'':::arithmetic evaluation' \
     'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; { ((s)); }'\'':::arithmetic evaluation' \
-    'bash -c '\''x=0; s='\''"'\''a[$(id)]'\''"'\''; echo "${@:$x:1}"'\'':::arithmetic evaluation'
+    'bash -c '\''x=0; s='\''"'\''a[$(id)]'\''"'\''; echo "${@:$x:1}"'\'':::arithmetic evaluation' \
+    "curl -K $cfg_dir/cluster-ad.cfg https://api.github.com/repos/o/r/pulls:::Blocked 'curl' write request" \
+    "curl -K $cfg_dir/cluster-lx.cfg https://api.github.com/repos/o/r/pulls:::Blocked 'curl' write request" \
+    "curl -K $cfg_dir/cluster-ak.cfg -X POST:::Blocked 'curl' config file" \
+    "curl -K $cfg_dir/nospace-glob.cfg -X POST:::Blocked 'curl' config file" \
+    'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; !((s))'\'':::arithmetic evaluation' \
+    'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; time ((s))'\'':::arithmetic evaluation' \
+    'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; time -p ((s))'\'':::arithmetic evaluation' \
+    "dash -c '!((gh pr create --fill))':::PR creation blocked"
   do
     deny_cmd="${entry%:::*}"
     expected_reason="${entry##*:::}"
