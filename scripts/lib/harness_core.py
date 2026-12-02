@@ -1455,6 +1455,11 @@ def _advance_shell_expansion(s: str, i: int, in_double: bool) -> Optional[tuple[
     return None
 
 
+_ARITH_PREFIX_STRIP_RE = re.compile(
+    r"^(?:!+\s*|\{\s*|time\b(?:\s+(?:-[a-zA-Z]+|--))*\s*|coproc\b(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*|repeat\b\s+\S+\s*|(?:if|elif|while|until|then|else|do|for)\b\s*)+"
+)
+
+
 def _tokenize_raw_segments_with_heredocs(cmd_line: str) -> tuple[list[tuple[str, str]], list[tuple[int, str]], bool]:
     """Split a shell command into ``(segment_text, delimiter)`` pairs, seg-indexed unquoted heredoc bodies, and error flag."""
     if not cmd_line:
@@ -1543,17 +1548,15 @@ def _tokenize_raw_segments_with_heredocs(cmd_line: str) -> tuple[list[tuple[str,
                 current.append(c)
                 i += 1
                 continue
-            if at_token_start and c == "!" and re.match(r"^!+\(\(", cmd_line[i:]):
-                current.append("!")
-                i += 1
-                continue
-            if at_token_start and c == "(" and i + 1 < n and cmd_line[i + 1] == "(":
-                end_pos, ok = _skip_cmd_sub_span(cmd_line, i, is_arith_cmd=True)
-                if ok:
-                    current.append(cmd_line[i:end_pos])
-                    at_token_start = False
-                    i = end_pos
-                    continue
+            if c == "(" and i + 1 < n and cmd_line[i + 1] == "(":
+                cur_pref = _strip_unquoted_redirections("".join(current)).strip()
+                if at_token_start or not cur_pref or _ARITH_PREFIX_STRIP_RE.sub("", cur_pref) == "":
+                    end_pos, ok = _skip_cmd_sub_span(cmd_line, i, is_arith_cmd=True)
+                    if ok:
+                        current.append(cmd_line[i:end_pos])
+                        at_token_start = False
+                        i = end_pos
+                        continue
             if c == "<":
                 lt_count, after_lt = _count_redirect_lt(cmd_line, i)
                 if lt_count >= 3:
@@ -1738,6 +1741,7 @@ def _strip_unquoted_redirections(raw_seg: str) -> str:
                 t_double = False
                 t_ansi_c = False
                 t_escape = False
+                t_paren_depth = 0
                 while j < n:
                     tc = raw_seg[j]
                     if t_escape:
@@ -1778,7 +1782,13 @@ def _strip_unquoted_redirections(raw_seg: str) -> str:
                             j = t_exp[0]
                             continue
                     if not t_single and not t_double:
-                        if tc in (" ", "\t", "\r", "\n", "<", ">"):
+                        if tc == "(":
+                            t_paren_depth += 1
+                        elif tc == ")":
+                            if t_paren_depth == 0:
+                                break
+                            t_paren_depth -= 1
+                        elif t_paren_depth == 0 and tc in (" ", "\t", "\r", "\n", "<", ">", ";", "|", "&"):
                             break
                     j += 1
                 if out and out[-1] not in (" ", "\t", "\r", "\n"):
@@ -3950,13 +3960,19 @@ def _inspect_url_file(
             os.close(fd)
 
         found_readable = True
-        low = text.lower()
-        if "api.github.com" in low or "github.com" in low:
-            return True, False
-        for word in re.split(r"""[\s"']+""", text):
-            cleaned_word = re.sub(r"^-*(?:url|expand[-_]?url)\s*[:=]\s*", "", word, flags=re.IGNORECASE)
-            if word and (_has_github_api_host(word) or (cleaned_word and _has_github_api_host(cleaned_word))):
+        unescaped_text = re.sub(
+            r'"((?:[^"\\]|\\.)*)"',
+            lambda m: re.sub(r"\\(.)", r"\1", m.group(1)),
+            text,
+        )
+        for scan_text in (text, unescaped_text):
+            low = scan_text.lower()
+            if "api.github.com" in low or "github.com" in low:
                 return True, False
+            for word in re.split(r"""[\s"']+""", scan_text):
+                cleaned_word = re.sub(r"^-*(?:url|expand[-_]?url)\s*[:=]\s*", "", word, flags=re.IGNORECASE)
+                if word and (_has_github_api_host(word) or (cleaned_word and _has_github_api_host(cleaned_word))):
+                    return True, False
         if is_curl_cfg:
             next_seen = seen_set | {cand_real}
             for line in text.splitlines():
@@ -5429,12 +5445,8 @@ def _expand_shell_c_segments(
             saw_sq_cmd_sub = True
         if (
             "$((" in raw_seg
-            or re.sub(
-                r"^(?:!+\s*|\{\s*|time(?:\s+(?:-[a-zA-Z]+|--))*\s*|(?:if|elif|while|until|then|else|do|for)\b\s*)+",
-                "",
-                _strip_unquoted_redirections(raw_seg).lstrip(),
-            ).startswith("((")
-            or re.search(r"(?:^|[\s;|&(])(?:for|if|elif|while|until)\s+\(\(", raw_seg)
+            or _ARITH_PREFIX_STRIP_RE.sub("", _strip_unquoted_redirections(raw_seg).lstrip()).startswith("((")
+            or re.search(r"(?:^|[\s;|&({!])(?:for|if|elif|while|until|then|else|do|time|coproc)\b[^{;\n]*\(\(", raw_seg)
             or re.search(r"\[\[[^\]]+\s-(?:eq|ne|lt|le|gt|ge)\s", raw_seg)
             or re.search(r"\$\{[A-Za-z_][A-Za-z_0-9]*\[[^\]]+\]", raw_seg)
             or re.search(r"\$\{(?:[A-Za-z_][A-Za-z_0-9]*|[@*]|[0-9]+):(?![-=+?])[^}]+\}", raw_seg)
@@ -5473,11 +5485,7 @@ def _expand_shell_c_segments(
 
         if parent_shell in ("sh", "dash", "ash"):
             core_sh = _strip_unquoted_redirections(raw_seg).strip()
-            core_sh = re.sub(
-                r"^(?:!+\s*|\{\s*|time(?:\s+(?:-[a-zA-Z]+|--))*\s*|(?:if|elif|while|until|then|else|do)\b\s*)+",
-                "",
-                core_sh,
-            ).strip()
+            core_sh = _ARITH_PREFIX_STRIP_RE.sub("", core_sh).strip()
             if core_sh.startswith("((") and core_sh.endswith("))"):
                 for seg_cwd in cwds:
                     sub_segs, sub_deny = _expand_shell_c_segments(

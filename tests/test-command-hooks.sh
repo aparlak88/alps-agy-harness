@@ -2378,6 +2378,8 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
   printf -- '-lX POST\n' > "$cfg_dir/cluster-lx.cfg"
   printf -- '-aK %s/nested-inner.cfg\n' "$cfg_dir" > "$cfg_dir/cluster-ak.cfg"
   printf 'url=api.github.c{o,o}m/repos/o/r/pulls\n' > "$cfg_dir/nospace-glob.cfg"
+  printf 'url="https://api.g\\ithub.com/repos/o/r/pulls"\n' > "$cfg_dir/bslash-url.cfg"
+  printf 'url="api.github.c\\{o,o\\}m/repos/o/r/pulls"\n' > "$cfg_dir/bslash-glob.cfg"
   mkfifo "$cfg_dir/fifo.cfg"
 
   local out
@@ -2886,7 +2888,16 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; !((s))'\'':::arithmetic evaluation' \
     'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; time ((s))'\'':::arithmetic evaluation' \
     'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; time -p ((s))'\'':::arithmetic evaluation' \
-    "dash -c '!((gh pr create --fill))':::PR creation blocked"
+    "dash -c '!((gh pr create --fill))':::PR creation blocked" \
+    'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; if((s)); then :; fi'\'':::arithmetic evaluation' \
+    'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; {((s));}'\'':::arithmetic evaluation' \
+    'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; time -p((s))'\'':::arithmetic evaluation' \
+    'bash -c '\''s='\''"'\''a[$(id)]'\''"'\''; coproc ((s))'\'':::arithmetic evaluation' \
+    "dash -c '((gh pr create --fill 2>&1))':::PR creation blocked" \
+    "dash -c '!((gh pr create --fill 2>&1))':::PR creation blocked" \
+    "sh -c '((gh pr create --fill >/dev/null))':::PR creation blocked" \
+    "curl -K $cfg_dir/bslash-url.cfg -X POST:::Blocked 'curl' config file" \
+    "curl -K $cfg_dir/bslash-glob.cfg -X POST:::Blocked 'curl' config file"
   do
     deny_cmd="${entry%:::*}"
     expected_reason="${entry##*:::}"
