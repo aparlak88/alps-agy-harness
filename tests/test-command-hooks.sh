@@ -2264,8 +2264,11 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
   printf 'url = "https://api.github.com/repos/o/r/pulls"\nrequest = POST\n' > "$cfg_dir/evil.cfg"
   printf 'url = "https://api.github.c[o-o]m/repos/o/r/pulls"\nrequest = POST\n' > "$cfg_dir/glob.cfg"
   printf 'url = "https://example.com/ok"\n' > "$cfg_dir/benign.cfg"
+  printf 'url = "https://api.github.com/repos/o/r/pulls"\n' > "$cfg_dir/nested-inner.cfg"
+  printf 'config = "%s/nested-inner.cfg"\n' "$cfg_dir" > "$cfg_dir/nested-outer.cfg"
   printf 'https://api.github.com/repos/o/r/merges\n' > "$cfg_dir/urls-evil.txt"
   printf 'https://example.com/ok\n' > "$cfg_dir/urls-benign.txt"
+  mkfifo "$cfg_dir/fifo.cfg"
 
   local out
   # 1. Shell -c wrapper, recursion boundary, flags, & bypass vectors with explicit reason checks
@@ -2420,14 +2423,24 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "gh api --input payload.json repos/o/r/merges:::Blocked 'gh api'" \
     "gh api -X POST -- repos/o/r/pulls:::Blocked 'gh api'" \
     "gh api graphql -f query='mutation { createPullRequest(input:{}) { clientMutationId } }':::Blocked 'gh api graphql'" \
+    "gh api graphql/ -f query='mutation { createPullRequest(input:{}) { clientMutationId } }':::Blocked 'gh api graphql'" \
+    "gh api repos/o/r/%70ulls -X POST -f head=feat/x -f base=main:::Blocked 'gh api'" \
+    "gh api repos/o/r/issues/../pulls -X POST -f head=feat/x -f base=main:::Blocked 'gh api'" \
     "gh api graphql -F query=@mut.graphql:::Blocked 'gh api graphql'" \
     "gh api graphql --field query=@mut.graphql:::Blocked 'gh api graphql'" \
     "gh api graphql --field=query=@mut.graphql:::Blocked 'gh api graphql'" \
     "curl -X POST https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
     "curl -X POST 'https://{api}.github.com/repos/o/r/pulls':::Blocked 'curl'" \
     "curl -X POST 'https://api.github.c[o-o]m/repos/o/r/pulls':::Blocked 'curl'" \
+    "curl -A -XGET -d '{\"a\":1}' https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl -X POST -- -XGET https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
+    "curl -A -g -X POST 'https://{api}.github.com/repos/o/r/pulls':::Blocked 'curl'" \
     "curl -K $cfg_dir/evil.cfg:::Blocked 'curl' config file" \
     "curl -K $cfg_dir/glob.cfg:::Blocked 'curl' config file" \
+    "curl -K $cfg_dir/nested-outer.cfg:::Blocked 'curl' config file" \
+    "printf 'url=https://api.github.com/repos/o/r/pulls\n' > $cfg_dir/benign.cfg && curl -K $cfg_dir/benign.cfg:::Blocked uninspectable 'curl --config'" \
+    "curl -K $cfg_dir/fifo.cfg:::Blocked uninspectable 'curl --config'" \
+    "curl -K /dev/zero:::Blocked uninspectable 'curl --config'" \
     "cd $cfg_dir && curl -K evil.cfg:::Blocked 'curl' config file" \
     "curl -K $cfg_dir/missing.cfg:::Blocked uninspectable 'curl --config'" \
     "curl -K - < $cfg_dir/evil.cfg:::Blocked uninspectable 'curl --config'" \
@@ -2439,9 +2452,29 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "curl --request=POST https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
     "curl -T body.json https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
     'curl -d '\''{"head":"feat/x"}'\'' https://API.GitHub.com/repos/o/r/pulls:::Blocked '\''curl'\''' \
+    "wget --post-data='{}' -U --method=GET https://api.github.com/repos/o/r/merges:::Blocked 'wget'" \
     "wget --post-data='{}' -i $cfg_dir/urls-evil.txt:::Blocked 'wget' input file" \
     "wget --post-data='{}' -i $cfg_dir/missing-urls.txt:::Blocked uninspectable 'wget --input-file'" \
-    "wget --post-data='{}' https://api.github.com/repos/o/r/merges:::Blocked 'wget'"
+    "wget --post-data='{}' https://api.github.com/repos/o/r/merges:::Blocked 'wget'" \
+    $'/bin/s[h] -c \'gh pr create --fill\':::glob or brace expansion' \
+    "/usr/bin/g[i]t push origin HEAD:main:::glob or brace expansion" \
+    "{g..g}h pr create --fill:::glob or brace expansion" \
+    "{e..e}val 'gh pr create --fill':::glob or brace expansion" \
+    "zsh -oerrexit -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "zsh +oerrexit -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "fish -d 0 -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "echo main | xargs --replace git push origin {}:::Blocked 'xargs'" \
+    $'export GIT_CONFIG_PARAMETERS+="\'core.hooksPath=/tmp/empty\'"; git commit -m x:::GIT_CONFIG' \
+    "GIT_CONFIG_GLOBAL+=/tmp/evil git status:::GIT_CONFIG" \
+    "git config --rename-section foo core:::Blocked 'git config rename-section'" \
+    "git config rename-section x alias:::Blocked 'git config rename-section'" \
+    "git config rename-section x includeIf.gitdir:/tmp/:::Blocked 'git config rename-section'" \
+    "git -c core.fsmonitor='gh pr create --fill' status:::Blocked 'git -c core.fsmonitor'" \
+    "git -c diff.external='sh -c \"gh pr create --fill\"' diff HEAD~1 HEAD:::Blocked 'git -c diff.external'" \
+    "git -c core.sshCommand='gh pr create --fill' fetch:::Blocked 'git -c core.sshcommand'" \
+    "git -c filter.x.clean='gh pr create --fill' status:::Blocked 'git -c filter.x.clean'" \
+    $'cat <<EOF\n\' $(gh pr create --fill) \'\nEOF:::PR creation blocked|||Pull requests are required' \
+    $'cat <<EOF\n\' $(gh pr create --fill) \'\n:::Blocked unterminated unquoted heredoc'
   do
     deny_cmd="${entry%%:::*}"
     expected_reason="${entry#*:::}"
@@ -2488,7 +2521,11 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "curl -K $cfg_dir/benign.cfg" \
     "cd $cfg_dir && curl -K benign.cfg" \
     "curl -g -X POST 'https://api.github.c[o-o]m/repos/o/r/pulls'" \
+    "curl -G -d 'q=test' https://api.github.com/search/code" \
     "wget --post-data='{}' -i $cfg_dir/urls-benign.txt" \
+    "zsh -onoclobber -c 'echo ok'" \
+    "{ echo ok; }" \
+    $'cat <<\'EOF\'\n\' $(gh pr create --fill) \'\nEOF' \
     "echo ok | xargs echo" \
     "echo ok | xargs -I{} ls" \
     "echo \$((1 + 2))" \
@@ -2966,6 +3003,34 @@ with tempfile.TemporaryDirectory() as tmp:
     hook1.write_text(f"#!/usr/bin/env bash\n{harness_core._build_reference_transaction_harness_block()}\n", encoding="utf-8")
     assert harness_core.ensure_reference_transaction_hook(r1) == "updated"
     assert "unset _HARNESS_REF_TX_BUFFERED _HARNESS_REF_TX_INPUT" in hook1.read_text(encoding="utf-8")
+
+    # Legacy chained hook upgrade: _HARNESS_REF_TX_BUFFERED=1 without unset/pid:$$ -> updated with unset + pid:$$
+    r_leg = make_repo("r_leg")
+    hleg = r_leg / ".git" / "hooks" / "reference-transaction"
+    hleg.write_text(
+        "#!/usr/bin/env bash\n"
+        f"{harness_core._REFERENCE_TRANSACTION_USER_CHAIN_MARKER}\n"
+        "_HARNESS_REF_TX_BUFFERED=1\n"
+        '_HARNESS_REF_TX_INPUT="$(cat)"\n'
+        "(\n:\n) <<< \"$_HARNESS_REF_TX_INPUT\"\n"
+        f"{harness_core._build_reference_transaction_harness_block()}\n",
+        encoding="utf-8",
+    )
+    os.chmod(hleg, 0o755)
+    assert harness_core.ensure_reference_transaction_hook(r_leg) == "updated"
+    leg_text = hleg.read_text(encoding="utf-8")
+    assert "unset _HARNESS_REF_TX_BUFFERED _HARNESS_REF_TX_INPUT" in leg_text
+    assert '_HARNESS_REF_TX_BUFFERED="pid:$$"' in leg_text
+    assert harness_core.ensure_reference_transaction_hook(r_leg) == "unchanged"
+
+    # Binary no-shebang file (Mach-O/ELF with NUL byte) must be preserved untouched
+    r_bin = make_repo("r_bin")
+    hbin = r_bin / ".git" / "hooks" / "reference-transaction"
+    bin_bytes = b"\x7fELF\x00\x01\x02binary"
+    hbin.write_bytes(bin_bytes)
+    os.chmod(hbin, 0o755)
+    assert harness_core.ensure_reference_transaction_hook(r_bin) == "user_hook_preserved"
+    assert hbin.read_bytes() == bin_bytes
 
     # 4. hook_path is a directory or hooks dir is a symlink -> user_hook_preserved
     r_dir = make_repo("r_dir")

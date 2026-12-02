@@ -22,6 +22,7 @@ import http.client
 import json
 import os
 import plistlib
+import posixpath
 import re
 import shlex
 import shutil
@@ -485,7 +486,15 @@ def ensure_reference_transaction_hook(workspace: Path) -> str:
         )
         return "installed"
 
-    existing = hook_path.read_text(encoding="utf-8", errors="replace")
+    raw_bytes = hook_path.read_bytes()
+    if b"\x00" in raw_bytes:
+        return "user_hook_preserved"
+    try:
+        existing = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        if not raw_bytes.lstrip().startswith(b"#!"):
+            return "user_hook_preserved"
+        existing = raw_bytes.decode("utf-8", errors="replace")
     start_idx = existing.find(REFERENCE_TRANSACTION_START_MARKER)
     end_pos = (
         existing.find(REFERENCE_TRANSACTION_END_MARKER, start_idx + len(REFERENCE_TRANSACTION_START_MARKER))
@@ -497,7 +506,8 @@ def ensure_reference_transaction_hook(workspace: Path) -> str:
         expected_prefix = "unset _HARNESS_REF_TX_BUFFERED _HARNESS_REF_TX_INPUT"
         is_chained = _REFERENCE_TRANSACTION_USER_CHAIN_MARKER in existing
         has_env_reset = expected_prefix in existing[:start_idx]
-        if existing[start_idx:end_idx] == block and (is_chained or has_env_reset):
+        has_pid_marker = (not is_chained) or ('_HARNESS_REF_TX_BUFFERED="pid:$$"' in existing[:start_idx])
+        if existing[start_idx:end_idx] == block and has_env_reset and has_pid_marker:
             try:
                 if not hook_path.is_symlink():
                     fd = os.open(str(hook_path), os.O_RDONLY | os.O_NOFOLLOW)
@@ -511,7 +521,18 @@ def ensure_reference_transaction_hook(workspace: Path) -> str:
                 pass
             return "unchanged"
         prefix = existing[:start_idx]
-        if not is_chained and not has_env_reset:
+        if is_chained:
+            prefix = re.sub(r'_HARNESS_REF_TX_BUFFERED=(?:1|"1"|\'1\')', '_HARNESS_REF_TX_BUFFERED="pid:$$"', prefix)
+            if expected_prefix not in prefix:
+                if '_HARNESS_REF_TX_BUFFERED="pid:$$"' in prefix:
+                    prefix = prefix.replace(
+                        '_HARNESS_REF_TX_BUFFERED="pid:$$"',
+                        f'{expected_prefix}\n_HARNESS_REF_TX_BUFFERED="pid:$$"',
+                        1,
+                    )
+                else:
+                    prefix = f"{prefix}{expected_prefix}\n"
+        elif not has_env_reset:
             if prefix.startswith("#!"):
                 nl = prefix.find("\n")
                 if nl >= 0:
@@ -762,13 +783,16 @@ def _strip_shell_line_continuations(cmd_line: str) -> str:
     return "".join(out)
 
 
-def _tokenize_raw_segments(cmd_line: str) -> list[tuple[str, str]]:
-    """Split a shell command into ``(segment_text, delimiter)`` pairs respecting quotes and comments."""
+def _tokenize_raw_segments_with_heredocs(cmd_line: str) -> tuple[list[tuple[str, str]], list[str], bool]:
+    """Split a shell command into ``(segment_text, delimiter)`` pairs while tracking unquoted heredoc bodies."""
     if not cmd_line:
-        return []
+        return [], [], False
     cmd_line = _strip_shell_line_continuations(cmd_line)
 
     segments: list[tuple[str, str]] = []
+    unquoted_heredoc_bodies: list[str] = []
+    unterminated_unquoted_heredoc = False
+    pending_heredocs: list[tuple[str, bool, bool]] = []
     current: list[str] = []
     in_single = False
     in_double = False
@@ -777,6 +801,34 @@ def _tokenize_raw_segments(cmd_line: str) -> list[tuple[str, str]]:
     at_token_start = True
     i = 0
     n = len(cmd_line)
+
+    def _consume_heredoc_bodies(start_pos: int) -> int:
+        nonlocal unterminated_unquoted_heredoc
+        pos = start_pos
+        for d_word, strip_tabs, d_quoted in pending_heredocs:
+            body_chunks: list[str] = []
+            closed = False
+            while pos < n:
+                nl = cmd_line.find("\n", pos)
+                if nl < 0:
+                    raw_line = cmd_line[pos:]
+                    pos = n
+                else:
+                    raw_line = cmd_line[pos:nl]
+                    pos = nl + 1
+                chk = raw_line.lstrip("\t") if strip_tabs else raw_line
+                if chk.rstrip("\r") == d_word:
+                    closed = True
+                    break
+                body_chunks.append(raw_line + ("\n" if nl >= 0 else ""))
+                if nl < 0:
+                    break
+            if not closed and not d_quoted:
+                unterminated_unquoted_heredoc = True
+            if not d_quoted and body_chunks:
+                unquoted_heredoc_bodies.append("".join(body_chunks))
+        pending_heredocs.clear()
+        return pos
 
     while i < n:
         c = cmd_line[i]
@@ -824,6 +876,60 @@ def _tokenize_raw_segments(cmd_line: str) -> list[tuple[str, str]]:
                 current.append(c)
                 i += 1
                 continue
+            if c == "<" and i + 1 < n and cmd_line[i + 1] == "<":
+                if i + 2 < n and cmd_line[i + 2] == "<":
+                    current.append("<<<")
+                    at_token_start = False
+                    i += 3
+                    continue
+                strip_tabs = i + 2 < n and cmd_line[i + 2] == "-"
+                op = "<<-" if strip_tabs else "<<"
+                current.append(op)
+                j = i + len(op)
+                while j < n and cmd_line[j] in (" ", "\t"):
+                    current.append(cmd_line[j])
+                    j += 1
+                d_chars: list[str] = []
+                d_quoted = False
+                d_single = False
+                d_double = False
+                d_esc = False
+                while j < n:
+                    dc = cmd_line[j]
+                    if d_esc:
+                        d_chars.append(dc)
+                        d_esc = False
+                        current.append(dc)
+                        j += 1
+                        continue
+                    if dc == "\\" and not d_single:
+                        d_quoted = True
+                        d_esc = True
+                        current.append(dc)
+                        j += 1
+                        continue
+                    if dc == "'" and not d_double:
+                        d_quoted = True
+                        d_single = not d_single
+                        current.append(dc)
+                        j += 1
+                        continue
+                    if dc == '"' and not d_single:
+                        d_quoted = True
+                        d_double = not d_double
+                        current.append(dc)
+                        j += 1
+                        continue
+                    if not d_single and not d_double and dc in (" ", "\t", "\r", "\n", ";", "&", "|", "(", ")", "<", ">"):
+                        break
+                    d_chars.append(dc)
+                    current.append(dc)
+                    j += 1
+                if d_chars or d_quoted:
+                    pending_heredocs.append(("".join(d_chars), strip_tabs, d_quoted))
+                at_token_start = False
+                i = j
+                continue
             if c == ";" and i + 2 < n and cmd_line[i + 1] == ";" and cmd_line[i + 2] == "&":
                 seg = "".join(current).strip()
                 segments.append((seg, ";;&"))
@@ -858,6 +964,8 @@ def _tokenize_raw_segments(cmd_line: str) -> list[tuple[str, str]]:
                 current = []
                 at_token_start = True
                 i += 1
+                if c == "\n" and pending_heredocs:
+                    i = _consume_heredoc_bodies(i)
                 continue
         at_token_start = False
         current.append(c)
@@ -866,7 +974,16 @@ def _tokenize_raw_segments(cmd_line: str) -> list[tuple[str, str]]:
     tail = "".join(current).strip()
     if tail:
         segments.append((tail, ""))
-    return segments
+    if pending_heredocs:
+        if any(not dq for _, _, dq in pending_heredocs):
+            unterminated_unquoted_heredoc = True
+        pending_heredocs.clear()
+    return segments, unquoted_heredoc_bodies, unterminated_unquoted_heredoc
+
+
+def _tokenize_raw_segments(cmd_line: str) -> list[tuple[str, str]]:
+    """Split a shell command into ``(segment_text, delimiter)`` pairs respecting quotes, comments, and heredocs."""
+    return _tokenize_raw_segments_with_heredocs(cmd_line)[0]
 
 
 _TIME_SHORT_VAL = "of"
@@ -1057,7 +1174,7 @@ def _strip_tokens_wrappers(tokens: list[str]) -> list[str]:
         if redir_step:
             idx += redir_step
             continue
-        if "=" in tok and tok.split("=", 1)[0].isidentifier():
+        if "=" in tok and tok.split("=", 1)[0].rstrip("+").isidentifier():
             idx += 1
             continue
         if tok in ("{", "!", "then", "do", "else", "elif", "if", "while", "until"):
@@ -1275,7 +1392,7 @@ _CONTROL_KEYWORD_RE = re.compile(r"^\s*(?:(?:if|then|else|elif|while|until|do)\b
 
 def _scan_leading_unquoted_words(raw_seg: str) -> list[tuple[str, bool, bool]]:
     """Return whitespace-separated ``(word, was_quoted, lhs_quoted)`` tuples from ``raw_seg``."""
-    return [(w, q, lq) for w, q, lq, _, _ in _scan_words_with_expansion(_strip_unquoted_redirections(raw_seg))]
+    return [(w, q, lq) for w, q, lq, _, _, _ in _scan_words_with_expansion(_strip_unquoted_redirections(raw_seg))]
 
 
 def _dedup_paths(paths: list[Path]) -> list[Path]:
@@ -1393,7 +1510,7 @@ def _is_shell_builtin_dir_cmd(raw_words: list[tuple[str, bool, bool]]) -> tuple[
             if redir_step:
                 idx += redir_step
                 continue
-        if not lhs_quoted and "=" in tok and tok.split("=", 1)[0].isidentifier():
+        if not lhs_quoted and "=" in tok and tok.split("=", 1)[0].rstrip("+").isidentifier():
             saw_assignment = True
             idx += 1
             continue
@@ -1644,14 +1761,27 @@ def _is_blocked_git_env_key(key: str) -> bool:
 
 
 def _is_blocked_git_config_key(raw_key: str) -> bool:
-    """Return True if git config key disables hooks, adds aliases, or injects include paths."""
+    """Return True if git config key disables hooks, adds aliases, injects includes, or runs external commands."""
     key = raw_key.split("=", 1)[0].strip().lower()
     return (
         key.startswith("alias.")
         or key == "core.hookspath"
         or key.startswith("core.hookspath.")
-        or key == "include.path"
+        or key
+        in (
+            "core.fsmonitor",
+            "core.sshcommand",
+            "core.pager",
+            "core.editor",
+            "core.askpass",
+            "diff.external",
+            "sequence.editor",
+            "credential.helper",
+            "include.path",
+        )
         or (key.startswith("includeif.") and key.endswith(".path"))
+        or (key.startswith("credential.") and key.endswith(".helper"))
+        or (key.startswith("filter.") and (key.endswith(".clean") or key.endswith(".smudge")))
     )
 
 
@@ -1666,6 +1796,8 @@ def _extract_shell_c_payload(tokens: list[str]) -> Optional[str]:
     n = len(tokens)
     if exe == "fish":
         fish_payloads: list[str] = []
+        fish_val_flags = ("-d", "--debug", "-o", "--debug-output", "-f", "--features", "-p", "--profile", "--profile-startup")
+        fish_val_eq = ("--debug=", "--debug-output=", "--features=", "--profile=", "--profile-startup=")
         has_empty_payload = False
         saw_c = False
         while i < n:
@@ -1692,6 +1824,12 @@ def _extract_shell_c_payload(tokens: list[str]) -> Optional[str]:
                 fish_payloads.append(val)
                 i += 2
                 continue
+            if tok in fish_val_flags:
+                i += 2
+                continue
+            if tok.startswith(fish_val_eq):
+                i += 1
+                continue
             if tok.startswith("--"):
                 i += 1
                 continue
@@ -1706,7 +1844,7 @@ def _extract_shell_c_payload(tokens: list[str]) -> Optional[str]:
                     continue
                 if "c" in flags:
                     saw_c = True
-                i += 1
+                i += 2 if _short_flag_needs_next_arg(tok, "dofp") else 1
                 continue
             if saw_c:
                 if not tok.strip():
@@ -1725,6 +1863,7 @@ def _extract_shell_c_payload(tokens: list[str]) -> Optional[str]:
         return None
 
     saw_c = False
+    inline_o_shell = exe in ("zsh", "ksh", "mksh", "ash")
     while i < n:
         tok = tokens[i]
         if tok in ("--", "-"):
@@ -1738,15 +1877,20 @@ def _extract_shell_c_payload(tokens: list[str]) -> Optional[str]:
         if tok.startswith("--"):
             i += 1
             continue
-        if tok.startswith("+") and len(tok) > 1:
+        if tok.startswith(("+", "-")) and len(tok) > 1:
+            is_minus = tok.startswith("-")
             flags = tok[1:]
-            i += 1 + flags.count("o") + flags.count("O")
-            continue
-        if tok.startswith("-") and len(tok) > 1:
-            flags = tok[1:]
-            if "c" in flags:
-                saw_c = True
-            i += 1 + flags.count("o") + flags.count("O")
+            extra = 0
+            for pos, ch in enumerate(flags):
+                if is_minus and ch == "c":
+                    saw_c = True
+                elif ch in ("o", "O"):
+                    if inline_o_shell:
+                        if pos == len(flags) - 1:
+                            extra += 1
+                        break
+                    extra += 1
+            i += 1 + extra
             continue
         if saw_c:
             return tok
@@ -1756,9 +1900,9 @@ def _extract_shell_c_payload(tokens: list[str]) -> Optional[str]:
     return None
 
 
-def _scan_words_with_expansion(raw_seg: str) -> list[tuple[str, bool, bool, bool, bool]]:
-    """Return ``(word, was_quoted, lhs_quoted, has_shell_expansion, has_ansi_c)`` tuples."""
-    words: list[tuple[str, bool, bool, bool, bool]] = []
+def _scan_words_with_expansion(raw_seg: str) -> list[tuple[str, bool, bool, bool, bool, bool]]:
+    """Return ``(word, was_quoted, lhs_quoted, has_shell_expansion, has_ansi_c, has_glob_or_brace)`` tuples."""
+    words: list[tuple[str, bool, bool, bool, bool, bool]] = []
     buf: list[str] = []
     has_token = False
     was_quoted = False
@@ -1766,6 +1910,7 @@ def _scan_words_with_expansion(raw_seg: str) -> list[tuple[str, bool, bool, bool
     saw_eq = False
     has_expansion = False
     has_ansi_c = False
+    has_glob_or_brace = False
     in_single = False
     in_double = False
     in_ansi_c = False
@@ -1836,7 +1981,7 @@ def _scan_words_with_expansion(raw_seg: str) -> list[tuple[str, bool, bool, bool
             continue
         if not in_single and not in_double and c in (" ", "\t", "\r", "\n"):
             if has_token:
-                words.append(("".join(buf), was_quoted, lhs_quoted, has_expansion, has_ansi_c))
+                words.append(("".join(buf), was_quoted, lhs_quoted, has_expansion, has_ansi_c, has_glob_or_brace))
                 buf = []
                 has_token = False
                 was_quoted = False
@@ -1844,23 +1989,38 @@ def _scan_words_with_expansion(raw_seg: str) -> list[tuple[str, bool, bool, bool
                 saw_eq = False
                 has_expansion = False
                 has_ansi_c = False
+                has_glob_or_brace = False
             i += 1
             continue
-        if not in_single and not in_double and c == "=":
-            saw_eq = True
+        if not in_single and not in_double:
+            if c == "=":
+                saw_eq = True
+            elif c in ("*", "?", "["):
+                has_glob_or_brace = True
+            elif c == "{" and (i == 0 or raw_seg[i - 1] != "$"):
+                b_pos = i + 1
+                has_brace_sep = False
+                while b_pos < n and raw_seg[b_pos] not in (" ", "\t", "\r", "\n"):
+                    bc = raw_seg[b_pos]
+                    if bc == "," or (bc == "." and b_pos + 1 < n and raw_seg[b_pos + 1] == "."):
+                        has_brace_sep = True
+                    elif bc == "}" and has_brace_sep:
+                        has_glob_or_brace = True
+                        break
+                    b_pos += 1
         if not in_single and c in ("$", "`"):
             has_expansion = True
         buf.append(c)
         has_token = True
         i += 1
     if has_token:
-        words.append(("".join(buf), was_quoted, lhs_quoted, has_expansion, has_ansi_c))
+        words.append(("".join(buf), was_quoted, lhs_quoted, has_expansion, has_ansi_c, has_glob_or_brace))
     return words
 
 
 def _walk_raw_wrappers(
     raw_seg: str,
-) -> tuple[Optional[str], Optional[tuple[str, bool, bool, bool]], list[str]]:
+) -> tuple[Optional[str], Optional[tuple[str, bool, bool, bool, bool]], list[str]]:
     """Walk leading assignments and wrappers once, returning ``(blocked_env_error, cmd_word_info, wrapper_chdirs)``."""
     raw_words = _scan_words_with_expansion(_strip_unquoted_redirections(raw_seg))
     idx = 0
@@ -1876,9 +2036,9 @@ def _walk_raw_wrappers(
         return None
 
     while idx < len(raw_words):
-        tok, was_quoted, lhs_quoted, has_exp, has_ansi_c = raw_words[idx]
-        if not lhs_quoted and "=" in tok and tok.split("=", 1)[0].isidentifier():
-            ekey = tok.split("=", 1)[0].strip()
+        tok, was_quoted, lhs_quoted, has_exp, has_ansi_c, has_glob = raw_words[idx]
+        if not lhs_quoted and "=" in tok and tok.split("=", 1)[0].rstrip("+").isidentifier():
+            ekey = tok.split("=", 1)[0].strip().rstrip("+")
             if _is_blocked_git_env_key(ekey):
                 return f"Blocked '{ekey}' GIT_CONFIG environment config override.", None, wrapper_chdirs
             saw_assignment = True
@@ -1943,14 +2103,14 @@ def _walk_raw_wrappers(
                     break
                 probe_idx += 1
             if is_query:
-                return None, (tok, was_quoted, has_exp, (has_ansi_c or wrapper_ansi_c)), wrapper_chdirs
+                return None, (tok, was_quoted, has_exp, (has_ansi_c or wrapper_ansi_c), has_glob), wrapper_chdirs
             idx = probe_idx
             continue
         if base == "sudo":
             wrapper_ansi_c = wrapper_ansi_c or has_ansi_c
             idx += 1
             while idx < len(raw_words) and raw_words[idx][0].startswith("-"):
-                stok, _, _, shas_exp, shas_ansi = raw_words[idx]
+                stok, _, _, shas_exp, shas_ansi, _ = raw_words[idx]
                 if stok == "--":
                     idx += 1
                     break
@@ -1962,7 +2122,7 @@ def _walk_raw_wrappers(
                     continue
                 if stok in ("-D", "--chdir"):
                     if idx + 1 < len(raw_words):
-                        d_tok, _, _, d_exp, d_ansi = raw_words[idx + 1]
+                        d_tok, _, _, d_exp, d_ansi, _ = raw_words[idx + 1]
                         err = _record_chdir(d_tok, d_exp, d_ansi)
                         if err:
                             return err, None, wrapper_chdirs
@@ -1972,7 +2132,7 @@ def _walk_raw_wrappers(
                     d_pos = stok.index("D", 1)
                     if d_pos == len(stok) - 1:
                         if idx + 1 < len(raw_words):
-                            d_tok, _, _, d_exp, d_ansi = raw_words[idx + 1]
+                            d_tok, _, _, d_exp, d_ansi, _ = raw_words[idx + 1]
                             err = _record_chdir(d_tok, d_exp, d_ansi)
                             if err:
                                 return err, None, wrapper_chdirs
@@ -1994,7 +2154,7 @@ def _walk_raw_wrappers(
             wrapper_ansi_c = wrapper_ansi_c or has_ansi_c
             idx += 1
             while idx < len(raw_words):
-                etok, _, elhs_quoted, ehas_exp, ehas_ansi = raw_words[idx]
+                etok, _, _, ehas_exp, ehas_ansi, ehas_glob = raw_words[idx]
                 if etok == "--":
                     idx += 1
                     break
@@ -2007,29 +2167,29 @@ def _walk_raw_wrappers(
                     if splices >= 4:
                         return "Blocked 'env -S' exceeding max recursive split-string depth (4).", None, wrapper_chdirs
                     if etok == "--split-string" and idx + 1 < len(raw_words):
-                        val_tok, _, _, val_exp, val_ansi = raw_words[idx + 1]
+                        val_tok, _, _, val_exp, val_ansi, val_glob = raw_words[idx + 1]
                         if val_exp or val_ansi:
-                            return None, (val_tok, False, val_exp, (val_ansi or wrapper_ansi_c)), wrapper_chdirs
+                            return None, (val_tok, False, val_exp, (val_ansi or wrapper_ansi_c), val_glob), wrapper_chdirs
                         raw_words[idx : idx + 2] = _scan_words_with_expansion(val_tok)
                         splices += 1
                         continue
                     if etok.startswith("--split-string="):
                         if ehas_exp or ehas_ansi:
-                            return None, (etok, False, ehas_exp, (ehas_ansi or wrapper_ansi_c)), wrapper_chdirs
+                            return None, (etok, False, ehas_exp, (ehas_ansi or wrapper_ansi_c), ehas_glob), wrapper_chdirs
                         raw_words[idx : idx + 1] = _scan_words_with_expansion(etok[len("--split-string=") :])
                         splices += 1
                         continue
                     s_pos = etok.index("S", 1)
                     if s_pos == len(etok) - 1 and idx + 1 < len(raw_words):
-                        val_tok, _, _, val_exp, val_ansi = raw_words[idx + 1]
+                        val_tok, _, _, val_exp, val_ansi, val_glob = raw_words[idx + 1]
                         if val_exp or val_ansi:
-                            return None, (val_tok, False, val_exp, (val_ansi or wrapper_ansi_c)), wrapper_chdirs
+                            return None, (val_tok, False, val_exp, (val_ansi or wrapper_ansi_c), val_glob), wrapper_chdirs
                         raw_words[idx : idx + 2] = _scan_words_with_expansion(val_tok)
                         splices += 1
                         continue
                     if s_pos < len(etok) - 1:
                         if ehas_exp or ehas_ansi:
-                            return None, (etok, False, ehas_exp, (ehas_ansi or wrapper_ansi_c)), wrapper_chdirs
+                            return None, (etok, False, ehas_exp, (ehas_ansi or wrapper_ansi_c), ehas_glob), wrapper_chdirs
                         raw_words[idx : idx + 1] = _scan_words_with_expansion(etok[s_pos + 1 :])
                         splices += 1
                         continue
@@ -2041,7 +2201,7 @@ def _walk_raw_wrappers(
                     continue
                 if etok in ("-C", "--chdir"):
                     if idx + 1 < len(raw_words):
-                        d_tok, _, _, d_exp, d_ansi = raw_words[idx + 1]
+                        d_tok, _, _, d_exp, d_ansi, _ = raw_words[idx + 1]
                         err = _record_chdir(d_tok, d_exp, d_ansi)
                         if err:
                             return err, None, wrapper_chdirs
@@ -2051,7 +2211,7 @@ def _walk_raw_wrappers(
                     c_pos = etok.index("C", 1)
                     if c_pos == len(etok) - 1:
                         if idx + 1 < len(raw_words):
-                            d_tok, _, _, d_exp, d_ansi = raw_words[idx + 1]
+                            d_tok, _, _, d_exp, d_ansi, _ = raw_words[idx + 1]
                             err = _record_chdir(d_tok, d_exp, d_ansi)
                             if err:
                                 return err, None, wrapper_chdirs
@@ -2074,12 +2234,12 @@ def _walk_raw_wrappers(
                 else:
                     break
             continue
-        return None, (tok, was_quoted, has_exp, (has_ansi_c or wrapper_ansi_c)), wrapper_chdirs
+        return None, (tok, was_quoted, has_exp, (has_ansi_c or wrapper_ansi_c), has_glob), wrapper_chdirs
     return None, None, wrapper_chdirs
 
 
-def _first_command_word_info(raw_seg: str) -> Optional[tuple[str, bool, bool, bool]]:
-    """Return ``(word, was_quoted, has_shell_expansion, has_ansi_c)`` for the command-position token."""
+def _first_command_word_info(raw_seg: str) -> Optional[tuple[str, bool, bool, bool, bool]]:
+    """Return ``(word, was_quoted, has_shell_expansion, has_ansi_c, has_glob_or_brace)`` for the command-position token."""
     return _walk_raw_wrappers(raw_seg)[1]
 
 
@@ -2127,7 +2287,7 @@ def _has_unquoted_heredoc(raw_seg: str) -> bool:
     return False
 
 
-def _extract_cmd_substitutions(raw_seg: str) -> tuple[list[str], bool]:
+def _extract_cmd_substitutions(raw_seg: str, heredoc_mode: bool = False) -> tuple[list[str], bool]:
     """Extract unquoted/double-quoted ``$(...)`` and backtick command substitutions from ``raw_seg``."""
     subs: list[str] = []
     in_single = False
@@ -2151,21 +2311,23 @@ def _extract_cmd_substitutions(raw_seg: str) -> tuple[list[str], bool]:
             i += 1
             continue
         if c == "\\" and not in_single:
-            escape = True
-            i += 1
-            continue
-        if not in_single and not in_double and c == "$" and i + 1 < n and raw_seg[i + 1] == "'":
-            in_ansi_c = True
-            i += 2
-            continue
-        if c == "'" and not in_double:
-            in_single = not in_single
-            i += 1
-            continue
-        if c == '"' and not in_single:
-            in_double = not in_double
-            i += 1
-            continue
+            if not heredoc_mode or (i + 1 < n and raw_seg[i + 1] in ("$", "`", "\\")):
+                escape = True
+                i += 1
+                continue
+        if not heredoc_mode:
+            if not in_single and not in_double and c == "$" and i + 1 < n and raw_seg[i + 1] == "'":
+                in_ansi_c = True
+                i += 2
+                continue
+            if c == "'" and not in_double:
+                in_single = not in_single
+                i += 1
+                continue
+            if c == '"' and not in_single:
+                in_double = not in_double
+                i += 1
+                continue
         if not in_single and c == "$" and i + 1 < n and raw_seg[i + 1] == "(":
             is_arith = i + 2 < n and raw_seg[i + 2] == "("
             start = i + (3 if is_arith else 2)
@@ -2367,27 +2529,189 @@ def _check_blocked_git_env_in_segment(raw_seg: str) -> Optional[str]:
     return _walk_raw_wrappers(raw_seg)[0]
 
 
+_MAX_URL_FILE_BYTES = 256 * 1024
+
+
+def _extract_output_redirect_targets(raw_seg: str, cwds: Optional[list[Path]]) -> set[str]:
+    """Return resolved realpaths of targets of unquoted output redirections (``>``, ``>>``, ``>|``, ``&>``, ``&>>``)."""
+    if ">" not in raw_seg:
+        return set()
+    targets: set[str] = set()
+    in_single = False
+    in_double = False
+    in_ansi_c = False
+    escape = False
+    i = 0
+    n = len(raw_seg)
+    while i < n:
+        c = raw_seg[i]
+        if escape:
+            escape = False
+            i += 1
+            continue
+        if in_ansi_c:
+            if c == "\\":
+                i += 2 if i + 1 < n else 1
+                continue
+            if c == "'":
+                in_ansi_c = False
+            i += 1
+            continue
+        if c == "\\" and not in_single:
+            escape = True
+            i += 1
+            continue
+        if not in_single and not in_double and c == "$" and i + 1 < n and raw_seg[i + 1] == "'":
+            in_ansi_c = True
+            i += 2
+            continue
+        if c == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if c == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single and not in_double and c == ">":
+            if i + 1 < n and raw_seg[i + 1] == "(":
+                i += 1
+                continue
+            if raw_seg.startswith((">>", ">|", ">&"), i):
+                op_len = 2
+            else:
+                op_len = 1
+            j = i + op_len
+            while j < n and raw_seg[j] in (" ", "\t"):
+                j += 1
+            buf: list[str] = []
+            ts = td = ta = te = False
+            while j < n:
+                tc = raw_seg[j]
+                if te:
+                    buf.append(tc)
+                    te = False
+                    j += 1
+                    continue
+                if ta:
+                    if tc == "\\":
+                        j += 2 if j + 1 < n else 1
+                        continue
+                    if tc == "'":
+                        ta = False
+                    j += 1
+                    continue
+                if tc == "\\" and not ts:
+                    te = True
+                    j += 1
+                    continue
+                if not ts and not td and tc == "$" and j + 1 < n and raw_seg[j + 1] == "'":
+                    ta = True
+                    j += 2
+                    continue
+                if tc == "'" and not td:
+                    ts = not ts
+                    j += 1
+                    continue
+                if tc == '"' and not ts:
+                    td = not td
+                    j += 1
+                    continue
+                if not ts and not td and tc in (" ", "\t", "\r", "\n", "<", ">"):
+                    break
+                buf.append(tc)
+                j += 1
+            raw_target = "".join(buf)
+            if raw_target and not raw_seg[i : i + op_len].endswith("&"):
+                exp = os.path.expanduser(raw_target)
+                paths = [Path(exp)] if os.path.isabs(exp) else [c / exp for c in (cwds or [Path(".")])]
+                for p in paths:
+                    try:
+                        targets.add(os.path.realpath(str(p)))
+                    except OSError:
+                        targets.add(str(p))
+            i = j
+            continue
+        i += 1
+    return targets
+
+
 def _inspect_url_file(
-    raw_path: str, cwds: Optional[list[Path]], in_piped_stdin: bool, raw_seg: str
+    raw_path: str,
+    cwds: Optional[list[Path]],
+    in_piped_stdin: bool,
+    raw_seg: str,
+    written_targets: Optional[set[str]] = None,
+    depth: int = 0,
+    seen: Optional[set[str]] = None,
+    is_curl_cfg: bool = False,
 ) -> tuple[bool, bool]:
-    """Return ``(targets_github, uninspectable)`` for a curl ``-K`` config or wget ``-i`` URL file."""
-    if not raw_path or raw_path == "-" or "<(" in raw_path or in_piped_stdin or _has_unquoted_heredoc(raw_seg):
+    """Return ``(targets_github, uninspectable)`` safely with regular-file, size, and nested-config checks."""
+    if depth > 3 or not raw_path or raw_path == "-" or "<(" in raw_path or in_piped_stdin or _has_unquoted_heredoc(raw_seg):
         return False, True
     expanded = os.path.expanduser(raw_path)
     candidates = [Path(expanded)] if os.path.isabs(expanded) else [c / expanded for c in (cwds or [Path(".")])]
+    seen_set = seen if seen is not None else set()
     found_readable = False
     for cand in candidates:
         try:
-            text = cand.read_text(encoding="utf-8", errors="replace")
-            found_readable = True
-            low = text.lower()
-            if "api.github.com" in low or "github.com" in low:
-                return True, False
-            for word in re.split(r"""[\s"']+""", text):
-                if word and _has_github_api_host(word):
-                    return True, False
+            cand_real = os.path.realpath(str(cand))
+        except OSError:
+            cand_real = str(cand)
+        if written_targets and cand_real in written_targets:
+            return False, True
+        if cand_real in seen_set:
+            continue
+        try:
+            fd = os.open(str(cand), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
         except OSError:
             continue
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_URL_FILE_BYTES:
+                return False, True
+            chunks: list[bytes] = []
+            total = 0
+            while total <= _MAX_URL_FILE_BYTES:
+                chunk = os.read(fd, min(65536, _MAX_URL_FILE_BYTES - total + 1))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > _MAX_URL_FILE_BYTES:
+                return False, True
+            text = b"".join(chunks).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+
+        found_readable = True
+        low = text.lower()
+        if "api.github.com" in low or "github.com" in low:
+            return True, False
+        for word in re.split(r"""[\s"']+""", text):
+            if word and _has_github_api_host(word):
+                return True, False
+        if is_curl_cfg:
+            next_seen = seen_set | {cand_real}
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                m = re.match(r"^(?:config|-K|--config)\s*(?:=|\s)\s*(.+)$", stripped)
+                if m:
+                    nested_raw = m.group(1).strip()
+                    try:
+                        nested_parts = shlex.split(nested_raw)
+                        nested_val = nested_parts[0] if nested_parts else ""
+                    except ValueError:
+                        return False, True
+                    sub_gh, sub_uninsp = _inspect_url_file(
+                        nested_val, [cand.parent], False, "", written_targets, depth + 1, next_seen, is_curl_cfg=True
+                    )
+                    if sub_gh or sub_uninsp:
+                        return sub_gh, sub_uninsp
     return False, (not found_readable)
 
 
@@ -2398,21 +2722,20 @@ def _detect_direct_shell_bypass(
     prev_delim: str = "",
     in_piped_group: bool = False,
     cwds: Optional[list[Path]] = None,
+    written_targets: Optional[set[str]] = None,
 ) -> Optional[str]:
     """Detect direct shell, git config/alias, xargs, and GitHub API write bypass vectors."""
-    env_err = _check_blocked_git_env_in_segment(raw_seg)
+    env_err, cmd_info, _ = _walk_raw_wrappers(raw_seg)
     if env_err:
         return env_err
 
-    cmd_info = _first_command_word_info(raw_seg)
     if cmd_info is not None:
-        cmd_word, was_quoted, has_exp, has_ansi_c = cmd_info
+        cmd_word, was_quoted, has_exp, has_ansi_c, has_glob = cmd_info
         if has_ansi_c:
             return f"Blocked ANSI-C $'...' quoting in command position: '{cmd_word}'."
-        if has_exp:
-            if (cmd_word == "$" and delim == "(") or re.search(r"\$[A-Za-z_0-9@*?#!\-{(`]|`", cmd_word):
-                return f"Blocked dynamic variable or command substitution in command position: '{cmd_word}'."
-        elif not was_quoted:
+        if has_glob:
+            return f"Blocked glob or brace expansion in command position: '{cmd_word}'."
+        if has_exp or not was_quoted:
             if (cmd_word == "$" and delim == "(") or re.search(r"\$[A-Za-z_0-9@*?#!\-{(`]|`", cmd_word):
                 return f"Blocked dynamic variable or command substitution in command position: '{cmd_word}'."
 
@@ -2431,7 +2754,7 @@ def _detect_direct_shell_bypass(
         for tok in tokens[1:]:
             if tok.startswith("-"):
                 continue
-            ekey = tok.split("=", 1)[0].strip()
+            ekey = tok.split("=", 1)[0].strip().rstrip("+")
             if _is_blocked_git_env_key(ekey):
                 return f"Blocked '{cmd_base} {ekey}' GIT_CONFIG/hook environment override."
 
@@ -2469,10 +2792,7 @@ def _detect_direct_shell_bypass(
         xargs_val_long = (
             "--max-args",
             "--max-procs",
-            "--replace",
             "--delimiter",
-            "--eof",
-            "--max-lines",
             "--max-chars",
             "--arg-file",
         )
@@ -2558,6 +2878,7 @@ def _detect_direct_shell_bypass(
             val_flags = frozenset(("--file", "-f", "--blob", "--type", "-t", "--default", "--comment", "--value"))
             has_read_flag = False
             has_write_flag = False
+            is_rename_section = False
             pos_args: list[str] = []
             j = subcmd_idx + 1
             saw_dd = False
@@ -2565,6 +2886,10 @@ def _detect_direct_shell_bypass(
                 rtok = tokens[j]
                 if not saw_dd and rtok == "--":
                     saw_dd = True
+                    j += 1
+                    continue
+                if not saw_dd and rtok == "--rename-section":
+                    is_rename_section = True
                     j += 1
                     continue
                 if not saw_dd and rtok in read_flags:
@@ -2584,12 +2909,21 @@ def _detect_direct_shell_bypass(
                 pos_args.append(rtok)
                 j += 1
             if not has_read_flag and pos_args:
-                if pos_args[0] in ("get", "list"):
+                if pos_args[0] == "rename-section":
+                    is_rename_section = True
+                    pos_args = pos_args[1:]
+                elif pos_args[0] in ("get", "list"):
                     has_read_flag = True
                 elif pos_args[0] in ("set", "unset"):
                     has_write_flag = True
                     pos_args = pos_args[1:]
-                if not has_read_flag and pos_args:
+                if is_rename_section:
+                    protected_sections = ("core", "alias", "include", "includeif", "diff", "filter", "credential")
+                    for s_arg in pos_args:
+                        sec = s_arg.split(".", 1)[0].strip().lower()
+                        if sec in protected_sections:
+                            return f"Blocked 'git config rename-section' touching protected section '{sec}'."
+                elif not has_read_flag and pos_args:
                     if _is_blocked_git_config_key(pos_args[0]) and (
                         has_write_flag or len(pos_args) >= 2 or "=" in pos_args[0]
                     ):
@@ -2671,7 +3005,8 @@ def _detect_direct_shell_bypass(
 
         is_write = (method not in ("GET", "HEAD")) if method is not None else has_write_flag
         for ep in endpoints:
-            norm_path = urllib.parse.urlsplit(ep).path.lstrip("/").lower()
+            raw_ep_path = urllib.parse.unquote(urllib.parse.urlsplit(ep).path)
+            norm_path = posixpath.normpath("/" + raw_ep_path.lstrip("/")).strip("/").lower()
             if (norm_path == "graphql" or norm_path.endswith("/graphql")) and (
                 has_graphql_file_or_mutation or (method is not None and method not in ("GET", "HEAD", "POST"))
             ):
@@ -2701,57 +3036,75 @@ def _detect_direct_shell_bypass(
             "--json",
             "--upload-file",
         )
+        curl_val_long = (
+            "--user-agent",
+            "--header",
+            "--output",
+            "--user",
+            "--referer",
+            "--cookie",
+            "--cookie-jar",
+            "--write-out",
+            "--proxy",
+            "--proxy-user",
+            "--cert",
+            "--dump-header",
+            "--max-time",
+            "--range",
+            "--url",
+            "--connect-to",
+            "--resolve",
+            "--ftp-port",
+            "--quote",
+            "--speed-limit",
+            "--speed-time",
+            "--telnet-option",
+            "--time-cond",
+            "--continue-at",
+            "--interface",
+            "--cacert",
+            "--capath",
+            "--key",
+            "--pass",
+            "--oauth2-bearer",
+        )
+        curl_other_val_short = "AbcCDeEHmorUuwxyYz"
         wget_write_long = ("--post-data", "--post-file", "--body-data", "--body-file")
+        wget_val_long = (
+            "--user-agent",
+            "--output-document",
+            "--output-file",
+            "--append-output",
+            "--directory-prefix",
+            "--timeout",
+            "--tries",
+            "--header",
+            "--referer",
+            "--user",
+            "--password",
+            "--http-user",
+            "--http-password",
+            "--load-cookies",
+            "--save-cookies",
+            "--bind-address",
+            "--ca-certificate",
+            "--ca-directory",
+        )
+        wget_other_val_short = "UOoaPTt"
         for grp in groups:
-            if cmd_base == "curl":
-                has_uninspectable_cfg = False
-                cfg_targets_github = False
-                has_globoff = False
-                k = 0
-                gn = len(grp)
-                while k < gn:
-                    ctok = grp[k]
-                    if ctok in ("--globoff",):
-                        has_globoff = True
-                    elif ctok.startswith("-") and not ctok.startswith("--") and "g" in ctok[1:]:
-                        has_globoff = True
-                    cfg_val: Optional[str] = None
-                    if ctok in ("-K", "--config"):
-                        cfg_val = grp[k + 1] if k + 1 < gn else "-"
-                        k += 2
-                    elif ctok.startswith("--config="):
-                        cfg_val = ctok[len("--config=") :]
-                        k += 1
-                    elif ctok.startswith("-") and not ctok.startswith("--") and "K" in ctok[1:]:
-                        kpos = ctok.index("K", 1)
-                        rem = ctok[kpos + 1 :]
-                        if rem:
-                            cfg_val = rem
-                            k += 1
-                        else:
-                            cfg_val = grp[k + 1] if k + 1 < gn else "-"
-                            k += 2
-                    else:
-                        k += 1
-                        continue
-                    targets_gh, uninspectable = _inspect_url_file(cfg_val, cwds, in_piped_stdin, raw_seg)
-                    cfg_targets_github = cfg_targets_github or targets_gh
-                    has_uninspectable_cfg = has_uninspectable_cfg or uninspectable
-                if cfg_targets_github:
-                    return "Blocked 'curl' config file targeting api.github.com."
-                if has_uninspectable_cfg:
-                    return "Blocked uninspectable 'curl --config' execution."
-                host_check_allow_glob = not has_globoff
-            else:
-                host_check_allow_glob = False
-
             explicit_method: Optional[str] = None
             has_implicit_write = False
+            has_upload_or_json = False
+            has_get_flag = False
+            has_globoff = False
+            curl_cfg_files: list[str] = []
             wget_input_files: list[str] = []
             j = 0
             gn = len(grp)
             while j < gn:
                 tok = grp[j]
+                if tok == "--":
+                    break
                 if tok in ("-X", "--request", "--method"):
                     if j + 1 < gn:
                         explicit_method = grp[j + 1].upper()
@@ -2762,29 +3115,74 @@ def _detect_direct_shell_bypass(
                     j += 1
                     continue
                 if cmd_base == "curl":
+                    if tok in ("--globoff",):
+                        has_globoff = True
+                        j += 1
+                        continue
+                    if tok in ("-G", "--get"):
+                        has_get_flag = True
+                        j += 1
+                        continue
+                    if tok in ("-K", "--config"):
+                        curl_cfg_files.append(grp[j + 1] if j + 1 < gn else "-")
+                        j += 2
+                        continue
+                    if tok.startswith("--config="):
+                        curl_cfg_files.append(tok[len("--config=") :])
+                        j += 1
+                        continue
                     if tok in curl_write_long:
                         has_implicit_write = True
+                        if tok in ("--form", "--form-string", "--json", "--upload-file"):
+                            has_upload_or_json = True
                         j += 2
                         continue
                     if tok.startswith(tuple(f + "=" for f in curl_write_long)):
                         has_implicit_write = True
+                        if tok.startswith(("--form=", "--form-string=", "--json=", "--upload-file=")):
+                            has_upload_or_json = True
+                        j += 1
+                        continue
+                    if tok in curl_val_long:
+                        j += 2
+                        continue
+                    if tok.startswith(tuple(f + "=" for f in curl_val_long)):
                         j += 1
                         continue
                     if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
                         flags = tok[1:]
                         skip_next = False
                         for pos, ch in enumerate(flags):
-                            if ch == "X":
-                                rem = flags[pos + 1 :]
+                            rem = flags[pos + 1 :]
+                            if ch == "g":
+                                has_globoff = True
+                            elif ch == "G":
+                                has_get_flag = True
+                            elif ch == "K":
+                                if rem:
+                                    curl_cfg_files.append(rem)
+                                elif j + 1 < gn:
+                                    curl_cfg_files.append(grp[j + 1])
+                                    skip_next = True
+                                else:
+                                    curl_cfg_files.append("-")
+                                break
+                            elif ch == "X":
                                 if rem:
                                     explicit_method = rem.upper()
                                 elif j + 1 < gn:
                                     explicit_method = grp[j + 1].upper()
                                     skip_next = True
                                 break
-                            if ch in ("d", "F", "T"):
+                            elif ch in ("d", "F", "T"):
                                 has_implicit_write = True
-                                if pos == len(flags) - 1:
+                                if ch in ("F", "T"):
+                                    has_upload_or_json = True
+                                if not rem:
+                                    skip_next = True
+                                break
+                            elif ch in curl_other_val_short:
+                                if not rem:
                                     skip_next = True
                                 break
                         j += 2 if skip_next else 1
@@ -2806,22 +3204,59 @@ def _detect_direct_shell_bypass(
                         wget_input_files.append(tok[len("--input-file=") :])
                         j += 1
                         continue
-                    if tok.startswith("-") and not tok.startswith("--") and "i" in tok[1:]:
-                        ipos = tok.index("i", 1)
-                        rem = tok[ipos + 1 :]
-                        if rem:
-                            wget_input_files.append(rem)
-                            j += 1
-                        else:
-                            wget_input_files.append(grp[j + 1] if j + 1 < gn else "-")
-                            j += 2
+                    if tok in wget_val_long:
+                        j += 2
+                        continue
+                    if tok.startswith(tuple(f + "=" for f in wget_val_long)):
+                        j += 1
+                        continue
+                    if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+                        flags = tok[1:]
+                        skip_next = False
+                        for pos, ch in enumerate(flags):
+                            rem = flags[pos + 1 :]
+                            if ch == "i":
+                                if rem:
+                                    wget_input_files.append(rem)
+                                elif j + 1 < gn:
+                                    wget_input_files.append(grp[j + 1])
+                                    skip_next = True
+                                else:
+                                    wget_input_files.append("-")
+                                break
+                            if ch in wget_other_val_short:
+                                if not rem:
+                                    skip_next = True
+                                break
+                        j += 2 if skip_next else 1
                         continue
                 j += 1
 
-            is_write = (explicit_method not in ("GET", "HEAD")) if explicit_method is not None else has_implicit_write
+            if cmd_base == "curl" and curl_cfg_files:
+                for cfg_path in curl_cfg_files:
+                    targets_gh, uninspectable = _inspect_url_file(
+                        cfg_path, cwds, in_piped_stdin, raw_seg, written_targets=written_targets, is_curl_cfg=True
+                    )
+                    if targets_gh:
+                        return "Blocked 'curl' config file targeting api.github.com."
+                    if uninspectable:
+                        return "Blocked uninspectable 'curl --config' execution."
+            host_check_allow_glob = (cmd_base == "curl") and (not has_globoff)
+
+            if cmd_base == "curl":
+                method_forces_write = explicit_method is not None and explicit_method not in ("GET", "HEAD")
+                effective_implicit = has_implicit_write and not (
+                    has_get_flag and not has_upload_or_json and explicit_method in (None, "GET", "HEAD")
+                )
+                is_write = effective_implicit or method_forces_write
+            else:
+                method_forces_write = explicit_method is not None and explicit_method not in ("GET", "HEAD")
+                is_write = has_implicit_write or method_forces_write
             if cmd_base == "wget" and is_write and wget_input_files:
                 for inp in wget_input_files:
-                    targets_gh, uninspectable = _inspect_url_file(inp, cwds, in_piped_stdin, raw_seg)
+                    targets_gh, uninspectable = _inspect_url_file(
+                        inp, cwds, in_piped_stdin, raw_seg, written_targets=written_targets
+                    )
                     if targets_gh:
                         return "Blocked 'wget' input file targeting api.github.com."
                     if uninspectable:
@@ -2879,15 +3314,27 @@ def _expand_shell_c_segments(
     if depth > MAX_SHELL_RECURSION_DEPTH:
         return ([], f"Blocked nested shell execution exceeding max recursion depth ({MAX_SHELL_RECURSION_DEPTH}).")
 
+    _, unquoted_heredoc_bodies, unterminated_heredoc = _tokenize_raw_segments_with_heredocs(cmd_line)
+    if unterminated_heredoc:
+        return ([], "Blocked unterminated unquoted heredoc.")
+
     expanded: list[tuple[list[str], list[Path], str, bool, bool]] = []
     detailed = _iter_command_segments_with_possible_cwds_detailed(cmd_line, initial_cwd)
     prev_delim = ""
+    written_targets: set[str] = set()
     for seg, cwds, delim, raw_seg, in_cond_block, in_piped_group in detailed:
         bypass_reason = _detect_direct_shell_bypass(
-            raw_seg, seg, delim=delim, prev_delim=prev_delim, in_piped_group=in_piped_group, cwds=cwds
+            raw_seg,
+            seg,
+            delim=delim,
+            prev_delim=prev_delim,
+            in_piped_group=in_piped_group,
+            cwds=cwds,
+            written_targets=written_targets,
         )
         if bypass_reason:
             return ([], bypass_reason)
+        written_targets.update(_extract_output_redirect_targets(raw_seg, cwds))
 
         exe_base = os.path.basename(seg[0]) if seg else ""
         if (depth > 0 or exe_base in _SHELL_C_EXES) and _has_unclosed_shell_quotes(raw_seg):
@@ -2922,6 +3369,18 @@ def _expand_shell_c_segments(
 
         expanded.append((seg, cwds, delim, in_cond_block, from_cond_shell))
         prev_delim = delim
+
+    for hbody in unquoted_heredoc_bodies:
+        h_subs, h_bad = _extract_cmd_substitutions(hbody, heredoc_mode=True)
+        if h_bad:
+            return ([], "Blocked malformed or unterminated command substitution in heredoc.")
+        for h_cmd in h_subs:
+            sub_segs, sub_deny = _expand_shell_c_segments(
+                h_cmd, initial_cwd, depth + 1, from_cond_shell=True
+            )
+            if sub_deny:
+                return ([], sub_deny)
+            expanded.extend(sub_segs)
 
     return (expanded, None)
 
@@ -8937,8 +9396,11 @@ def run_doctor_checks(
                                 e_idx = e_pos + len(REFERENCE_TRANSACTION_END_MARKER)
                                 has_env_reset = "unset _HARNESS_REF_TX_BUFFERED _HARNESS_REF_TX_INPUT" in hook_text[:s_idx]
                                 is_chained_hook = _REFERENCE_TRANSACTION_USER_CHAIN_MARKER in hook_text
-                                has_current_block = hook_text[s_idx:e_idx] == expected_block and (
-                                    is_chained_hook or has_env_reset
+                                has_pid_marker = (not is_chained_hook) or (
+                                    '_HARNESS_REF_TX_BUFFERED="pid:$$"' in hook_text[:s_idx]
+                                )
+                                has_current_block = (
+                                    hook_text[s_idx:e_idx] == expected_block and has_env_reset and has_pid_marker
                                 )
                             if not has_current_block:
                                 add_check(

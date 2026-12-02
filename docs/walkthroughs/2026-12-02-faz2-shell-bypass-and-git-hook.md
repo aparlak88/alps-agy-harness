@@ -14,7 +14,7 @@ Faz 1 sonrasında `pre-command-guard.sh` ve `sidecars/harness-daemon/daemon.py` 
 
 ### Seçilen Mimari Yaklaşım ve Gerekçesi
 - **Merkezi Çekirdek Üzerinden Daemon/Fallback Paritesi (`ADR-01`):** Tüm özyinelemeli `-c` ayrıştırma (`_expand_shell_c_segments`), doğrudan bypass reddi (`_detect_direct_shell_bypass`), `pushd`/`popd` izleme (`_apply_pushd_popd_segment`) ve sanal dal durum makinesi (`_parse_git_branch_switch` + `virtual_branches`) yalnızca `scripts/lib/harness_core.py` içinde konumlandırıldı. Hem `sidecars/harness-daemon/daemon.py` (`/hook/pre-command`, `/hook/session-start`) hem soğuk fallback betikleri (`pre-command-guard.sh`, `session-start.sh`) aynı `harness_core` fonksiyonlarını çağırdığı için birebir JSON paritesi korundu.
-- **Derinlik Sınırlı Fail-Closed Özyineleme (`ADR-02`):** `MAX_SHELL_RECURSION_DEPTH = 3` tanımlanarak `bash`/`sh`/`zsh`/`dash` `-c` yükleri en fazla 3 kat açılır; derinlik `> 3`, boş payload veya kapanmamış tırnaklı (`shlex.split` `ValueError`) komutlar anında fail-closed `deny` döner.
+- **Derinlik Sınırlı Fail-Closed Özyineleme (`ADR-02`):** `MAX_SHELL_RECURSION_DEPTH = 3` tanımlanarak `bash`/`sh`/`zsh`/`dash`/`fish` `-c` (ve `fish -C`) yükleri en fazla 3 kat açılır; derinlik `> 3`, boş payload, tırnaksız heredoc açığı veya kapanmamış tırnaklı (`_has_unclosed_shell_quotes`) komutlar anında fail-closed `deny` döner.
 - **Çift Tırnak İçi Genişletme ve ANSI-C Ayrımı (`ADR-03`):** `_scan_words_with_expansion()` tek tırnak (`'...'`) ve ters eğik çizgi (`\$x`) kaçışlarını sabit metin olarak ayırırken, ANSI-C `$'...'` dizilerini `has_ansi_c=True` ile etiketler (komut konumunda `_detect_direct_shell_bypass` tarafından doğrudan reddedilir) ve çift tırnak (`"..."`) veya tırnaksız komut adı konumunda yer alan `$` / `` ` `` genişletmelerini `has_shell_expansion=True` ile işaretler. Böylece `git commit -m "echo $HOME && eval x"` gibi argüman metinleri yanlış pozitif üretmez.
 - **Ortak `.git/hooks/` İçinde `.user` Dosyasız Dinamik Hook Kurulumu (`ADR-04`):** `ensure_reference_transaction_hook(workspace)` hedef reponun `git rev-parse --git-common-dir` yoluna atomik (`_write_hook_atomic`, `0755`) olarak Bash 3.2 uyumlu `reference-transaction` kancası kurar; böylece eklenti çekirdek dosya sayısı (`54`) sabit kalır. Mevcut POSIX kabuk kullanıcı hook'u varsa `.user` yedeği oluşturmadan inline sarmalama (`# ALPS-AGY-HARNESS-USER-CHAIN`) uygular; Python gibi POSIX dışı kancalara ise dokunmaz (`user_hook_preserved`).
 
@@ -35,13 +35,13 @@ Faz 1 sonrasında `pre-command-guard.sh` ve `sidecars/harness-daemon/daemon.py` 
 flowchart TD
     Cmd["run_command Girdisi"] --> CoordCheck["Coordinator Allowlist Kontrolü (Açılmamış Segmentler)"]
     CoordCheck --> Expand["_expand_shell_c_segments (depth <= 3)"]
-    Expand -->|"depth > 3 veya shlex hatası"| DenyEarly["deny (Fail-Closed)"]
-    Expand --> Direct["_detect_direct_shell_bypass (eval, $var, xargs, git -c, gh api, curl/wget)"]
+    Expand -->|"depth > 3 veya tırnak/heredoc hatası"| DenyEarly["deny (Fail-Closed)"]
+    Expand --> CwdTrack["_iter_command_segments_with_possible_cwds_detailed (cd, pushd, popd, env -C)"]
+    CwdTrack --> Direct["_detect_direct_shell_bypass (eval, $var, glob/brace, xargs, git -c/rename-section, gh api, curl/wget)"]
     Direct -->|"Bypass tespit edildi"| DenyEarly
     Direct -->|"Temiz"| PayloadCheck{"_extract_shell_c_payload != None?"}
     PayloadCheck -->|"Evet"| Expand
-    PayloadCheck -->|"Hayır"| CwdTrack["_iter_command_segments_with_possible_cwds_detailed (cd, pushd, popd)"]
-    CwdTrack --> BranchTrack["evaluate_pre_command: virtual_branches Kümesi (_parse_git_branch_switch)"]
+    PayloadCheck -->|"Hayır"| BranchTrack["evaluate_pre_command: virtual_branches Kümesi (_parse_git_branch_switch)"]
     BranchTrack -->|"&& koşulsuz"| ReplaceSet["virtual_branches[ws] = {switched}"]
     BranchTrack -->|"; / || / | belirsiz veya -"| UnionSet["virtual_branches[ws].add(switched veya main)"]
     ReplaceSet --> Gates["Gate 1-4 (push, merge, gh pr create -> is_protected_branch)"]
@@ -119,7 +119,7 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | **Çift tırnak içi komut genişletme (`x=gh; "$x" pr create`, `"$(echo gh)"`, `` "`echo gh`" ``)** | `_scan_words_with_expansion` `in_double` içindeki kaçışsız `$` ve `` ` `` karakterlerinde `has_expansion=True` üretir; tek tırnak (`'$x'`) ve ters eğik çizgi (`\$x`) korunur; argüman konumları (`git commit -m "echo $HOME"`) taranmaz. | `decision: "deny"` (`Blocked dynamic variable or command substitution in command position`) |
 | **`bash -c -- '<cmd>'`, `-c -` ve `bash -O <opt> -c '<cmd>'`** | `_extract_shell_c_payload` `-O`/`+O`, `-o`/`+o`, `--rcfile`, `--init-file` seçeneklerini 2 token atlar, `saw_c=True` sonrası `--`/`-` ayırıcısından ilk operandı payload olarak döndürür. | Payload özyinelemeli açılır (`gh pr create` yakalanıp `deny` alır) |
-| **Derinlik `> 3` veya bozuk `-c` yükü (`bash -c 'unterminated`, `bash -c`)** | `_expand_shell_c_segments` `depth > 3` durumunda hemen durur; `shlex.split(raw_seg)` `ValueError` fırlattığında veya `payload.strip()` boş olduğunda fail-closed reddeder. | `decision: "deny"` |
+| **Derinlik `> 3` veya bozuk `-c` yükü (`bash -c 'unterminated`, `bash -c`)** | `_expand_shell_c_segments` `depth > 3` durumunda hemen durur; `_has_unclosed_shell_quotes(raw_seg)` kapanmamış tırnak/ANSI-C saptadığında, tırnaksız heredoc kapanmadığında veya `payload.strip()` boş olduğunda fail-closed reddeder. | `decision: "deny"` |
 | **`git checkout -t origin/main` / `git switch --track origin/main`** | `_parse_git_branch_switch` `-t`/`--track`/`--track=*` gördüğünde `refs/remotes/<remote>/` veya `<remote>/` önekini soyup yerel dal adını (`main`) çıkarır; `--` veya `--detach` varsa `None` döner. | `virtual_branches` içine `main` eklenir; sonraki `merge`/`push` `deny` alır |
 | **Koşullu `\|\|` sonrası dal (`git checkout main \|\| echo fallback; git merge feat/x`)** | `unconditional` bayrağı `seg_delim` veya `prev_delim` `\|\|` olduğunda `False` kalır; `cur_set.add("main")` ile önceki ve yeni dalın birleşimi korunur. | `is_protected_branch == True` ve sonraki `merge`/`push` `deny` alır |
 | **`_HARNESS_REF_TX_BUFFERED=1` ortam değişkeni sahteciliği** | Standalone ve zincirli hook'lar başta `unset _HARNESS_REF_TX_BUFFERED _HARNESS_REF_TX_INPUT` çalıştırır ve tamponlama yalnızca hook sürecinin kendi PID'sine bağlı `"pid:$$"` değeriyle açılır; Layer 1'de `_HARNESS_REF_TX_*` atamaları da engellenir. | Harici süreçten enjekte edilen değişken yok sayılır, Layer 2 tam blok uygular |
