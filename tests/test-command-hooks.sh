@@ -2319,4 +2319,70 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
   done
 }
 
+test_virtual_branch_and_pushd_state_tracking() {
+  [ -x "$PRE_COMMAND_GUARD" ] || { echo "pre-command-guard.sh missing or not executable: $PRE_COMMAND_GUARD" >&2; return 1; }
+  export HARNESS_DISABLE_DAEMON=1
+
+  local parent_dir bare_remote repo other_repo
+  parent_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-vbranch.XXXXXX")
+  echo "$parent_dir" >> "$_HARNESS_TEMP_TRACKER"
+
+  bare_remote="$parent_dir/remote.git"
+  git init --bare --quiet "$bare_remote"
+
+  repo="$parent_dir/repo"
+  mkdir -p "$repo"
+  git -C "$repo" init --quiet -b main 2>/dev/null || (git -C "$repo" init --quiet && git -C "$repo" checkout -b main --quiet)
+  git -C "$repo" config user.name "Harness Test"
+  git -C "$repo" config user.email "harness@test.local"
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" remote add origin "$bare_remote"
+  git -C "$repo" push -u origin main --quiet 2>/dev/null || git -C "$repo" push origin HEAD:main --quiet
+  git -C "$repo" checkout -b "feat/x" --quiet
+  echo "feature" > "$repo/feat.txt"
+  git -C "$repo" add feat.txt
+  git -C "$repo" commit -m "feat: x" --quiet
+
+  other_repo="$parent_dir/other-repo"
+  git clone --quiet "$bare_remote" "$other_repo"
+  git -C "$other_repo" config user.name "Harness Test"
+  git -C "$other_repo" config user.email "harness@test.local"
+  git -C "$other_repo" checkout -B main origin/main --quiet
+
+  local out
+  # 1. Virtual branch switch to main/master followed by merge/push/PR -> deny
+  local deny_cmd
+  for deny_cmd in \
+    "git checkout main && git merge feat/x" \
+    "git switch main && git push" \
+    "git checkout -b main && git merge feat/x" \
+    "git switch -c feat/ok && git push origin HEAD:main" \
+    "git switch main && gh pr create --fill" \
+    "git checkout main || echo fallback; git merge feat/x" \
+    "pushd ../other-repo && git push" \
+    "bash -c 'git checkout main && git merge feat/x'"
+  do
+    out=$(jq -nc --arg ws "$repo" --arg cmd "$deny_cmd" \
+      '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+      | "$PRE_COMMAND_GUARD")
+    assert_json_field "$out" ".decision" "deny" "Virtual branch / pushd guard must deny: $deny_cmd"
+  done
+
+  # 2. File checkouts, feature switch, and pushd+popd back to feature branch -> allow
+  local allow_cmd
+  for allow_cmd in \
+    "git switch -c feat/ok && git push origin HEAD:feat/ok" \
+    "git checkout -- README.md && git push origin HEAD:feat/x" \
+    "git checkout HEAD -- README.md && git push origin HEAD:feat/x" \
+    "pushd ../other-repo && popd && git push origin HEAD:feat/x"
+  do
+    out=$(jq -nc --arg ws "$repo" --arg cmd "$allow_cmd" \
+      '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+      | "$PRE_COMMAND_GUARD")
+    assert_json_field "$out" ".decision" "allow" "File checkout / feature branch / popd must be allowed: $allow_cmd"
+  done
+}
+
 run_tests "$@"

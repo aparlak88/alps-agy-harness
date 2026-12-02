@@ -2209,4 +2209,61 @@ PYEOF
   assert_json_field "$parity_qfile" ".attemptCount" "0" "Non-stale resuming (200s < 330s) must not increment attemptCount"
 }
 
+test_faz2_bypass_and_virtual_branch_daemon_parity() {
+  trap _td_cleanup EXIT INT TERM
+  local bare_remote repo sock_dir data_dir sock_path dpid
+  bare_remote=$(mktemp -d "${TMPDIR:-/tmp}/hd-f2-bare.XXXXXX")
+  sock_dir=$(mktemp -d "/tmp/hd-f2.XXXXXX")
+  data_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-f2d.XXXXXX")
+  _TD_DIRS+=("$bare_remote" "$sock_dir" "$data_dir")
+  sock_path="$sock_dir/d.sock"
+
+  git init --bare --quiet "$bare_remote"
+  repo=$(make_temp_repo)
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" remote add origin "$bare_remote"
+  git -C "$repo" push -u origin main --quiet 2>/dev/null || git -C "$repo" push origin HEAD:main --quiet
+  git -C "$repo" checkout -b "feat/x" --quiet
+  echo "feat" > "$repo/feat.txt"
+  git -C "$repo" add feat.txt
+  git -C "$repo" commit -m "feat: x" --quiet
+
+  HARNESS_DAEMON_SOCK="$sock_path" \
+  HARNESS_DAEMON_DATA_DIR="$data_dir" \
+  HARNESS_SKIP_SHELL_PATH_SYNC="1" \
+  HARNESS_DAEMON_POLL_INTERVAL_SEC="0.2" \
+  python3 -B "$DAEMON_PY" >/dev/null 2>&1 &
+  dpid=$!
+  _TD_PIDS+=("$dpid")
+  _wait_for_socket_health "$sock_path" 50 || { echo "Daemon did not start" >&2; return 1; }
+
+  local cmd payload on_out off_out
+  for cmd in \
+    "bash -c 'gh pr create --fill'" \
+    'eval "gh pr create --fill"' \
+    'x=gh; $x pr create --fill' \
+    "git -c core.hooksPath=/tmp/empty commit -m x" \
+    "gh api repos/o/r/pulls -X POST -f head=feat/x -f base=main" \
+    "curl -X POST https://api.github.com/repos/o/r/pulls" \
+    "git checkout main && git merge feat/x"
+  do
+    payload=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" \
+      '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}')
+    on_out=$(printf '%s' "$payload" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD" | jq -c .)
+    off_out=$(printf '%s' "$payload" | HARNESS_DISABLE_DAEMON=1 "$PRE_COMMAND_GUARD" | jq -c .)
+    assert_json_field "$on_out" ".decision" "deny" "Daemon must deny Faz 2 bypass: $cmd"
+    assert_json_field "$off_out" ".decision" "deny" "Cold fallback must deny Faz 2 bypass: $cmd"
+    assert_eq "$off_out" "$on_out" "Daemon and cold fallback JSON must match for: $cmd"
+  done
+
+  payload=$(jq -nc --arg ws "$repo" --arg cmd "bash -c 'git status'" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}')
+  on_out=$(printf '%s' "$payload" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD" | jq -c .)
+  off_out=$(printf '%s' "$payload" | HARNESS_DISABLE_DAEMON=1 "$PRE_COMMAND_GUARD" | jq -c .)
+  assert_json_field "$on_out" ".decision" "allow" "Daemon must allow benign bash -c 'git status'"
+  assert_eq "$off_out" "$on_out" "Daemon and cold fallback JSON must match for benign bash -c 'git status'"
+}
+
 run_tests "$@"
