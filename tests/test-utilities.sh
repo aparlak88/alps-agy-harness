@@ -1007,9 +1007,9 @@ EOF
   assert_json_field "$chain_json" '.checks[] | select(.name=="git_hooks") | .status' "INFO"
   assert_contains "$(printf '%s' "$chain_json" | jq -r '.checks[] | select(.name=="git_hooks") | .message')" "chained"
 
-  # 4. Relative and absolute core.hooksPath overrides -> FAIL, healthy: false
+  # 4. Relative, absolute, and empty core.hooksPath overrides -> FAIL, healthy: false
   local bad_hooks_path
-  for bad_hooks_path in "/tmp/evil-hooks" "./evil-hooks"; do
+  for bad_hooks_path in "/tmp/evil-hooks" "./evil-hooks" ""; do
     git -C "$tmp_repo" config core.hooksPath "$bad_hooks_path"
     set +e
     local fail_json rc_fail=0
@@ -1023,12 +1023,29 @@ EOF
     assert_eq "1" "$rc_fail" "Doctor must exit 1 when core.hooksPath is overridden ($bad_hooks_path)"
     assert_json_field "$fail_json" ".healthy" "false"
     assert_json_field "$fail_json" '.checks[] | select(.name=="git_hooks") | .status' "FAIL"
-    assert_contains "$(printf '%s' "$fail_json" | jq -r '.checks[] | select(.name=="git_hooks") | .message')" "$bad_hooks_path"
+    if [ -z "$bad_hooks_path" ]; then
+      assert_contains "$(printf '%s' "$fail_json" | jq -r '.checks[] | select(.name=="git_hooks") | .message')" "empty string"
+    else
+      assert_contains "$(printf '%s' "$fail_json" | jq -r '.checks[] | select(.name=="git_hooks") | .message')" "$bad_hooks_path"
+    fi
     assert_contains "$(printf '%s' "$fail_json" | jq -r '.checks[] | select(.name=="git_hooks") | .fix')" "--unset core.hooksPath"
   done
 
-  # 5. Unset core.hooksPath and install non-POSIX python3 hook -> WARN, healthy: true
+  # 5. Unset core.hooksPath and install non-POSIX python3 hook and empty executable hook -> WARN, healthy: true
   git -C "$tmp_repo" config --unset core.hooksPath
+  : > "$tmp_repo/.git/hooks/reference-transaction"
+  chmod 0755 "$tmp_repo/.git/hooks/reference-transaction"
+  local warn_empty_json rc_empty=0
+  warn_empty_json=$(TYPESAFE_API_KEY="test_key" \
+                    HARNESS_CONFIG_DIR="$mock_cfg" \
+                    HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                    PATH="$mock_bin_dir:$PATH" \
+                    "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json) || rc_empty=$?
+  assert_eq "0" "$rc_empty" "Doctor must exit 0 with WARN on empty executable hook"
+  assert_json_field "$warn_empty_json" ".healthy" "true"
+  assert_json_field "$warn_empty_json" '.checks[] | select(.name=="git_hooks") | .status' "WARN"
+  assert_contains "$(printf '%s' "$warn_empty_json" | jq -r '.checks[] | select(.name=="git_hooks") | .message')" "Custom user"
+
   cat <<'EOF' > "$tmp_repo/.git/hooks/reference-transaction"
 #!/usr/bin/env python3
 import sys

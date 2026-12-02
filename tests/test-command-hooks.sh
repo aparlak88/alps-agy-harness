@@ -2258,6 +2258,15 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
   git -C "$main_repo" checkout -B main origin/main --quiet
   git -C "$main_repo" branch feat/x HEAD --quiet
 
+  local cfg_dir
+  cfg_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-curl-cfg.XXXXXX")
+  echo "$cfg_dir" >> "$_HARNESS_TEMP_TRACKER"
+  printf 'url = "https://api.github.com/repos/o/r/pulls"\nrequest = POST\n' > "$cfg_dir/evil.cfg"
+  printf 'url = "https://api.github.c[o-o]m/repos/o/r/pulls"\nrequest = POST\n' > "$cfg_dir/glob.cfg"
+  printf 'url = "https://example.com/ok"\n' > "$cfg_dir/benign.cfg"
+  printf 'https://api.github.com/repos/o/r/merges\n' > "$cfg_dir/urls-evil.txt"
+  printf 'https://example.com/ok\n' > "$cfg_dir/urls-benign.txt"
+
   local out
   # 1. Shell -c wrapper, recursion boundary, flags, & bypass vectors with explicit reason checks
   local entry deny_cmd expected_reason
@@ -2285,6 +2294,12 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "bash -c -- 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
     "bash -c - 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
     "bash -euo pipefail -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "bash -oo errexit pipefail -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "bash -oO pipefail extglob -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "bash -coO errexit extglob 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "fish -C 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "fish --init-command='gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    "fish --command 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
     "bash -co errexit 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
     "bash -cO extglob 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
     "bash -c -euo pipefail 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
@@ -2294,6 +2309,18 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "bash +e -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
     "ksh -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
     "</dev/null bash -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
+    ">| /tmp/out gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    ">| /tmp/out git push origin HEAD:main:::Direct push to main/master" \
+    "</dev/null> /tmp/out gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    "&>> /tmp/out gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    'x=gh; <"/dev/null" $x pr create --fill:::command position' \
+    '<"/dev/null" $'\''gh'\'' pr create --fill:::ANSI-C' \
+    '<"/dev/null" GIT_CONFIG_GLOBAL=/tmp/evil git commit --no-verify -m x:::GIT_CONFIG' \
+    "git </dev/null push origin HEAD:main:::Direct push to main/master" \
+    "git </dev/null -c core.hooksPath=/tmp/empty commit --no-verify -m x:::Blocked 'git -c core.hookspath'" \
+    "gh pr </dev/null create --fill:::PR creation blocked|||Pull requests are required" \
+    "gh </dev/null api repos/o/r/pulls -X POST:::Blocked 'gh api'" \
+    "bash </dev/null -c 'gh pr create --fill':::PR creation blocked|||Pull requests are required" \
     "0< /dev/null 2>&1 eval \"gh pr create --fill\":::Blocked 'eval'" \
     "</dev/null curl -X POST https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
     "</dev/null git -c core.hooksPath=/tmp/empty commit --no-verify -m x:::Blocked 'git -c core.hookspath'" \
@@ -2310,8 +2337,13 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     '$(echo gh) pr create --fill:::command position' \
     '`echo gh` pr create --fill:::command position' \
     'echo "$(gh pr create --fill)":::PR creation blocked|||Pull requests are required' \
+    'echo "$(( $(gh pr create --fill) ))":::PR creation blocked|||Pull requests are required' \
+    'echo "$((gh pr create --fill); true)":::PR creation blocked|||Pull requests are required' \
+    'x="$((git -c core.hooksPath=/tmp/empty commit --no-verify -m x);)":::Blocked '\''git -c core.hookspath'\''' \
+    'echo "$((echo ok); (gh pr create --fill))":::PR creation blocked|||Pull requests are required' \
     'echo "$(gh pr create":::malformed or unterminated command substitution' \
-    $'echo "$(echo $\'\\\')\' ; gh pr create --fill)":::PR creation blocked|||Blocked malformed' \
+    'echo `gh pr create --fill:::malformed or unterminated command substitution' \
+    $'echo "$(echo $\'\\\')\' ; gh pr create --fill)":::PR creation blocked|||Pull requests are required' \
     $'echo "$(# )\ngh pr create --fill)":::PR creation blocked|||Pull requests are required' \
     'echo "$(case x in x) gh pr create --fill ;; esac)":::PR creation blocked|||Pull requests are required' \
     'x="$(gh pr create --fill)":::PR creation blocked|||Pull requests are required' \
@@ -2341,15 +2373,26 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "echo main | xargs env -- git push origin:::Blocked 'xargs'" \
     "echo main | xargs command -- git push origin:::Blocked 'xargs'" \
     "echo ok | xargs -I{} bash -c 'gh pr create --fill':::Blocked 'xargs'" \
+    "echo 'gh pr create --fill' | xargs env:::Blocked 'xargs'" \
+    "echo 'git push origin HEAD:main' | xargs nohup:::Blocked 'xargs'" \
+    "echo https://api.github.com/repos/o/r/pulls | xargs curl -X POST:::Blocked 'xargs'" \
+    "echo https://api.github.com/repos/o/r/merges | xargs wget --post-data='{}':::Blocked 'xargs'" \
+    "nice gh pr create --fill:::PR creation blocked|||Pull requests are required" \
+    "nice -n 5 git push origin HEAD:main:::Direct push to main/master" \
+    "nice -10 git push origin HEAD:main:::Direct push to main/master" \
+    "env -S '' -S '' -S '' -S '' -S 'gh pr create --fill':::exceeding max recursive split-string depth" \
+    "env -C \$repo git push:::dynamic directory override" \
     "git -c core.hooksPath=/tmp/empty commit -m x:::Blocked 'git -c core.hookspath'" \
     "git -ccore.hooksPath=/tmp/empty commit -m x:::Blocked 'git -c core.hookspath'" \
     "git -c include.path=/tmp/evil status:::Blocked 'git -c include.path'" \
+    "git -c includeIf.gitdir:/tmp/.path=/tmp/evil status:::Blocked 'git -c includeif" \
     "git --config-env=core.hooksPath=EVIL commit -m x:::Blocked 'git --config-env=core.hookspath'" \
-    "git -c alias.p='!gh pr create' p:::Blocked 'git -c alias.p'" \
     "git config core.hooksPath /tmp/empty:::Blocked 'git config'" \
     "git config --global core.hooksPath /tmp/empty:::Blocked 'git config'" \
     "git config --unset core.hooksPath:::Blocked 'git config'" \
     "git config set core.hooksPath /tmp/empty:::Blocked 'git config'" \
+    "git config set --comment msg core.hooksPath /tmp/empty:::Blocked 'git config'" \
+    "git config set -t path core.hooksPath /tmp/empty:::Blocked 'git config'" \
     "git config unset core.hooksPath:::Blocked 'git config'" \
     "git config alias.p '!gh pr create':::Blocked 'git config'" \
     "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/empty git commit -m x:::GIT_CONFIG" \
@@ -2361,10 +2404,13 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "env -S 'GIT_CONFIG_GLOBAL=/tmp/evil git commit -m x':::GIT_CONFIG" \
     "! GIT_CONFIG_GLOBAL=/tmp/evil git commit -m x:::GIT_CONFIG" \
     "set -a; GIT_CONFIG_GLOBAL=/tmp/evil; git commit -m x:::GIT_CONFIG" \
+    "set -a; readonly GIT_CONFIG_GLOBAL=/tmp/evil; git commit -m x:::GIT_CONFIG" \
     "GIT_CONFIG_SYSTEM=/tmp/evil git status:::GIT_CONFIG" \
     "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/tmp/empty'\"; git commit -m x:::GIT_CONFIG" \
     "_HARNESS_REF_TX_BUFFERED=1 git commit -m x:::GIT_CONFIG" \
     "gh api repos/o/r/pulls -X POST -f head=feat/x -f base=main:::Blocked 'gh api'" \
+    "gh api --paginate repos/o/r/pulls -X POST -f head=feat/x -f base=main:::Blocked 'gh api'" \
+    "gh api --paginate graphql -f query='mutation { createPullRequest(input:{}) { clientMutationId } }':::Blocked 'gh api graphql'" \
     "gh api -iX POST repos/o/r/pulls:::Blocked 'gh api'" \
     "gh api -if head=feat/x -if base=main repos/o/r/pulls:::Blocked 'gh api'" \
     "gh api /repos/o/r/merges -f base=main -f head=feat/x:::Blocked 'gh api'" \
@@ -2379,6 +2425,12 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "gh api graphql --field=query=@mut.graphql:::Blocked 'gh api graphql'" \
     "curl -X POST https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
     "curl -X POST 'https://{api}.github.com/repos/o/r/pulls':::Blocked 'curl'" \
+    "curl -X POST 'https://api.github.c[o-o]m/repos/o/r/pulls':::Blocked 'curl'" \
+    "curl -K $cfg_dir/evil.cfg:::Blocked 'curl' config file" \
+    "curl -K $cfg_dir/glob.cfg:::Blocked 'curl' config file" \
+    "cd $cfg_dir && curl -K evil.cfg:::Blocked 'curl' config file" \
+    "curl -K $cfg_dir/missing.cfg:::Blocked uninspectable 'curl --config'" \
+    "curl -K - < $cfg_dir/evil.cfg:::Blocked uninspectable 'curl --config'" \
     "echo 'url=https://api.github.com/repos/o/r/pulls' | curl -K -:::Blocked uninspectable 'curl --config'" \
     "curl -sX POST https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
     "curl -sd '{}' https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
@@ -2387,6 +2439,8 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "curl --request=POST https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
     "curl -T body.json https://api.github.com/repos/o/r/pulls:::Blocked 'curl'" \
     'curl -d '\''{"head":"feat/x"}'\'' https://API.GitHub.com/repos/o/r/pulls:::Blocked '\''curl'\''' \
+    "wget --post-data='{}' -i $cfg_dir/urls-evil.txt:::Blocked 'wget' input file" \
+    "wget --post-data='{}' -i $cfg_dir/missing-urls.txt:::Blocked uninspectable 'wget --input-file'" \
     "wget --post-data='{}' https://api.github.com/repos/o/r/merges:::Blocked 'wget'"
   do
     deny_cmd="${entry%%:::*}"
@@ -2431,12 +2485,20 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "curl -X POST https://api.github.com.evil.test/repos/o/r/pulls" \
     "curl -X POST https://evil.test/api.github.com" \
     "curl -X POST api.github.com.evil.test/repos/o/r/pulls" \
+    "curl -K $cfg_dir/benign.cfg" \
+    "cd $cfg_dir && curl -K benign.cfg" \
+    "curl -g -X POST 'https://api.github.c[o-o]m/repos/o/r/pulls'" \
+    "wget --post-data='{}' -i $cfg_dir/urls-benign.txt" \
     "echo ok | xargs echo" \
     "echo ok | xargs -I{} ls" \
+    "echo \$((1 + 2))" \
+    "git commit -m 'echo a > b'" \
     "git -c user.name=x commit -m ok" \
     "git --config-env=user.name=X commit -m ok" \
     "git config core.hooksPath" \
     "git config --get core.hooksPath" \
+    "git config get core.hooksPath" \
+    "git config list" \
     "git config --get alias.p" \
     "bash -c 'git status'" \
     'bash -c "bash -c '\''bash -c \"git status\"'\''"'
@@ -2517,6 +2579,12 @@ test_virtual_branch_and_pushd_state_tracking() {
     "pushd ../other-repo && popd -n && git push:::Direct push to main/master" \
     "builtin pushd ../other-repo && git push:::Direct push to main/master" \
     "command pushd ../other-repo && git push:::Direct push to main/master" \
+    "git </dev/null checkout main && git merge feat/x:::Direct git merge into main/master" \
+    "git checkout -t remotes/origin/main && git merge feat/x:::Direct git merge into main/master" \
+    "git symbolic-ref -qm msg HEAD refs/heads/main && git push:::Direct push to main/master" \
+    "env -C ../other-repo git merge feat/x:::Direct git merge into main/master" \
+    "env --chdir=../other-repo git push:::Direct push to main/master" \
+    "sudo -D ../other-repo git push:::Direct push to main/master" \
     "bash -c 'git checkout main && git merge feat/x':::Direct git merge into main/master"
   do
     deny_cmd="${entry%%:::*}"
@@ -2530,7 +2598,7 @@ test_virtual_branch_and_pushd_state_tracking() {
   done
 
   # 1b. Conditional / failing branch switches starting on main (other_repo) must NOT clear main
-  local main_deny_cmd
+  local main_deny_cmd main_reason
   for main_deny_cmd in \
     "git checkout nonexistent; git push" \
     "git checkout nonexistent; git merge feat/x" \
@@ -2546,6 +2614,11 @@ test_virtual_branch_and_pushd_state_tracking() {
       '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
       | "$PRE_COMMAND_GUARD")
     assert_json_field "$out" ".decision" "deny" "Conditional/failing checkout on main must stay denied: $main_deny_cmd"
+    main_reason=$(printf '%s' "$out" | jq -r '.reason // ""')
+    if [[ "$main_reason" != *"Direct push to main/master"* && "$main_reason" != *"Direct git merge into main/master"* ]]; then
+      echo "Expected main/master guard reason for '$main_deny_cmd', got: $main_reason" >&2
+      return 1
+    fi
   done
 
   # 2. File checkouts, feature switch, override semantics, and pushd+popd variants -> bare git push exercises is_protected_branch
@@ -2833,6 +2906,7 @@ EOF
 test_reference_transaction_hook_installer_branches() {
   python3 - "$REPO_ROOT/scripts/lib" <<'PYEOF'
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -2893,10 +2967,19 @@ with tempfile.TemporaryDirectory() as tmp:
     assert harness_core.ensure_reference_transaction_hook(r1) == "updated"
     assert "unset _HARNESS_REF_TX_BUFFERED _HARNESS_REF_TX_INPUT" in hook1.read_text(encoding="utf-8")
 
-    # 4. hook_path is a directory -> user_hook_preserved
+    # 4. hook_path is a directory or hooks dir is a symlink -> user_hook_preserved
     r_dir = make_repo("r_dir")
     (r_dir / ".git" / "hooks" / "reference-transaction").mkdir(parents=True)
     assert harness_core.ensure_reference_transaction_hook(r_dir) == "user_hook_preserved"
+
+    r_sym_dir = make_repo("r_sym_dir")
+    ext_hooks = base / "ext_hooks"
+    ext_hooks.mkdir()
+    hooks_p = r_sym_dir / ".git" / "hooks"
+    if hooks_p.exists():
+        shutil.rmtree(hooks_p)
+    hooks_p.symlink_to(ext_hooks)
+    assert harness_core.ensure_reference_transaction_hook(r_sym_dir) == "user_hook_preserved"
 
     # 5. Shebang variants (executable 0755): #!/bin/sh, #!/usr/bin/env -S bash, no-shebang, empty body, corrupt START-only -> chained; #!/bin/zsh or 0644 non-exec -> user_hook_preserved
     for name, content in [
