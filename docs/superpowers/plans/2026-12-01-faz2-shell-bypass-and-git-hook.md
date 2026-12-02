@@ -75,25 +75,15 @@ Expected: FAIL — `bash -c`, `eval`, `$x`, `git -c`, `gh api`, `curl` vb. mevcu
 - [ ] **Step 3: Özyinelemeli `-c` ve doğrudan bypass detektörlerini `scripts/lib/harness_core.py` içine ekle**
 
 `scripts/lib/harness_core.py` içinde:
-1. `MAX_SHELL_RECURSION_DEPTH = 3`, `_SHELL_C_EXES = frozenset(("bash", "sh", "zsh", "dash"))`, `_XARGS_BLOCKED_TARGETS = frozenset(("git", "gh", "sh", "bash", "zsh", "dash"))`.
-2. `_extract_shell_c_payload(tokens: list[str]) -> Optional[str]`:
+1. `MAX_SHELL_RECURSION_DEPTH = 3`, `_SHELL_C_EXES = frozenset(("bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "csh", "tcsh", "fish"))`, `_XARGS_BLOCKED_TARGETS = frozenset(("xargs", "git", "gh", "curl", "wget", "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "csh", "tcsh", "fish", "adb", "simctl", "xcrun", "npm", "pnpm", "yarn", "uv", "cargo", "dotnet"))`.
+2. `_inspect_shell_invocation_detailed(tokens: list[str])` / `_extract_shell_c_payload(tokens: list[str]) -> Optional[str]`:
    - `tokens` boş değilse `exe = os.path.basename(tokens[0])` kontrol et (`exe in _SHELL_C_EXES`).
-   - `--` görene kadar bayrakları tara; `-c` veya kısa bayrak kümesi içinde `c` (örn. `-lc`, `-ec`, `-xc`) gördüğünde hemen sonraki (veya bayrak sonrasındaki) payload string argümanını döndür; eksik argüman varsa `""` döndürerek fail-closed yakala.
-3. `_detect_direct_shell_bypass(raw_seg: str, tokens: list[str]) -> Optional[str]`:
-   - Tırnaksız komut adı konumu (`_scan_leading_unquoted_words(raw_seg)` ile lider atamalar ve wrapper'lar geçildikten sonraki ilk token):
-     - Komut token'ı tırnaksız iken `$var`, `${var}`, `$(...)`, `` `...` `` içeriyorsa deny nedeni dön.
-   - `tokens` üzerinde:
-     - `cmd_base == "eval"` -> deny.
-     - `cmd_base in ("source", ".")` ve sonraki argüman `<(` veya `>(` içeriyorsa ya da `tokens[0]` `<(` / `>(` ile başlıyorsa -> deny.
-     - `cmd_base == "xargs"` -> değer alan bayrakları (`-I`, `-L`, `-n`, `-P`, `-d`, `-E`, `-s`, `--max-args`, `--max-procs`, `--replace`, `--delimiter`) atlayıp hedef komut adını bul; `os.path.basename(target) in _XARGS_BLOCKED_TARGETS` ise deny.
-     - `cmd_base == "git"`:
-       - Global `-c` / `-c<kv>` / `--config-env=<k>=<v>` seçeneklerini tara; anahtar `alias.` veya `core.hookspath` (küçük harfe çevrilmiş) ile başlıyorsa deny.
-       - Alt komut `config` ise: `--get`, `--get-all`, `--get-regexp`, `--list`, `-l` gibi salt okuma bayrakları yoksa ve `core.hookspath` (case-insensitive) argümanı ile birlikte değer yazımı (veya `--unset`/`--unset-all`/`--replace-all`) varsa deny.
-     - `cmd_base == "gh"` ve alt komut `api`:
-       - Uç nokta yolunu normalleştir (`urllib.parse.urlsplit` ile path al, baş `/` temizle); yol `pulls`, `merges`, `git/refs` veya `refs` segmentlerini içeriyorsa (`re.search(r"(?:^|/)(pulls|merges|git/refs|refs)(?:/|$)", path)`) VE yazma metodu (`-X`/`--method` değeri `GET`/`HEAD` dışı veya örtük `-f`, `-F`, `--field`, `--raw-field`, `--input`) mevcutsa deny.
-     - `cmd_base in ("curl", "wget")`:
-       - Argümanlarda `api.github.com` host'unu (case-insensitive `urllib.parse.urlsplit` veya URL eşleşmesi) tespit et; açık yazma metodu (`-X`/`--request`/`--method` `POST`/`PUT`/`PATCH`/`DELETE`) veya örtük yazma bayrağı (`-d`, `--data*`, `-F`, `--form*`, `--json`, `-T`, `--upload-file`, `--post-data`, `--post-file`, `--body-data`, `--body-file`) varsa deny.
-4. `_expand_shell_c_segments(cmd_line: str, initial_cwd: Path, depth: int = 0) -> tuple[list[tuple[list[str], list[Path], str]], Optional[str]]`:
+   - `--` (ve `zsh -b`) görene kadar bayrakları tara; `-c` veya kısa bayrak kümesi içinde `c` (örn. `-lc`, `-ec`, `-xc`) gördüğünde (`csh`/`tcsh`/`fish` hemen sonraki operandı alır) payload string argümanını döndür; eksik argüman varsa `""` döndürerek fail-closed yakala. `--rcfile`/`--init-file` başlatma bayraklarını ayrı `startup_flag` olarak döndür.
+3. `_detect_direct_shell_bypass(...) -> Optional[str]` (alt yardımcılar `_check_shell_wrapper_and_stdin_bypass`, `_check_git_bypass`, `_check_gh_api_bypass`, `_check_http_client_bypass`):
+   - Tırnaksız veya çift tırnaklı komut adı konumu (`_scan_words_with_expansion` + `_parse_segment_wrappers` ile lider atamalar, `zsh` `noglob`/`nocorrect`/`-`/`=cmd` ve sarmalayıcılar geçildikten sonraki ilk token):
+     - Komut token'ı genişletme içeriyorsa deny nedeni dön.
+   - `tokens` üzerinde `eval`, `trap`, `alias`, `let`, `for`/`select`/`mapfile`, `printf -v`, `read`, `source`/stdin/`/dev/fd/*`, `xargs`, `git -c`/`--config-env`/`--exec-path`/`--upload-pack`/`--receive-pack`/`--exec`/`git config`/`git branch -dr`, `gh alias`/`gh api` (`/pulls`, `/merges`, `/refs`, `/contents`, `/merge-upstream`, `graphql`), `curl`/`wget` (`-K`/`--config`/`-e`/`--expand-*`/`{a,b}`/`api.github.com`) kurallarını uygula.
+4. `_expand_shell_c_segments(cmd_line: str, initial_cwd: Path, depth: int = 0, from_cond_shell: bool = False, inherited_stdin_redir: bool = False, parent_shell: str = "", written_targets: Optional[set[str]] = None) -> tuple[list[tuple[list[str], list[Path], str, bool, bool]], Optional[str]]`:
    - `depth > MAX_SHELL_RECURSION_DEPTH` ise `([], f"Blocked nested shell execution exceeding max recursion depth ({MAX_SHELL_RECURSION_DEPTH}).")` dön.
    - `_tokenize_raw_segments(cmd_line)` ve `iter_command_segments_with_possible_cwds` mantığını koordine ederek her segment için önce `_detect_direct_shell_bypass(raw_seg, seg)` çalıştır (eşleşirse hemen `([], reason)` dön).
    - `_extract_shell_c_payload(seg)` payload döndürdüyse: payload boş/ayrıştırılamazsa fail-closed deny dön; aksi halde her olası `seg_cwd` için `depth + 1` ile özyinelemeli olarak `_expand_shell_c_segments(payload, seg_cwd, depth + 1)` çağır ve genişletilmiş segmentleri sıraya ekle.
@@ -124,7 +114,7 @@ git commit -m "feat(guard): add recursive shell -c parsing and direct bypass den
 - Consumes: `iter_command_segments_with_possible_cwds(cmd_line: str, initial_cwd: Path)`, `_parse_git_invocation(seg: list[str], seg_cwd: Path)`, `evaluate_pre_command(...)`, `_expand_shell_c_segments(...)`
 - Produces:
   - `_apply_pushd_popd_segment(tokens: list[str], current_cwd: Path, prev_cwd: Path, dir_stack: list[Path]) -> tuple[Path, Path, bool]`
-  - `_parse_git_branch_switch(seg: list[str], subcmd: str, subcmd_idx: int) -> Optional[str]`
+  - `_parse_git_branch_switch(seg: list[str], subcmd: str, subcmd_idx: int, seg_ws: Optional[Path] = None) -> tuple[Optional[str], bool]`
   - `evaluate_pre_command` içinde `virtual_branches: dict[str, set[str]]` sanal dal haritası (tüm Git/PR kapıları etkin dal kümesini kontrol eder)
 
 - [ ] **Step 1: Sanal dal + `pushd` testlerini ve daemon parity testini yaz**
@@ -149,18 +139,18 @@ Expected: FAIL — `git checkout main && git merge feat/x` başlangıç dalı `f
 
 1. `iter_command_segments_with_possible_cwds(cmd_line: str, initial_cwd: Path)` (`harness_core.py:1090-1199`):
    - `cd` yanında `pushd` (ve `popd`) token'larını da izle: `pushd <dir>` için `_resolve_dir_arg(cw, target)` ile sonraki dizine geç ve `dir_stack`'e eski `cw`'yi ekle (`cd` ile aynı `delim` / `pipeline_uncertain` muhafazakâr kuralları uygulanır).
-2. `_parse_git_branch_switch(seg: list[str], subcmd: str, subcmd_idx: int) -> Optional[str]`:
-   - Yalnızca `subcmd in ("checkout", "switch")` için çalışır.
-   - `seg[subcmd_idx + 1 :]` üzerinde `--` varsa ve öncesinde konum argümanı yoksa dosya checkout'udur -> `None` dön.
-   - `checkout` için `-b`/`-B` ve `switch` için `-c`/`-C` bayraklarını destekle (bayrak değer alan `-b` / `--orphan` / `-t` gibi seçenekleri doğru ayrıştır; `git checkout <rev> -- <path>` gibi `--` içeren dosya checkout'larında `None` dön).
-   - `-` (önceki dal) geldiğinde muhafazakâr olarak `None` veya belirsiz işaretleyici dön.
-3. `evaluate_pre_command` (`harness_core.py:2460-2943`):
+2. `_parse_git_branch_switch(seg: list[str], subcmd: str, subcmd_idx: int, seg_ws: Optional[Path] = None) -> tuple[Optional[str], bool]`:
+   - `checkout`, `switch` ve `symbolic-ref HEAD` için `(branch, proven_switch)` döner.
+   - `seg[subcmd_idx + 1 :]` üzerinde `--` varsa ve öncesinde konum argümanı yoksa dosya checkout'udur -> `(None, False)` dön.
+   - `checkout` için `-b`/`-B`/`--orphan` ve `switch` için `-c`/`-C`/`--orphan` bayraklarını destekle; `--track`/`-t` uzak dal adından yerel dalı çöz; `git checkout <rev> -- <path>` durumunda `(None, False)` dön.
+   - `-` veya `@{-N}` geldiğinde `("-", False)` dön.
+3. `evaluate_pre_command` (`harness_core.py`):
    - `virtual_branches: dict[str, set[str]] = {}` tut; `ws_key = str(seg_ws)` için başlangıç değeri `{ctx["branch"]}`.
    - Gate 2 (`push`, `merge`) ve Gate 4 (`gh pr create`) değerlendirmelerinde `active_branch` yerine `effective_branches = virtual_branches.get(ws_key, {ctx["branch"]})` kullan:
      - `is_protected_branch = any(b in ("main", "master") for b in effective_branches)`
-     - Bir `git checkout` / `git switch` segmenti çalıştığında `switched = _parse_git_branch_switch(...)`:
-       - `switched` varsa ve segmentin ayırıcısı (`delim`) `&&` veya `;` / `""` ise `virtual_branches[ws_key] = {switched}` (koşullu `||` veya belirsiz pipeline durumunda `virtual_branches[ws_key].add(switched)` birleşimi).
-       - `switched == "-"` veya belirsiz ise mevcut küme korunup `"main"` riskine karşı muhafazakâr davranılabilir veya `ctx["branch"]` eklenir.
+     - Bir `git checkout` / `git switch` / `symbolic-ref HEAD` segmenti çalıştığında `(switched, proven_switch) = _parse_git_branch_switch(...)`:
+       - `switched` varsa ve yalnızca koşulsuz `&&` (tek CWD, koşullu blok dışı) ise `virtual_branches[ws_key] = {switched}`; `;`, `||` veya belirsiz pipeline durumunda `virtual_branches[ws_key].add(switched)` birleşimi yapılır.
+       - `switched == "-"` ise muhafazakâr olarak `"main"` riskine karşı kümeye eklenir.
    - Gate 4 (`gh pr create`) içinde `is_protected_branch` (`main` veya `master` kümede varsa) PR açılışını `deny` ile durdurur.
 
 - [ ] **Step 4: Hem `test-command-hooks.sh` hem `test-sidecar-daemon.sh` testlerini çalıştırıp geçtiğini doğrula**

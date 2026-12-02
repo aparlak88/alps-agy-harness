@@ -418,6 +418,9 @@ test_pr_only_main_blocks_direct_push_and_local_merge_when_remote_exists() {
       '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
       | "$PRE_COMMAND_GUARD")
     assert_json_field "$out_bypass_push" ".decision" "deny" "Wrapper/ANSI-C push to main must be denied: $bypass_push_cmd"
+    local bypass_reason
+    bypass_reason=$(printf '%s' "$out_bypass_push" | jq -r '.reason // ""')
+    [ -n "$bypass_reason" ] || { echo "Expected non-empty deny reason for '$bypass_push_cmd'" >&2; return 1; }
   done
 
   # 5c. I2: cd before '&' or '|' must not shift git push cwd into feature branch, plus cd -P/--/-/~/bare unit checks
@@ -430,10 +433,12 @@ test_pr_only_main_blocks_direct_push_and_local_merge_when_remote_exists() {
     '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
     | "$PRE_COMMAND_GUARD")
   assert_json_field "$out_cd_bg" ".decision" "deny" "cd before '&' must not move git push off main"
+  assert_contains "$(printf '%s' "$out_cd_bg" | jq -r '.reason // ""')" "Direct push to main/master" "cd before '&' must trigger main push gate"
   out_cd_pipe=$(jq -nc --arg ws "$repo" --arg cmd "cd \"$wt_cd\" | git push" \
     '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
     | "$PRE_COMMAND_GUARD")
   assert_json_field "$out_cd_pipe" ".decision" "deny" "cd before '|' must not move git push off main"
+  assert_contains "$(printf '%s' "$out_cd_pipe" | jq -r '.reason // ""')" "Direct push to main/master" "cd before '|' must trigger main push gate"
 
   local cond_cd_cmd out_cond_cd
   mkdir -p "$wt_cd/sub" "$repo/sub"
@@ -483,6 +488,12 @@ test_pr_only_main_blocks_direct_push_and_local_merge_when_remote_exists() {
       '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
       | "$PRE_COMMAND_GUARD")
     assert_json_field "$out_cond_cd" ".decision" "deny" "Conditional/invalid cd must not bypass main push gate: $cond_cd_cmd"
+    local cond_cd_reason
+    cond_cd_reason=$(printf '%s' "$out_cond_cd" | jq -r '.reason // ""')
+    if [[ "$cond_cd_reason" != *"Direct push to main/master"* && "$cond_cd_reason" != *"Blocked malformed"* ]]; then
+      echo "Conditional/invalid cd unexpected reason for '$cond_cd_cmd': $cond_cd_reason" >&2
+      return 1
+    fi
   done
 
   local out_valid_cd_push out_phys_lp_push out_phys_p_push
@@ -1074,6 +1085,22 @@ EOF
   log_content=$(cat "$mock_log")
   assert_contains "$log_content" "--update --no-viz" "Graphify must be invoked with --update --no-viz"
   [ -f "$repo/.harness/logs/graphify-hook.log" ] || { echo "Expected graphify-hook.log to exist" >&2; return 1; }
+
+  # 4b. PostToolUse parity for gh pr -R owner/repo create and bash -c 'gh pr create'
+  local post_cmd
+  for post_cmd in \
+    "gh pr -R o/r create --fill" \
+    "bash -c 'gh pr create --fill'"
+  do
+    rm -f "$state_dir/pr-audit-pending.json"
+    local p_post_parity out_post_parity
+    p_post_parity=$(jq -nc --arg ws "$repo" --arg cmd "$post_cmd" \
+      '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}, toolOutput: {output: "https://github.com/o/r/pull/99\n"}}')
+    out_post_parity=$(printf '%s' "$p_post_parity" | HARNESS_GRAPHIFY_BIN="$mock_graphify" "$POST_COMMAND_HOOKS")
+    assert_eq "{}" "$out_post_parity"
+    [ -f "$state_dir/pr-audit-pending.json" ] || { echo "Expected pr-audit-pending.json for '$post_cmd'" >&2; return 1; }
+    assert_json_field "$(cat "$state_dir/pr-audit-pending.json")" ".prUrl" "https://github.com/o/r/pull/99"
+  done
 
   # 5. Respect .harness-ignore
   touch "$repo/.harness-ignore"
@@ -2264,6 +2291,8 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
   printf 'url = "https://api.github.com/repos/o/r/pulls"\nrequest = POST\n' > "$cfg_dir/evil.cfg"
   printf 'url = "https://api.github.c[o-o]m/repos/o/r/pulls"\nrequest = POST\n' > "$cfg_dir/glob.cfg"
   printf 'url = "https://example.com/ok"\n' > "$cfg_dir/benign.cfg"
+  printf 'request = "POST"\ndata = "{}"\n' > "$cfg_dir/post.cfg"
+  printf 'variable = h=api.git\nvariable = t=hub.com\nexpand-url = "https://{{h}}{{t}}/repos/o/r/pulls"\n' > "$cfg_dir/var.cfg"
   printf 'url = "https://api.github.com/repos/o/r/pulls"\n' > "$cfg_dir/nested-inner.cfg"
   printf 'config = "%s/nested-inner.cfg"\n' "$cfg_dir" > "$cfg_dir/nested-outer.cfg"
   printf 'config: "%s/nested-inner.cfg"\n' "$cfg_dir" > "$cfg_dir/colon-outer.cfg"
@@ -2629,7 +2658,85 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     $'git $\'\\u0070ush\' origin HEAD:main:::Direct push to main/master' \
     "env -S 'unclosed:::malformed" \
     "env -S 'foo\\z' gh pr create --fill:::unsupported escape" \
-    "env -S 'foo\\' gh pr create --fill:::unterminated escape"
+    "env -S 'foo\\' gh pr create --fill:::unterminated escape" \
+    "env - git push origin main:::Direct push to main/master" \
+    "noglob git push origin main:::Direct push to main/master" \
+    "nocorrect git push origin main:::Direct push to main/master" \
+    "- git push origin main:::Direct push to main/master" \
+    "=git push origin main:::Direct push to main/master" \
+    $'cat <\\\n<\'EOF\'\nx\\\nEOF\ngit push origin main\nEOF:::Direct push to main/master' \
+    $'echo $(if case x in a)#\'\necho ok;; esac; then :; fi); git push origin main #\':::Direct push to main/master' \
+    "zsh -cb '--x; git push origin main' true:::Direct push to main/master" \
+    "csh -c '--x; git push origin main' true:::Direct push to main/master" \
+    "tcsh -c '--x; git push origin main' true:::Direct push to main/master" \
+    "fish -c '--x; git push origin main' true:::Direct push to main/master" \
+    "zsh --shinstdin dummy:::stdin" \
+    "zsh -o shinstdin dummy:::stdin" \
+    "tcsh -t dummy:::stdin" \
+    "dash -c '((git push origin main))':::Direct push to main/master" \
+    $'a=(); x="a[\\$(gh pr create --fill)]"; (( x )):::arithmetic' \
+    "for PS4 in '\$(git push origin main)'; do set -x; true; done:::Blocked 'for PS4'" \
+    "declare PS4[0]='\$(git push origin main)':::Blocked 'declare PS4'" \
+    "{ exec <<< 'git push origin main'; }; bash /dev/std[i]n:::stdin/fd|||heredoc/here-string" \
+    "bash /dev/std[i]n:::stdin/fd" \
+    "git --git-dir=.git --work-tree=/tmp push origin main:::Direct push to main/master" \
+    "git push origin 'HEAD@{2099-01-01 00:00:00}:refs/heads/main':::Direct push to main/master" \
+    "git push origin HEAD:heads/main:::Direct push to main/master" \
+    "git -c remote.origin.mirror=true push origin:::Blocked 'git -c remote.origin.mirror'" \
+    "git -c protocol.allow=always ls-remote 'ext::sh -c x' .:::Blocked 'git -c protocol.allow'" \
+    "git -c core.alternateRefsCommand=evil push origin:::Blocked 'git -c core.alternaterefscommand'" \
+    "git -c core.pager=evil log:::Blocked 'git -c core.pager'" \
+    "git -c core.editor=evil commit -m x:::Blocked 'git -c core.editor'" \
+    "git -c core.askpass=evil push origin:::Blocked 'git -c core.askpass'" \
+    "git -c sequence.editor=evil rebase -i HEAD:::Blocked 'git -c sequence.editor'" \
+    "git -c credential.helper=evil push origin:::Blocked 'git -c credential.helper'" \
+    "git -c credential.https://example.com.helper=evil push origin:::Blocked 'git -c credential.https://example.com.helper'" \
+    "git -c protocol.ext.allow=always ls-remote ext::sh .:::Blocked 'git -c protocol.ext.allow'" \
+    "git -c remote.origin.receivepack=evil push origin:::Blocked 'git -c remote.origin.receivepack'" \
+    "git -c branch.main.merge=refs/heads/feat/x pull:::Blocked 'git -c branch.main.merge'" \
+    "git -c gpg.x509.program=evil commit -S -m x:::Blocked 'git -c gpg.x509.program'" \
+    "git -c diff.x.textconv=evil show:::Blocked 'git -c diff.x.textconv'" \
+    "git -c diff.x.command=evil diff:::Blocked 'git -c diff.x.command'" \
+    "git -c difftool.x.cmd=evil difftool:::Blocked 'git -c difftool.x.cmd'" \
+    "git -c mergetool.x.cmd=evil mergetool:::Blocked 'git -c mergetool.x.cmd'" \
+    "git -c core.hookspath.x=evil status:::Blocked 'git -c core.hookspath.x'" \
+    "git -c filter.x.smudge=evil checkout:::Blocked 'git -c filter.x.smudge'" \
+    "git -c filter.x.process=evil checkout:::Blocked 'git -c filter.x.process'" \
+    "git -c difftool.x.path=evil difftool:::Blocked 'git -c difftool.x.path'" \
+    "git -c mergetool.x.path=evil mergetool:::Blocked 'git -c mergetool.x.path'" \
+    "git -c submodule.s.update=!evil submodule update:::Blocked 'git -c submodule.s.update'" \
+    "git ls-remote --upload-pack='sh -c x' .:::Blocked 'git --upload-pack'" \
+    "git push --receive-pack='sh -c x' origin feat/x:::Blocked 'git --receive-pack'" \
+    "git config --rename-section remote.origin remote.evil:::Blocked 'git config rename-section'" \
+    "git config --rename-section branch.main branch.evil:::Blocked 'git config rename-section'" \
+    "git config --rename-section push.default push.other:::Blocked 'git config rename-section'" \
+    "git config --rename-section filter.lfs filter.other:::Blocked 'git config rename-section'" \
+    "git config --add alias.p '!gh pr create':::Blocked 'git config'" \
+    "git config --replace-all core.hooksPath /tmp/e:::Blocked 'git config'" \
+    "FPATH=/tmp/evil zsh -c 'git status':::Blocked 'FPATH'" \
+    "ZDOTDIR=/tmp/evil zsh -c 'git status':::Blocked 'ZDOTDIR'" \
+    "PROMPT_COMMAND='gh pr create' bash -c 'git status':::Blocked 'PROMPT_COMMAND'" \
+    "BASHOPTS=extdebug bash -c 'git status':::Blocked 'BASHOPTS'" \
+    "GIT_CONFIG=/tmp/evil git status:::Blocked 'GIT_CONFIG'" \
+    "_HARNESS_REF_TX_INPUT=x git status:::Blocked '_HARNESS_REF_TX_INPUT'" \
+    "GIT_CONFIG_KEY_0=core.hooksPath git status:::Blocked 'GIT_CONFIG_KEY_0'" \
+    "CURL_HOME=/tmp/c curl https://api.github.com/zen:::Blocked 'CURL_HOME'" \
+    "WGETRC=/tmp/w wget https://api.github.com/zen:::Blocked 'WGETRC'" \
+    "sudo FOO=1 -n git push origin main:::Direct push to main/master" \
+    "gh api -X PUT repos/o/r/contents/x.txt -f branch=main:::Blocked 'gh api' write" \
+    "gh api -X POST repos/o/r/merge-upstream -f branch=main:::Blocked 'gh api' write" \
+    "gh api -X POST \"\$EP\" -f a=b:::Blocked 'gh api' write request to dynamic endpoint" \
+    "gh api graphql -f query=\"\$Q\":::Blocked 'gh api graphql'" \
+    "echo x | xargs adb logcat:::Blocked 'xargs' targeting restricted command 'adb'" \
+    "printf -v GIT_DIR $main_repo/.git; export GIT_DIR; git push origin main:::dynamic --git-dir" \
+    "git branch -dr origin/main:::Blocked 'git branch -dr" \
+    "git update-ref -d refs/remotes/origin/main:::Blocked 'git update-ref -d" \
+    "bash -c 'echo x > $cfg_dir/benign.cfg' && curl -K $cfg_dir/benign.cfg:::Blocked uninspectable 'curl --config'" \
+    $'curl -X POST "https://{x/y,api.github.com/repos/o/r/pulls,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33}":::Blocked \'curl\' write request' \
+    "wget -e 'postdata={}' https://api.github.com/repos/o/r/pulls:::Blocked 'wget' write request" \
+    "curl -K $cfg_dir/post.cfg https://api.github.com/repos/o/r/pulls:::Blocked 'curl' write request" \
+    "wget --config=$cfg_dir/post.cfg https://api.github.com/repos/o/r/pulls:::Blocked 'wget' write request" \
+    "curl -K $cfg_dir/var.cfg:::Blocked uninspectable 'curl --config'"
   do
     deny_cmd="${entry%:::*}"
     expected_reason="${entry##*:::}"
@@ -2656,6 +2763,29 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     | "$PRE_COMMAND_GUARD")
   assert_json_field "$out" ".decision" "deny" "/bin/bash -ec 'git merge feat/x' on main with remote must be denied"
   assert_contains "$(printf '%s' "$out" | jq -r '.reason // ""')" "Direct git merge into main/master" "Shell -ec merge must fail for merge guard reason"
+
+  # 2b. Local-only repo (no remote) merge -S / --gpg-sign / --ff-only must NOT skip walkthrough merge gate
+  local local_merge_repo local_m_cmd local_m_out
+  local_merge_repo=$(make_temp_repo)
+  echo "init" > "$local_merge_repo/README.md"
+  git -C "$local_merge_repo" add README.md
+  git -C "$local_merge_repo" commit -m "chore: init" --quiet
+  git -C "$local_merge_repo" checkout -b "feat/m" --quiet
+  echo "feat" > "$local_merge_repo/m.txt"
+  git -C "$local_merge_repo" add m.txt
+  git -C "$local_merge_repo" commit -m "feat: m" --quiet
+  git -C "$local_merge_repo" checkout main --quiet
+  for local_m_cmd in \
+    "git merge -S feat/m" \
+    "git merge --gpg-sign feat/m" \
+    "git merge --ff-only feat/m"
+  do
+    local_m_out=$(jq -nc --arg ws "$local_merge_repo" --arg cmd "$local_m_cmd" \
+      '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+      | "$PRE_COMMAND_GUARD")
+    assert_json_field "$local_m_out" ".decision" "deny" "Local-only merge flag must not bypass walkthrough gate: $local_m_cmd"
+    assert_contains "$(printf '%s' "$local_m_out" | jq -r '.reason // ""')" "walkthrough"
+  done
 
   # 3. False-positive allow guards (depth=3 boundary, host spoofing, quoted args, read-only ops)
   local allow_cmd
@@ -2699,6 +2829,10 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
     "git commit -m 'echo a > b'" \
     "git -c user.name=x commit -m ok" \
     "git --config-env=user.name=X commit -m ok" \
+    "git config user.name x" \
+    "git config rename-section foo bar" \
+    "gh api -X POST repos/o/r/issues -f title=hi" \
+    "gh api --method=HEAD repos/o/r/pulls" \
     "git config core.hooksPath" \
     "git config --get core.hooksPath" \
     "git config get core.hooksPath" \
@@ -2833,6 +2967,8 @@ test_virtual_branch_and_pushd_state_tracking() {
     "git checkout HEAD && git push" \
     "git checkout @ && git push" \
     "git checkout README.md && git merge feat/x" \
+    "git checkout @{-1} && git push" \
+    "git switch @{-1} && git merge feat/x" \
     "bash -c 'git checkout nonexistent' || git push"
   do
     out=$(jq -nc --arg ws "$other_repo" --arg cmd "$main_deny_cmd" \
@@ -3003,6 +3139,59 @@ test_reference_transaction_git_hook_blocks_local_main_and_chains_user_hook() {
   [ "$rc_non_orig" -ne 0 ] || { echo "main with untracked non-origin remote ref refs/remotes/upstream/main must be blocked" >&2; return 1; }
   assert_contains "$non_orig_err" "[alps-agy-harness] Blocked local update to protected branch 'main'" "Non-origin remote block must emit harness reason"
 
+  # 3c. Additional ref-updating git commands (branch -f, update-ref, checkout -B, reset --hard), multi-line / no-newline stdin, non-protected refs, deleted remote-tracking ref
+  local rc_extra err_extra main_head feat_head
+  main_head=$(git -C "$repo" rev-parse main)
+  feat_head=$(git -C "$repo" rev-parse feat/x)
+  git -C "$repo" checkout feat/x --quiet
+  for extra_case in "branch" "update-ref" "checkout-B"; do
+    set +e
+    case "$extra_case" in
+      branch)     err_extra=$(git -C "$repo" branch -f main "$feat_head" 2>&1 >/dev/null) ;;
+      update-ref) err_extra=$(git -C "$repo" update-ref refs/heads/main "$feat_head" 2>&1 >/dev/null) ;;
+      checkout-B) err_extra=$(git -C "$repo" checkout -B main "$feat_head" 2>&1 >/dev/null) ;;
+    esac
+    rc_extra=$?
+    set -e
+    [ "$rc_extra" -ne 0 ] || { echo "git $extra_case on main must be blocked by reference-transaction" >&2; return 1; }
+    assert_contains "$err_extra" "[alps-agy-harness] Blocked local update to protected branch 'main'" "git $extra_case block reason"
+  done
+  git -C "$repo" checkout main --quiet
+  set +e
+  err_extra=$(git -C "$repo" reset --hard "$feat_head" 2>&1 >/dev/null)
+  rc_extra=$?
+  set -e
+  [ "$rc_extra" -ne 0 ] || { echo "git reset --hard on main must be blocked by reference-transaction" >&2; return 1; }
+  assert_contains "$err_extra" "[alps-agy-harness] Blocked local update to protected branch 'main'" "git reset block reason"
+  assert_eq "$main_head" "$(git -C "$repo" rev-parse main)" "main ref unchanged after blocked branch/update-ref/checkout-B/reset"
+
+  # Multi-line stdin & missing trailing newline on protected ref
+  set +e
+  (cd "$repo" && printf '1111111111111111111111111111111111111111 %s refs/heads/feat/ok\n%s %s refs/heads/main' "$feat_head" "$main_head" "$feat_head" | "$hook_path" prepared >/dev/null 2>&1)
+  rc_extra=$?
+  set -e
+  [ "$rc_extra" -ne 0 ] || { echo "Multi-line stdin without trailing newline touching main must exit non-zero" >&2; return 1; }
+
+  # Non-protected similar ref names must stay allowed
+  (cd "$repo" && printf '1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 refs/heads/main-x\n' | "$hook_path" prepared)
+  (cd "$repo" && printf '1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 refs/heads/feature/main\n' | "$hook_path" prepared)
+  (cd "$repo" && printf '1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 refs/tags/main\n' | "$hook_path" prepared)
+
+  # Deleting refs/remotes/origin/main must still fail closed on existing born repo with configured remote
+  local del_ref_repo del_ref_err rc_del_ref=0
+  del_ref_repo=$(make_temp_repo)
+  git -C "$del_ref_repo" remote add origin "$bare_remote"
+  git -C "$del_ref_repo" fetch origin --quiet
+  git -C "$del_ref_repo" checkout -B main origin/main --quiet
+  jq -nc --arg ws "$del_ref_repo" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
+  git -C "$del_ref_repo" update-ref -d refs/remotes/origin/main
+  set +e
+  del_ref_err=$(git -C "$del_ref_repo" commit --allow-empty --no-verify -m "after deleting remote ref" 2>&1 >/dev/null)
+  rc_del_ref=$?
+  set -e
+  [ "$rc_del_ref" -ne 0 ] || { echo "Commit after deleting remote-tracking ref must still fail closed" >&2; return 1; }
+  assert_contains "$del_ref_err" "[alps-agy-harness] Blocked local update to protected branch 'main'"
+
   # Repo with remote configured but no remote refs yet intentionally allows initial commit
   local unpushed_repo
   unpushed_repo=$(make_temp_repo)
@@ -3012,7 +3201,15 @@ test_reference_transaction_git_hook_blocks_local_main_and_chains_user_hook() {
   git -C "$unpushed_repo" add first.txt
   git -C "$unpushed_repo" commit -m "initial before first push" --quiet
 
-  # 4. Fast-forward pull from origin/main must succeed
+  # 4. Fast-forward pull from origin/main and untracked non-origin upstream/main must succeed
+  local ff_non_orig="$root_dir/ff-non-orig"
+  git clone --quiet "$bare_remote" "$ff_non_orig"
+  git -C "$ff_non_orig" config user.name "Harness Test"
+  git -C "$ff_non_orig" config user.email "harness@test.local"
+  git -C "$ff_non_orig" remote rename origin upstream
+  git -C "$ff_non_orig" branch --unset-upstream main
+  jq -nc --arg ws "$ff_non_orig" '{workspacePaths: [$ws]}' | "$session_start" >/dev/null
+
   clone2="$root_dir/clone2"
   git clone --quiet "$bare_remote" "$clone2"
   git -C "$clone2" config user.name "Harness Test"
@@ -3026,6 +3223,8 @@ test_reference_transaction_git_hook_blocks_local_main_and_chains_user_hook() {
   remote_head=$(git -C "$clone2" rev-parse HEAD)
   git -C "$repo" pull --ff-only origin main --quiet
   assert_eq "$remote_head" "$(git -C "$repo" rev-parse HEAD)" "git pull --ff-only origin main must succeed"
+  git -C "$ff_non_orig" pull --ff-only upstream main --quiet
+  assert_eq "$remote_head" "$(git -C "$ff_non_orig" rev-parse HEAD)" "git pull --ff-only from non-origin remote must succeed"
 
   # 5. Remote-less local-only repo must remain unblocked
   local local_repo
@@ -3071,12 +3270,15 @@ EOF
   assert_eq "$chained_before" "$chained_after" "Second session-start on chained hook must be idempotent"
 
   set +e
-  git -C "$repo_u1" commit --allow-empty --no-verify -m "blocked after user hook" >/dev/null 2>&1
+  local err_u1
+  err_u1=$(git -C "$repo_u1" commit --allow-empty --no-verify -m "blocked after user hook" 2>&1 >/dev/null)
   rc_u1=$?
   set -e
   [ "$rc_u1" -ne 0 ] || { echo "Harness block must still enforce after user hook exit 0" >&2; return 1; }
+  assert_contains "$err_u1" "[alps-agy-harness] Blocked local update to protected branch 'main'" "Chained user hook must emit harness stderr block"
   [ -s "$marker_u1" ] || { echo "User hook must have executed and recorded stdin" >&2; return 1; }
   assert_contains "$(cat "$marker_u1")" "prepared|" "User hook must receive phase and stdin line"
+  assert_contains "$(cat "$marker_u1")" "refs/heads/main" "User hook must receive target ref line on stdin"
 
   # 6b. User bash hook returning exit 7 must preserve exact exit code 7
   local repo_u2 hook_u2 rc_u2=0
@@ -3268,6 +3470,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert harness_core._REFERENCE_TRANSACTION_USER_CHAIN_MARKER in chained
         if name == "empty":
             assert "\n:\n" in chained
+        assert harness_core.ensure_reference_transaction_hook(rx) == "unchanged", f"re-run {name}"
+        subprocess.run(["bash", "-n", str(hx)], check=True)
         assert not (rx / ".git" / "hooks" / "reference-transaction.user").exists()
 
     r_nonexec_user = make_repo("r_nonexec_user")
@@ -3303,8 +3507,32 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     os.chmod(hinv, 0o755)
     assert harness_core.ensure_reference_transaction_hook(r_inv) == "chained"
+    assert harness_core.ensure_reference_transaction_hook(r_inv) == "unchanged"
+    subprocess.run(["bash", "-n", str(hinv)], check=True)
 
-    # 8. Concurrent thread calls to ensure_reference_transaction_hook via Barrier(2) must not collide
+    # 8. _write_hook_atomic rollback preserves original bytes and cleans up temp files on OSError
+    r_rb = make_repo("r_rb")
+    hrb = r_rb / ".git" / "hooks" / "reference-transaction"
+    orig_bytes = b"#!/usr/bin/env bash\necho original\n"
+    hrb.write_bytes(orig_bytes)
+    for fn_name in ("replace", "chmod"):
+        orig_fn = getattr(os, fn_name)
+        def _boom(*args, **kwargs):
+            raise OSError(f"injected {fn_name} failure")
+        setattr(os, fn_name, _boom)
+        try:
+            raised = False
+            try:
+                harness_core._write_hook_atomic(hrb, "#!/usr/bin/env bash\necho new\n")
+            except OSError:
+                raised = True
+            assert raised, f"Expected OSError from os.{fn_name}"
+        finally:
+            setattr(os, fn_name, orig_fn)
+        assert hrb.read_bytes() == orig_bytes
+        assert not list((r_rb / ".git" / "hooks").glob("*.tmp.*"))
+
+    # 9. Concurrent thread calls to ensure_reference_transaction_hook via Barrier(2) must not collide
     import threading
     r_conc = make_repo("r_conc")
     barrier = threading.Barrier(2)
@@ -3322,8 +3550,186 @@ with tempfile.TemporaryDirectory() as tmp:
     t1.join(); t2.join()
     assert not errors, errors
     assert len(results) == 2
+    assert set(results) <= {"installed", "unchanged"}, results
+    conc_hook = r_conc / ".git" / "hooks" / "reference-transaction"
+    expected_standalone = (
+        "#!/usr/bin/env bash\nunset _HARNESS_REF_TX_BUFFERED _HARNESS_REF_TX_INPUT\n"
+        + harness_core._build_reference_transaction_harness_block()
+        + "\n"
+    )
+    assert conc_hook.read_text(encoding="utf-8") == expected_standalone
+    assert conc_hook.stat().st_mode & stat.S_IXUSR
     assert not list((r_conc / ".git" / "hooks").glob("*.tmp.*"))
 PYEOF
+}
+
+test_git_failure_and_timeout_paths_fail_closed() {
+  [ -x "$PRE_COMMAND_GUARD" ] || { echo "pre-command-guard.sh missing: $PRE_COMMAND_GUARD" >&2; return 1; }
+  export HARNESS_DISABLE_DAEMON=1
+
+  local real_git root_dir shim_dir repo out
+  real_git=$(command -v git)
+  root_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-gitfail.XXXXXX")
+  echo "$root_dir" >> "$_HARNESS_TEMP_TRACKER"
+  shim_dir="$root_dir/shim-bin"
+  mkdir -p "$shim_dir"
+
+  repo=$(make_temp_repo)
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" checkout -b "feat/fail" --quiet
+  mkdir -p "$repo/docs/walkthroughs"
+  cat <<'EOF' > "$repo/docs/walkthroughs/2026-12-02-fail.md"
+# Walkthrough
+## 1. Mimari
+```mermaid
+flowchart TD
+  A --> B
+```
+```mermaid
+flowchart TD
+  C --> D
+```
+## Dosya Bazlı Değişiklik Analizi
+### `docs/note.md` — [ÜRETİLDİ] (`Test`)
+- **Ne Değişti / Ne Üretildi?:** Git hata ve zaman aşımı yollarını doğrulamak için test dokümanı üretildi.
+- **Neden Değişti / Neden Üretildi?:** allowedFiles diff hatası testini yalıtımlı olarak çalıştırmak için eklendi.
+## Somut Doğrulama Kanıtları
+- `bash tests/run-all.sh` — 9/9 PASS
+## Teknik Terimler Sözlüğü
+| Terim | Açıklama |
+| :--- | :--- |
+| **Test** | Deneme |
+EOF
+  cat <<'EOF' > "$repo/docs/note.md"
+# Note
+## Teknik Terimler Sözlüğü
+| Terim | Açıklama |
+| :--- | :--- |
+| **Test** | Deneme |
+EOF
+  git -C "$repo" add docs/
+  git -C "$repo" commit -m "docs: walkthrough" --quiet
+
+  local fail_flag="$root_dir/fail-mode" diff_count_file="$root_dir/diff-count"
+  cat <<EOF > "$shim_dir/git"
+#!/usr/bin/env bash
+mode=""
+[ -f "$fail_flag" ] && mode=\$(cat "$fail_flag")
+sub=""
+for a in "\$@"; do
+  case "\$a" in
+    -C) ;;
+    *)
+      if [ "\${prev:-}" = "-C" ]; then
+        prev=""
+        continue
+      fi
+      case "\$a" in
+        -*) ;;
+        *) sub="\$a"; break ;;
+      esac
+      ;;
+  esac
+  prev="\$a"
+done
+if [ "\$mode" = "timeout-remote" ] && [ "\$sub" = "remote" ]; then
+  sleep 2
+  exit 1
+fi
+if [ "\$mode" = "fail-remote" ] && [ "\$sub" = "remote" ]; then
+  echo "injected remote failure" >&2
+  exit 1
+fi
+if [ "\$mode" = "fail-diff" ] && [ "\$sub" = "diff" ]; then
+  echo "injected diff failure" >&2
+  exit 1
+fi
+if [ "\$mode" = "fail-status" ] && [ "\$sub" = "status" ]; then
+  echo "injected status failure" >&2
+  exit 1
+fi
+if [ "\$mode" = "fail-allowed-diff" ] && [ "\$sub" = "diff" ]; then
+  cnt=0
+  [ -f "$diff_count_file" ] && cnt=\$(cat "$diff_count_file")
+  cnt=\$((cnt + 1))
+  printf '%s' "\$cnt" > "$diff_count_file"
+  if [ "\$cnt" -ge 3 ]; then
+    echo "injected allowedFiles diff failure" >&2
+    exit 1
+  fi
+fi
+exec "$real_git" "\$@"
+EOF
+  chmod +x "$shim_dir/git"
+
+  # 1. _run_git timeout (rc 124) on remote check -> fail closed on git push & git merge on main
+  git -C "$repo" checkout main --quiet
+  printf 'timeout-remote' > "$fail_flag"
+  out=$(PATH="$shim_dir:$PATH" HARNESS_GIT_TIMEOUT_SEC=1 jq -nc --arg ws "$repo" --arg cmd "git push" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+    | PATH="$shim_dir:$PATH" HARNESS_GIT_TIMEOUT_SEC=1 "$PRE_COMMAND_GUARD")
+  assert_json_field "$out" ".decision" "deny" "Timeout on git remote check must deny git push"
+  assert_contains "$(printf '%s' "$out" | jq -r '.reason // ""')" "Unable to verify git remotes"
+
+  printf 'fail-remote' > "$fail_flag"
+  out=$(jq -nc --arg ws "$repo" --arg cmd "git merge feat/fail" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+    | PATH="$shim_dir:$PATH" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out" ".decision" "deny" "Failure on git remote check must deny git merge"
+  assert_contains "$(printf '%s' "$out" | jq -r '.reason // ""')" "Unable to verify git remotes"
+
+  # 2. Merge diff failure -> fail closed
+  printf 'fail-diff' > "$fail_flag"
+  out=$(jq -nc --arg ws "$repo" --arg cmd "git merge feat/fail" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+    | PATH="$shim_dir:$PATH" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out" ".decision" "deny" "git diff failure during local merge must deny"
+  assert_contains "$(printf '%s' "$out" | jq -r '.reason // ""')" "unable to inspect branch diff"
+
+  # 3. PR create on branch with unresolvable base branch (no main/master) -> deny
+  rm -f "$fail_flag"
+  local nobase_repo
+  nobase_repo=$(make_temp_repo)
+  git -C "$nobase_repo" checkout -b "feat/nobase" --quiet
+  echo "x" > "$nobase_repo/x.txt"
+  git -C "$nobase_repo" add x.txt
+  git -C "$nobase_repo" commit -m "feat: nobase" --quiet
+  out=$(jq -nc --arg ws "$nobase_repo" --arg cmd "gh pr create --fill" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+    | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out" ".decision" "deny" "gh pr create without base branch must deny"
+  assert_contains "$(printf '%s' "$out" | jq -r '.reason // ""')" "cannot resolve base branch"
+
+  # 4. PR create on git status failure and git diff failure -> deny
+  git -C "$repo" checkout "feat/fail" --quiet
+  printf 'fail-status' > "$fail_flag"
+  out=$(jq -nc --arg ws "$repo" --arg cmd "gh pr create --fill" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+    | PATH="$shim_dir:$PATH" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out" ".decision" "deny" "git status failure in gh pr create must deny"
+  assert_contains "$(printf '%s' "$out" | jq -r '.reason // ""')" "unable to verify working tree status"
+
+  printf 'fail-diff' > "$fail_flag"
+  out=$(jq -nc --arg ws "$repo" --arg cmd "gh pr create --fill" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+    | PATH="$shim_dir:$PATH" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out" ".decision" "deny" "git diff failure in gh pr create must deny"
+  assert_contains "$(printf '%s' "$out" | jq -r '.reason // ""')" "unable to inspect PR diff"
+
+  # 5. PR create with stamps present + allowedFiles check when allowedFiles git diff fails -> deny
+  rm -f "$fail_flag"
+  "$REPO_ROOT/scripts/stamp-gate.sh" canon --verdict PASS --allow-file "docs/note.md" --workspace "$repo" >/dev/null
+  "$REPO_ROOT/scripts/stamp-gate.sh" security --verdict PASS --critical 0 --important 0 --workspace "$repo" >/dev/null
+  "$REPO_ROOT/scripts/stamp-gate.sh" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model claude-sonnet-4 --workspace "$repo" >/dev/null
+  rm -f "$diff_count_file"
+  printf 'fail-allowed-diff' > "$fail_flag"
+  out=$(jq -nc --arg ws "$repo" --arg cmd "gh pr create --fill" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' \
+    | PATH="$shim_dir:$PATH" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out" ".decision" "deny" "allowedFiles git diff failure must deny"
+  assert_contains "$(printf '%s' "$out" | jq -r '.reason // ""')" "unable to verify allowedFiles scope"
 }
 
 run_tests "$@"

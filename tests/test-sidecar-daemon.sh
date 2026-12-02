@@ -2176,18 +2176,26 @@ os.environ["HARNESS_SWARM_RESUME_TIMEOUT_SEC"] = "10"
 assert harness_core._stale_resuming_threshold_sec() == 40.0, harness_core._stale_resuming_threshold_sec()
 PYEOF
 
-  local parity_sock_dir parity_data_dir parity_sock parity_dpid parity_repo parity_qfile started_200 c_before c_after cyc_delta
+  local parity_sock_dir parity_data_dir parity_sock parity_dpid parity_repo parity_qfile started_200 c_before c_after cyc_delta parity_agy parity_agy_flag
   parity_sock_dir=$(mktemp -d "/tmp/hd-swq-par.XXXXXX")
   parity_data_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-swq-pard.XXXXXX")
   _TD_DIRS+=("$parity_sock_dir" "$parity_data_dir")
   parity_sock="$parity_sock_dir/d.sock"
+  parity_agy_flag="$parity_data_dir/agy_ran"
+  parity_agy="$parity_data_dir/mock-parity-agy.sh"
+  cat <<EOF > "$parity_agy"
+#!/usr/bin/env bash
+touch "$parity_agy_flag"
+exit 0
+EOF
+  chmod +x "$parity_agy"
 
   HARNESS_DAEMON_SOCK="$parity_sock" \
   HARNESS_DAEMON_DATA_DIR="$parity_data_dir" \
   HARNESS_SKIP_SHELL_PATH_SYNC="1" \
-  HARNESS_DAEMON_POLL_INTERVAL_SEC="30" \
+  HARNESS_DAEMON_POLL_INTERVAL_SEC="0.2" \
   HARNESS_SWARM_RESUME_TIMEOUT_SEC="300" \
-  HARNESS_AGY_BIN="$always_ok_agy" \
+  HARNESS_AGY_BIN="$parity_agy" \
   python3 -B "$DAEMON_PY" >/dev/null 2>&1 &
   parity_dpid=$!
   _TD_PIDS+=("$parity_dpid")
@@ -2201,10 +2209,17 @@ PYEOF
 
   c_before=$(curl -fsS --unix-socket "$parity_sock" "http://localhost/health" | jq -r '.watcherCycles // 0')
   jq -nc --arg ws "$parity_repo" '{workspace: $ws}' | curl -fsS --unix-socket "$parity_sock" -H "Content-Type: application/json" -X POST --data-binary @- "http://localhost/event/swarm-quota-wait" >/dev/null
-  sleep 0.5
-  c_after=$(curl -fsS --unix-socket "$parity_sock" "http://localhost/health" | jq -r '.watcherCycles // 0')
+  local target_cyc=$((c_before + 2)) poll_i=0
+  c_after="$c_before"
+  while [ "$poll_i" -lt 40 ]; do
+    c_after=$(curl -fsS --unix-socket "$parity_sock" "http://localhost/health" | jq -r '.watcherCycles // 0')
+    [ "$c_after" -ge "$target_cyc" ] && break
+    sleep 0.1
+    poll_i=$((poll_i + 1))
+  done
   cyc_delta=$((c_after - c_before))
-  [ "$cyc_delta" -lt 5 ] || { echo "Expected non-stale resuming under HARNESS_SWARM_RESUME_TIMEOUT_SEC=300 not to spin watcher_loop (cyc_delta=$cyc_delta)" >&2; return 1; }
+  [ "$cyc_delta" -ge 2 ] || { echo "Expected watcher_loop to evaluate at least 2 cycles deterministically (cyc_delta=$cyc_delta)" >&2; return 1; }
+  [ ! -e "$parity_agy_flag" ] || { echo "Non-stale resuming (200s < 330s) must never invoke agy takeover" >&2; return 1; }
   assert_json_field "$parity_qfile" ".status" "resuming" "Non-stale resuming (200s < 330s) must not trigger premature takeover"
   assert_json_field "$parity_qfile" ".attemptCount" "0" "Non-stale resuming (200s < 330s) must not increment attemptCount"
 }
@@ -2280,6 +2295,7 @@ test_faz2_bypass_and_virtual_branch_daemon_parity() {
     off_out=$(printf '%s' "$payload" | HARNESS_DISABLE_DAEMON=1 "$PRE_COMMAND_GUARD" | jq -c .)
     assert_json_field "$on_out" ".decision" "deny" "Daemon must deny Faz 2 bypass: $cmd"
     assert_json_field "$off_out" ".decision" "deny" "Cold fallback must deny Faz 2 bypass: $cmd"
+    [ -n "$(printf '%s' "$on_out" | jq -r '.reason // ""')" ] || { echo "Expected non-empty deny reason for: $cmd" >&2; return 1; }
     assert_eq "$off_out" "$on_out" "Daemon and cold fallback JSON must match for: $cmd"
   done
 
@@ -2317,11 +2333,16 @@ test_faz2_bypass_and_virtual_branch_daemon_parity() {
   [ -x "$repo/.git/hooks/reference-transaction" ] || { echo "Daemon session-start must install reference-transaction hook" >&2; return 1; }
 
   if ! _should_skip_nonexec_mode_for_root; then
-    local ro_repo
+    local ro_repo ro_on_out ro_off_out
     ro_repo=$(make_temp_repo)
     chmod 0555 "$ro_repo/.git/hooks"
-    jq -nc --arg ws "$ro_repo" '{workspacePaths: [$ws]}' | HARNESS_DAEMON_SOCK="$sock_path" "$ss_script" >/dev/null
+    ro_on_out=$(jq -nc --arg ws "$ro_repo" '{workspacePaths: [$ws]}' | HARNESS_DAEMON_SOCK="$sock_path" "$ss_script")
+    ro_off_out=$(jq -nc --arg ws "$ro_repo" '{workspacePaths: [$ws]}' | HARNESS_DISABLE_DAEMON=1 "$ss_script")
     chmod 0755 "$ro_repo/.git/hooks"
+    [ ! -e "$ro_repo/.git/hooks/reference-transaction" ] || { echo "Read-only hooks dir must not contain installed hook" >&2; return 1; }
+    assert_contains "$ro_on_out" "main" "Daemon session-start must still emit valid payload containing branch on read-only hooks dir"
+    assert_contains "$ro_off_out" "main" "Cold fallback session-start must still emit valid payload containing branch on read-only hooks dir"
+    curl -fsS --unix-socket "$sock_path" "http://localhost/health" >/dev/null || { echo "Daemon must stay healthy after read-only hooks OSError" >&2; return 1; }
   fi
 }
 

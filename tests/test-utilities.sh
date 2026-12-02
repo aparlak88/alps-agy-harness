@@ -1101,6 +1101,49 @@ EOF
   rm -f "$tmp_repo/.git/hooks"
   mkdir -p "$tmp_repo/.git/hooks"
 
+  # 5d. Unreadable hook (chmod 0000) -> WARN, healthy: true; ~/evil hooksPath -> FAIL; absolute default hooksPath -> OK
+  if ! _should_skip_nonexec_mode_for_root; then
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp_repo/.git/hooks/reference-transaction"
+    chmod 0000 "$tmp_repo/.git/hooks/reference-transaction"
+    local warn_unreadable_json rc_unr=0
+    warn_unreadable_json=$(TYPESAFE_API_KEY="test_key" \
+                           HARNESS_CONFIG_DIR="$mock_cfg" \
+                           HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                           PATH="$mock_bin_dir:$PATH" \
+                           "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json) || rc_unr=$?
+    chmod 0755 "$tmp_repo/.git/hooks/reference-transaction"
+    assert_eq "0" "$rc_unr" "Doctor must exit 0 with WARN on unreadable hook"
+    assert_json_field "$warn_unreadable_json" ".healthy" "true"
+    assert_json_field "$warn_unreadable_json" '.checks[] | select(.name=="git_hooks") | .status' "WARN"
+    assert_contains "$(printf '%s' "$warn_unreadable_json" | jq -r '.checks[] | select(.name=="git_hooks") | .message')" "Unable to read"
+    rm -f "$tmp_repo/.git/hooks/reference-transaction"
+  fi
+
+  # shellcheck disable=SC2088
+  git -C "$tmp_repo" config core.hooksPath "~/evil-hooks"
+  local fail_tilde_json rc_tilde=0
+  fail_tilde_json=$(TYPESAFE_API_KEY="test_key" \
+                    HARNESS_CONFIG_DIR="$mock_cfg" \
+                    HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                    PATH="$mock_bin_dir:$PATH" \
+                    "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json) || rc_tilde=$?
+  assert_eq "1" "$rc_tilde" "Doctor must exit 1 with FAIL on ~/evil-hooks core.hooksPath"
+  assert_json_field "$fail_tilde_json" ".healthy" "false"
+  assert_json_field "$fail_tilde_json" '.checks[] | select(.name=="git_hooks") | .status' "FAIL"
+
+  jq -nc --arg ws "$tmp_repo" '{workspacePaths: [$ws]}' | HARNESS_DISABLE_DAEMON=1 "$REPO_ROOT/scripts/hooks/session-start.sh" >/dev/null
+  git -C "$tmp_repo" config core.hooksPath "$tmp_repo/.git/hooks"
+  local ok_abs_json rc_abs=0
+  ok_abs_json=$(TYPESAFE_API_KEY="test_key" \
+                HARNESS_CONFIG_DIR="$mock_cfg" \
+                HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                PATH="$mock_bin_dir:$PATH" \
+                "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json) || rc_abs=$?
+  git -C "$tmp_repo" config --unset core.hooksPath
+  assert_eq "0" "$rc_abs" "Doctor must exit 0 when absolute core.hooksPath matches default hooks dir"
+  assert_json_field "$ok_abs_json" ".healthy" "true"
+  assert_json_field "$ok_abs_json" '.checks[] | select(.name=="git_hooks") | .status' "OK"
+
   # 6. Non-git directory -> INFO, healthy: true
   local non_git_dir non_git_json rc_ng=0
   non_git_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-doc-nongit.XXXXXX")

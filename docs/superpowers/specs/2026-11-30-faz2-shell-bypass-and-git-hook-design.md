@@ -3,7 +3,7 @@
 **Tarih:** 2026-11-30  
 **Dal:** `feat/faz2-shell-bypass-and-git-hook` *(Faz 1 sonrası)*  
 **Durum:** Onaylandı ve Uygulandı  
-**Kapsam:** `scripts/lib/harness_core.py`, `scripts/hooks/session-start.sh`, `scripts/hooks/pre-command-guard.sh`, `sidecars/harness-daemon/daemon.py`, `tests/test-command-hooks.sh`, `tests/test-sidecar-daemon.sh`, `tests/test-utilities.sh`
+**Kapsam:** `scripts/lib/harness_core.py`, `tests/test-command-hooks.sh`, `tests/test-sidecar-daemon.sh`, `tests/test-utilities.sh` *(`scripts/hooks/session-start.sh`, `scripts/hooks/pre-command-guard.sh` ve `sidecars/harness-daemon/daemon.py` aynı `harness_core` çekirdeğini paylaşır)*
 
 ---
 
@@ -83,8 +83,8 @@ flowchart TD
 - `iter_command_segments_with_possible_cwds` genişletilerek `pushd` da `cd` gibi dizin yığınıyla izlenir.
 - `evaluate_pre_command` içinde her çalışma alanı (`seg_ws`) için bir `virtual_branches: dict[str, set[str]]` haritası tutulur (başlangıçta `get_branch_name(seg_ws)`).
 - Bir segment `git checkout <branch>` veya `git switch <branch>` (bayrakları ve `-b`/`-c` yeni dal argümanlarını doğru ayrıştırarak; dosya checkout'u `git checkout -- <file>` ile karıştırmadan) içerdiğinde `virtual_branches[ws_key]` güncellenir:
-  - `&&` ve `;` sonrasında yeni dal aktif kabul edilir.
-  - `||` veya belirsiz akışta muhafazakâr yaklaşımla olası dallar birleşimi (`{"feat/x", "main"}`) korunur; herhangi biri `main`/`master` ise koruma tetiklenir.
+  - Yalnızca koşulsuz `&&` sonrasında yeni dal aktif kabul edilir.
+  - `;`, `||` veya belirsiz akışta muhafazakâr yaklaşımla olası dallar birleşimi (`{"feat/x", "main"}`) korunur; herhangi biri `main`/`master` ise koruma tetiklenir.
 
 ### 4.3 Git Seviyesinde İkinci Katman: `reference-transaction`
 - **Kurulum (`session-start`):** `git rev-parse --git-common-dir` ile ortak `.git/hooks` yolu bulunur (tüm linked worktree'leri otomatik kapsar). `.harness-ignore` yoksa idempotent olarak `hooks/reference-transaction` kurulur.
