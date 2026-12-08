@@ -235,9 +235,18 @@ test_run_llm_report_ingestion() {
   assert_json_field "$out" .mode llm
   assert_json_field "$out" .score 75
   rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --llm-report "$FIX/llm-report.json" --threshold 75)" || rc=$?
+  assert_eq 0 "$rc" "exact boundary score == threshold must pass"
+  assert_json_field "$out" .status pass
+  rc=0
   out="$(python3 "$MUT/run.py" --workspace "$r" --llm-report "$FIX/llm-report.json" --threshold 90)" || rc=$?
   assert_eq 1 "$rc"
   assert_json_field "$out" .status fail
+  printf '{"killed":0,"survived":[]}\n' > "$r/empty.json"
+  rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --llm-report "$r/empty.json")" || rc=$?
+  assert_eq 2 "$rc" "empty mutant report (total == 0) must return error"
+  assert_json_field "$out" .status error
   rc=0
   out="$(python3 "$MUT/run.py" --workspace "$r" --llm-report "$FIX/malformed.json")" || rc=$?
   assert_eq 2 "$rc"
