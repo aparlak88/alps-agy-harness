@@ -20,8 +20,9 @@ Büyük dil modelleri tek başlarına bırakıldığında kapsam kaymasına (*sc
 - **Sıfır Gecikmeli Arka Plan Daemon'ı (`sidecars/harness-daemon/`, `v1.1.0`):** `graphify` güncellemelerini asenkron single-flight kuyruğuna alır; `harness-doctor`, `codeTreeSha` damgaları, spec paketleri, walkthrough doğrulaması ve iOS `.ips` crash raporlarını `.harness/cache/*.json` altında önceden hazırlar. Hem global hem proje bazlı (`.agents/plugins/`) kurulumlarda `HARNESS_AUTO_START_DAEMON=1` varsayılanıyla soket yokken kancalar daemon'ı arka planda (stdio/pipe ayrık, `daemon.lock` tekilliğiyle) otomatik başlatır; daemon kapalıysa tüm kancalar sessizce yerel fallback'e (`scripts/lib/harness_core.py`) düşer (`HARNESS_DISABLE_DAEMON=1` ile devre dışı bırakılabilir).
 - **Paralel Git Worktree & İzole Oturum Desteği:** Ana çalışma alanı `main` dalındayken kardeş Git worktree'lerde (`cd <worktree>`, `git -C <worktree>`, harici dosya yolu) çalışan paralel oturumlar otomatik olarak etkin worktree köküne ve dalına çözümlenir; `subagent-dispatch.json` yazma/tüketim işlemleri `fcntl.flock` ile kilitlenir, `stop-gate.sh` ise `conversationId` ayrımıyla yalnızca PR açan oturumu durdurur. `.gitignore` kapsamındaki yerel `docs/walkthroughs/*.md` dosyaları da `Ne`/`Neden` ve sözlük doğrulamasından geçirilerek desteklenir.
 - **Koşullu UI Kalite ve Anti-Slop Kapısı (`Impeccable`, `ui-pass.json`):** Web (`.html`, `.tsx`, `.css`, `.scss`, `.component.ts`) veya Native UI (`.xaml`, SwiftUI, Jetpack Compose) dosyaları değiştiğinde ve ortamda `impeccable` kurulu olduğunda `stamp-gate.sh ui` (`impeccable detect --json`, `P0=0, P1=0`, `DO_NOT_TRACK=1`, `IMPECCABLE_LIVE_COPY_AGENT=chat|off`) üzerinden `ui-pass.json` PR/merge kapısını devreye alır; saf backend projelerinde tamamen pasiftir.
-- **Antigravity Swarm Orkestrasyon Desteği (`/swarm`):** Çoklu ajan çalışmalarında koordinatörü tek bir `feat/*` entegrasyon dalında tutar, yazıcı işçileri izole `workspace: "share"` / `"branch"` kopyalarına ve kararlı `detached-wt-*` slug'ına bağlar; `pre-subagent-guard.sh` üzerinden engellemeden `[SWARM_WORKER_CONTRACT]` ve `[SWARM_BRANCH_GUARD]` sözleşmelerini enjekte eder (detaylar: `§7 Antigravity Swarm ile Kullanım`).
-- **Claude Code CLI (`claude -p`) Spec/Plan & TDD İncelemesi + 30 sn `agy` Fallback (`v1.3.0`, `tdd-pass.json`):** Spec/Plan incelemelerini birincil olarak salt-okunur `claude -p` (`opus`/`medium`), TDD birim test kapsam denetimlerini `claude -p` (`sonnet`/`high`) ile yürütür. `claude` erişilemediğinde sessiz fallback yapmadan `exit 42` ve sebep JSON'ı döner; orkestratör kullanıcıya sorup 30 sn `schedule` sonrası `agy --mode plan --print=<prompt>` (`claude-opus-5-5-medium`/`gemini-4-carbon-high` veya `claude-sonnet-5-5-high`/`gemini-4-neon-medium`) ile devam eder. Kod/betik değişikliği veya silmesi içeren dallarda `tdd-pass.json` PR/merge öncesi fiziksel olarak zorunludur.
+- **Birleşik Pre-PR Kapısı (`pr-review-pass.json`), 2 Turlu Devre Kesici (`exit 43`) ve Kod-Donması Sonrası Walkthrough:** Ayrı `canon-pass.json` / `security-pass.json` / `tdd-pass.json` zorunlulukları yerine tek bir salt-okunur `stamp-gate.sh review --kind pre-pr --auto-stamp` (`claude -p` `opus`/`high` -> `exit 42` + 30 sn `schedule` -> `agy -p` `claude-opus-5-5-high`/`gemini-4-carbon-high`) geçidi çalışır. 1. turdaki bulgular tek toplu düzeltmede (*batch fix*) çözülür; 2. tur yalnızca regresyon kontrolü yapar ve hâlâ `FAIL` dönerse **`exit 43`** devre kesicisi otomatik döngüyü durdurup kullanıcıya eskalasyon yapar (`--reset-rounds`, `--circuit-breaker-override`, manuel `PASS` ve korumalı durum dosyası silme komutları `force_ask` ile kilitlidir). `docs/walkthroughs/*.md` ise kod donduktan sonra tek seferde üretilir (`codeTreeSha` değişmez). (`canon-auditor` ve `security-reviewer` isteğe bağlı **on-demand** uzman alt ajanlar olarak korunur.)
+- **`quick_fix` Muafiyeti (`track.json`) ve Swarm Hard-Deny Politikası:** `jev_classify` ile `quick_fix` seçilen dallarda `./scripts/stamp-gate.sh quick-fix` (`track.json`) dosya/satır sınırı olmaksızın Pre-PR inceleme ve Walkthrough törenini muaf tutar (otomatik **tek geçişli** Post-PR `pr-auditor` çalışmaya devam eder ve Boyut 7'de `N/A (quick_fix exempt)` raporlar). Ayrıca `/swarm` ve tüm `swarm` araç çağrıları (`.harness-ignore` yoksa) `"Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."` mesajıyla fiziksel olarak engellenir (`hooks.json`: `invoke_subagent|swarm|run_workflow`) ve tüm işler standart `jev_classify` akışına yönlendirilir.
+- **Claude Code CLI (`claude -p`) Spec/Plan & Birleşik Pre-PR İncelemesi + 30 sn `agy` Fallback:** Spec/Plan incelemelerini `claude -p` (`opus`/`medium`), birleşik Pre-PR incelemelerini `claude -p` (`opus`/`high`) ile yürütür. `claude` erişilemediğinde sessiz fallback yapmadan `exit 42` ve sebep JSON'ı döner; orkestratör kullanıcıya sorup 30 sn `schedule` sonrası `agy --mode plan --print=<prompt>` (`claude-opus-5-5-medium`/`gemini-4-carbon-high` veya `claude-opus-5-5-high`/`gemini-4-carbon-high`) ile devam eder.
 
 ---
 
@@ -187,32 +188,32 @@ Herhangi bir eksiklik olduğunda `harness-doctor` doğrudan kopyala-yapıştır 
 
 ```mermaid
 flowchart TD
-    Start(["Oturum Başlatma"]) --> H1["SessionStart Hook (Dal ve Kanon Kontrolü)"]
+    Start(["Oturum Başlatma"]) --> H1["SessionStart Hook (Dal, Kanon & /swarm Koruması)"]
     H1 --> Orch["harness-orchestrator (jev_classify ile İş Boyutlandırma)"]
-    Orch --> Brain["superpowers:brainstorming"]
+    Orch -->|quick_fix| Quick["stamp-gate.sh quick-fix (track.json Muafiyeti)"]
+    Quick --> ExecQuick["Cerrahi TDD & run-quiet.sh"]
+    ExecQuick --> PR["gh pr create (Sert Kapı)"]
+    Orch -->|bug / small / full| Brain["superpowers:brainstorming / Plan"]
     Brain --> Dep["dependency-versions (Context7 & Sürüm Kilidi)"]
     Dep --> Arch["architecture-tradeoffs (ADR & Artı/Eksi Seçimi)"]
     Arch --> Plan["superpowers:writing-plans (DDD & Fitness Testleri)"]
     Plan --> Worktree["superpowers:using-git-worktrees (İzole Dal)"]
     Worktree --> Exec["SDD / Yürütme (Hibrit jev Model Kilidi)"]
-    Exec --> Ready["pre-pr-readiness (Testler, Walkthrough, Damgalar)"]
-    Ready --> PR["gh pr create (5 Maddelik Sert Kapı)"]
-    PR --> Stop["Stop Gate (pr-auditor Zorunluluğu)"]
-    Stop --> Review["review-pr (pr-auditor 7 Boyutlu İnceleme)"]
+    Exec --> Ready["pre-pr-readiness (UI -> 2-Tur pre-pr -> Post-Freeze Walkthrough)"]
+    Ready --> PR
+    PR --> Stop["Stop Gate (Tek Geçişli pr-auditor Zorunluluğu)"]
+    Stop --> Review["review-pr (pr-auditor 7 Boyutlu Tek Geçiş + clear-pr-audit)"]
     Review --> Done(["PR İncelemesi Tamamlandı"])
 ```
 
-### Antigravity Swarm ile Kullanım
+### Birleşik Pre-PR Kapısı, `quick_fix` Muafiyeti ve Swarm Hard-Deny Politikası
 
-Antigravity Swarm (`/swarm` veya çoklu ajan iş akışı) kullanılırken harness hem koordinatörü sıkı biçimde koordine rolünde tutar hem de uzun soluklu 5 saatlik / haftalık kota kesintilerinde kesintisiz otomatik bekleme ve devam sağlar:
-
-- **Sıkı Coordinator-Only Koruması (`swarm-coordinator.json`):** `/swarm` başlatıldığında veya `swarm(action="title|add")` çalıştırıldığında koordinatör `conversationId` değeri dal-bağımsız `.harness/state/swarm/swarm-coordinator.json` içinde kaydedilir. Koordinatör aktifken `pre-edit-guard.sh` tüm çalışma alanı dosya yazmalarını, `pre-command-guard.sh` derleme/test/git mutasyonu/`gh pr create` komutlarını (yalnız salt-okunur inceleme ve `stamp-gate.sh` koordinasyon alt komutları serbesttir), `pre-subagent-guard.sh` ise doğrudan `invoke_subagent` ve `run_workflow` çağrılarını fiziksel olarak reddeder. Tüm işler uzman Swarm işçilerine (`planner`, `implementer-*`, `verifier`, `integrator`) devredilir.
-- **Tek Entegrasyon Dalı ve `integrator` İşçisi (`feat/*`):** İşçi dalları tamamlandığında uzman **`integrator` Swarm işçisi** (`[SWARM_INTEGRATOR_CONTRACT]`) dalları tek `feat/<konu>` entegrasyon dalında birleştirir; ardından tek bütünleşik `docs/walkthroughs/*.md` rehberini, `canon-auditor`, `security-reviewer`, `tdd-pass.json`, koşullu `ui-pass.json`, `gh pr create` ve `pr-auditor` adımlarını yürütür.
-- **İzole Yazıcı Kopyaları (`workspace: "share"` + alt dal):** Kod yazan veya derleme/test çalıştıran işçiler `workspace: "share"` (veya tam izole klon için `"branch"`) ile başlatılır ve koda dokunmadan önce kendi alt dallarını (`git checkout -b feat/<konu>-<işçi>`) açar. `workspace: "share"` kullanabilmek için çalışma alanının oturum başlamadan önce geçerli bir Git deposu olması gerekir (aksi halde IDE `VCS type Unknown` hatası dönebilir). Salt-okunur inceleme ve keşif işçileri ise `workspace: "inherit"` kullanır.
-- **`invoke_subagent|swarm|run_workflow` Kancası (`pre-subagent-guard.sh`):** `hooks.json` içindeki `PreToolUse` eşleştiricisi `invoke_subagent|swarm|run_workflow` desenini izler. `swarm(action="add")` çağrılarında işlemi engellemeden (`non-blocking overwrite`) `brief` başına `[EFFORT_PROFILE: ...]`, `[SWARM_WORKER_CONTRACT ...]` (veya `integrator` için `[SWARM_INTEGRATOR_CONTRACT ...]`) ve `share`/`branch` modlarında `[SWARM_BRANCH_GUARD ...]` başlıklarını ekler (yerleşik `monitor`/`monitor-N` ve `narrator`/`narrator-N` sistem rolleri muaf tutulur); `run_workflow` çağrılarında ise doğrudan `subprocess`/`os.system` atlatmalarını, gizli anahtarları ve geçersiz `model=...` katmanlarını reddeder. Aynı `Role` için paralel dispatch kayıtları `pendingQueues` ve `conversationId` yakınlığıyla çakışmasız tüketilir. Not: `PreToolUse` araç yürütülmeden önce çalıştığı için başarısız olan bir `swarm(action="add")` çağrısında da ilgili `subagent-dispatch.json` kaydı tükenmiş sayılır; yeniden denemede `stamp-gate.sh dispatch` tekrar çalıştırılmalıdır.
-- **5 Saatlik & Haftalık Saf Bekleme Kota Kurtarma (`swarm-quota-wait.json`):** Uzun soluklu Swarm oturumlarında kota dolduğunda işçiler **öldürülmez** ve model **değiştirilmez** (`swarm(action="model|kill")` aktif bekleme sırasında `force_ask` ile korunur). Koordinatör `swarm(action="models")` ile `quota_resets` zamanını okuyup `stamp-gate.sh swarm-quota pause` ve yerel `schedule` ile bekler; koordinatörün kendisi kotaya çarpıp `Stop(ERROR)` ile durursa `stop-gate.sh` sıfır-token arka plan bekleyicisi **`harness-daemon`**'ı uyandırır. Daemon çalışma alanını TTL temizliğinden muaf tutar ve sıfırlama anında `agy --conversation <id> --print=...` ile oturumu otomatik uyandırarak işçileri kaldığı yerden devam ettirir.
-- **Kararlı `detached-wt-*` Slug'ı:** Linked Git worktree'lerde `detached HEAD` durumunda `common.sh` ve `harness_core.py`, commit hash'ine bağlı değişen `detached-<7sha>` yerine worktree dizin adına sabitlenen `detached-wt-*` (`detached-wt-<ad>`) slug'ını üretir. Böylece işçi yeni commit attığında `.harness/state/detached-wt-<ad>/` altındaki `context7` ve diğer damgalar bozulmaz.
-- **Global Kurulum Önerisi:** Swarm'ın `workspace: "share"` ve `"branch"` modlarında oluşturduğu çalışma kopyalarının kancaları ve arka plan daemon'ını kesintisiz devralması için **Global Kurulum** (`~/.gemini/config/plugins/alps-agy-harness`) önerilir. Proje bazlı `.agents/plugins/` kurulumu kullanılıyorsa `./scripts/harness-doctor.sh` çıktıya `INFO` seviyesinde `swarm_install_advisory` uyarısı ekleyerek global kurulumu veya işçi klonlarında `--recurse-submodules` (`git submodule update --init --recursive`) kullanımını hatırlatır.
+- **Birleşik 2 Turlu Pre-PR Kapısı (`pr-review-pass.json`, `exit 43`):** `pre-pr-readiness` sırasıyla `(1) run-quiet.sh` derleme/test/fitness koşusunu, `(2)` UI değiştiyse + `impeccable` kuruluysa `stamp-gate.sh ui` (`ui-pass.json`) damgasını ve `(3)` `./scripts/stamp-gate.sh review --kind pre-pr --auto-stamp` incelemesini yürütür. 1. turda Domain Canon, Clean Architecture, 7-Yüzey Güvenlik ve TDD kapsamı tek geçişte denetlenir; bulgu varsa tek toplu düzeltme (*batch fix*) commit edilir ve 2. tur yalnızca regresyon/kapanış kontrolü yapar. 2. turda da `FAIL` (veya 3 ardışık hata) olursa **`exit 43`** devre kesicisi tetiklenip döngü durdurulur (`--reset-rounds`, `--circuit-breaker-override`, manuel `PASS` ve korumalı `.harness/state/` dosyalarını silme komutları `force_ask` onayına bağlıdır).
+- **Kod Donması Sonrası Walkthrough (`docs/walkthroughs/*.md`):** `pr-review-pass.json` (`PASS`) alındıktan **sonra** `docs/parking-lot.md` çözülmüş maddeleri temizlenir ve tüm diff dosyalarını `Ne`/`Neden` açıklamalarıyla kapsayan 2-Mermaid Walkthrough tek seferde commit edilir (`codeTreeSha` değişmez). Ardından `stamp-gate.sh verify-pr-stamps` ve temiz `git status` doğrulanarak `gh pr create` açılır.
+- **`quick_fix` Dal Muafiyeti (`track.json`) ve Tek Geçişli Post-PR:** `stamp-gate.sh quick-fix` (veya `track --class quick_fix`) kayıtlı dallarda `verify-pr-stamps`, `gh pr create` ve yerel `git merge` kapıları dosya/satır sınırı olmaksızın Pre-PR damgalarını ve Walkthrough'u atlar (Spec/Plan veya `pre-pr-review.json` varken geç `quick-fix` kaydı `force_ask` gerektirir). `gh pr create` sonrası `stop-gate.sh` tüm dallarda tek geçişli `pr-auditor` denetimini zorunlu kılar (`quick_fix` için Boyut 7 Walkthrough `N/A (quick_fix exempt)` olur).
+- **On-Demand Uzman Alt Ajanlar (`canon-auditor` & `security-reviewer`):** Zorunlu PR kapısından çıkarılmıştır; derin Pre-Spec/Pre-Plan, `entropy-sweep` veya özel güvenlik/kanon denetimleri için isteğe bağlı (**on-demand**) olarak çağrılır.
+- **Swarm Hard-Deny Politikası (`invoke_subagent|swarm|run_workflow`):** `hooks.json` içindeki `PreToolUse` eşleştiricisi `invoke_subagent|swarm|run_workflow` üzerinden her `swarm` aracını (`.harness-ignore` yoksa) `"Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."` mesajıyla fiziksel olarak reddeder (`deny`); `SessionStart` ise `/swarm` girişimlerini `[SWARM UNSUPPORTED]` ile işaretleyip standart `jev_classify` rotalarına yönlendirir. `run_workflow` çağrılarında AST tabanlı güvenlik/model doğrulaması ve `invoke_subagent` çağrılarında `flock`-atomik `pendingQueues` model/efor kilidi devam eder.
+- **Kararlı `detached-wt-*` Slug'ı:** Linked Git worktree'lerde `detached HEAD` durumunda `common.sh` ve `harness_core.py`, commit hash'ine bağlı değişen `detached-<7sha>` yerine worktree dizin adına sabitlenen `detached-wt-*` (`detached-wt-<ad>`) slug'ını üretir. Böylece işçi/worktree oturumunda yeni commit atıldığında `.harness/state/detached-wt-<ad>/` altındaki `context7` ve diğer damgalar bozulmaz.
 
 ---
 
@@ -220,22 +221,22 @@ Antigravity Swarm (`/swarm` veya çoklu ajan iş akışı) kullanılırken harne
 
 | Kategori | Bileşen | Açıklama |
 | :--- | :--- | :--- |
-| **Kancalar (`hooks.json`)** | `session-start.sh` | Oturum başında dal, aktif model ailesi (`modelName`), kanon ve araç durumunu enjekte eder; soket yoksa `harness-daemon`'ı arka planda başlatır. |
-| | `pre-edit-guard.sh` | `main` dalı kod kilidi, kardeş worktree çözümlemesi, doküman sonu sözlük kapısı ve güvenlik süzgeci. |
-| | `pre-command-guard.sh` | `cd`/`git -C` worktree çözümlemesi, paket kurulum doğrulaması, logcat koruması ve `.gitignore` uyumlu sert PR açma kapısı. |
-| | `pre-subagent-guard.sh` | `invoke_subagent\|swarm\|run_workflow` eşleştiricisiyle Gemini 4 & `Orchestrator` duyarlı model/efor `overwrite` kilidi, `swarm(action="add")` `brief` zenginleştirme, `run_workflow` güvenlik kapısı ve `flock`-atomik `pendingQueues` tüketimi. |
-| | `post-command-hooks.sh` | Başarılı PR sonrası etkin worktree + `conversationId` kayıtlı denetim bayrağı ve asenkron `graphify` güncellemesi. |
-| | `stop-gate.sh` | `conversationId` izolasyonuyla yalnızca PR açan oturumda `pr-auditor` çalıştırılmadan çıkışı engeller; Swarm koordinatörü kota `ERROR` ile durduğunda `swarm-quota-wait.json` oluşturup daemon'ı uyandırır. |
-| **Arka Plan Sidecar (`sidecars/`)** | `harness-daemon/sidecar.json` & `daemon.py` | Sıfır gecikmeli Unix socket kanca motoru (`HARNESS_AUTO_START_DAEMON=1` otomatik başlatma), tekil kuyruklu asenkron `graphify`, doktor/damga/spec önbelleği, iOS crash izleyici ve sıfır-token Swarm kota bekleme/uyandırma gözcüsü (`agy --conversation`). |
+| **Kancalar (`hooks.json`)** | `session-start.sh` | Oturum başında dal, aktif model ailesi (`modelName`), kanon, `tree-state.json` damga/devre-kesici durumu ve `/swarm` engel uyarısını enjekte eder; soket yoksa `harness-daemon`'ı başlatır. |
+| | `pre-edit-guard.sh` | `main` dalı kod kilidi, kardeş worktree çözümlemesi, `.harness/state/` korumalı durum dosyası yazma kilidi, doküman sonu sözlük kapısı ve güvenlik süzgeci. |
+| | `pre-command-guard.sh` | `cd`/`git -C` worktree çözümlemesi, paket kurulum doğrulaması, logcat koruması, devre kesici / geç `quick_fix` `force_ask` kilidi ve `.gitignore` + `quick_fix` uyumlu sert PR açma kapısı. |
+| | `pre-subagent-guard.sh` | `invoke_subagent\|swarm\|run_workflow` eşleştiricisiyle tüm `swarm` çağrılarını fiziksel olarak reddeder (`deny`), Gemini 4 & `Orchestrator` duyarlı model/efor `overwrite` kilidi, `run_workflow` güvenlik kapısı ve `flock`-atomik `pendingQueues` tüketimi uygular. |
+| | `post-command-hooks.sh` | Başarılı PR sonrası etkin worktree + `conversationId` kayıtlı denetim bayrağı (`pr-audit-pending.json`) ve asenkron `graphify` güncellemesi. |
+| | `stop-gate.sh` | `conversationId` izolasyonuyla yalnızca PR açan oturumda tek geçişli `pr-auditor` çalıştırılmadan çıkışı engeller. |
+| **Arka Plan Sidecar (`sidecars/`)** | `harness-daemon/sidecar.json` & `daemon.py` | Sıfır gecikmeli Unix socket kanca motoru (`HARNESS_AUTO_START_DAEMON=1` otomatik başlatma), tekil kuyruklu asenkron `graphify`, doktor/`tree-state.json`/spec önbelleği ve iOS crash izleyici. |
 | **Ortak Çekirdek (`scripts/lib/`)** | `harness_core.py` | `harness-daemon` ile tüm yerel fallback kanca ve teşhis betikleri arasında paylaşılan tek doğruluk kaynağı. |
 | **Yardımcı Betikler** | `run-quiet.sh` | Derleme/test loglarını sessize alır; tek satır özet ve log kaydı döner. |
 | | `mobile-logs.sh` | iOS Simulator `.ips` crash ve Android Emulator logcat süzgeci. |
-| | `stamp-gate.sh` | Kriptografik `codeTreeSha` damgası (`canon`, `security`, koşullu `tdd-pass.json` ve `ui-pass.json`), `claude -p` / `agy -p` (`review`), `swarm-coordinator` / `swarm-quota` durum yöneticisi, `select-model` çözümleyicisi ve subagent dispatch yöneticisi. |
-| | `harness-doctor.sh` | 8 MCP, gizli anahtar, koşullu `impeccable_ui` ve ortam sağlığı kontrol aracı. |
-| **Alt Ajanlar (`agents/`)** | `canon-auditor.md` | Domain glossary, flows ve Clean Architecture denetçisi (`inherit`/`pro` + `HIGH` taban). |
-| | `security-reviewer.md` | PR diff güvenlik açığı ve secret tarayıcısı (frontier `inherit`/`pro` + `MAX`). |
-| | `pr-auditor.md` | Niyet çapası ve 7 boyutlu derin mimari denetçi (frontier `inherit`/`pro` + `HIGH`/`MAX`). |
-| **Skill'ler (`skills/`)** | 11 Süreç Skill'i | Orkestrasyon, mimari trade-off, sürüm kilidi, E2E, mobil ve RevenueCat. |
+| | `stamp-gate.sh` | Birleşik Pre-PR damgası (`pr-review-pass.json`), `track` / `quick-fix` (`track.json`), koşullu `ui-pass.json`, on-demand `canon`/`security`/`tdd`, `claude -p` / `agy -p` (`review --kind spec-plan|pre-pr` + 2 turlu `exit 43` devre kesici), `select-model` ve `dispatch` yöneticisi. |
+| | `harness-doctor.sh` | 8 MCP, gizli anahtar, koşullu `impeccable_ui`, Git hook bütünlüğü ve ortam sağlığı kontrol aracı. |
+| **Alt Ajanlar (`agents/`)** | `canon-auditor.md` | Domain glossary, flows ve Clean Architecture için on-demand uzman denetçi (`inherit`/`pro` + `HIGH` taban). |
+| | `security-reviewer.md` | 7-yüzey PR diff güvenlik açığı ve secret taraması için on-demand uzman denetçi (frontier `inherit`/`pro` + `MAX`). |
+| | `pr-auditor.md` | Niyet çapası, `quick_fix` Walkthrough muafiyetli 7 boyutlu tek geçişli Post-PR denetçisi (frontier `inherit`/`pro` + `HIGH`/`MAX`). |
+| **Skill'ler (`skills/`)** | 11 Süreç Skill'i | Orkestrasyon, birleşik Pre-PR, tek geçişli `review-pr`, mimari trade-off, sürüm kilidi, E2E, mobil ve RevenueCat. |
 
 ---
 
@@ -252,9 +253,9 @@ Antigravity Swarm (`/swarm` veya çoklu ajan iş akışı) kullanılırken harne
 | Terim | Açıklama |
 | :--- | :--- |
 | **Bound Context** | Domain-Driven Design (DDD) yaklaşımında bir iş modelinin ve terminolojisinin geçerli olduğu sınırlandırılmış alan. |
+| **Circuit Breaker (Devre Kesici — `exit 43`)** | Birleşik Pre-PR incelemesini en fazla 2 turla (`1. Tur Tam Denetim + 2. Tur Regresyon`) sınırlayıp 2. tur sonunda `FAIL` veya 3 ardışık hata oluşunca otomatik döngüyü kesen koruma. |
 | **Clean Architecture** | İş kurallarını (Domain ve Application) veritabanı, UI ve dış kütüphanelerden (Infrastructure) izole eden yazılım mimarisi. |
 | **Context Rot (Bağlam Çürümesi)** | Uzun terminal ve derleme çıktılarıyla yapay zeka modelinin çalışma belleğinin dolması ve kuralları unutmaya başlaması sorunu. |
-| **Coordinator-Only Modu** | Swarm koordinatörünün dosya düzenleme, derleme/test ve git mutasyonu yapmasının fiziksel kancalarla engellenip yalnızca koordinasyona ayrıldığı çalışma modu. |
 | **Engineering Harness** | Yapay zeka ajanlarının hata yapmasını ve kurallardan sapmasını engelleyen kancalar, kurallar ve denetim kapıları çerçevesi. |
 | **Flowchart** | Bileşenler arasındaki katman hiyerarşisini ve bağımlılık yönünü gösteren görsel akış şeması. |
 | **Idempotency** | Aynı komut veya işlemin defalarca çalıştırıldığında sistemde ilk işlem haricinde ek bir yan etki üretmemesi güvencesi. |
@@ -265,11 +266,13 @@ Antigravity Swarm (`/swarm` veya çoklu ajan iş akışı) kullanılırken harne
 | **Outbox Pattern** | Veritabanı durum değişikliği ile buna bağlı olay bildirimlerinin aynı işlemde atomik olarak kaydedilip güvenle iletilmesi deseni. |
 | **Orchestrator (Two-Phase Planner/Executor)** | Salt-okunur Planlama (`Neon`/`Carbon`/`Opus 5.5`) ile hızlı Yürütme (`Hydrogen`/`Sonnet 5.5`) fazları arasında el değiştiren Antigravity oturum modu. |
 | **run_workflow** | Python iş akışı betiği üzerinden paralel ve aşamalı ajan orkestrasyonu sağlayan Antigravity aracı. |
+| **Post-Freeze Walkthrough** | Tüm testler ve `pr-review-pass.json` incelemesi bitip kod sabitlendikten sonra `codeTreeSha` bozulmadan tek seferde üretilen mühendislik PR rehberi. |
 | **PreToolUse & PostToolUse** | Antigravity'de bir aracın çalışmasından hemen önce (Pre) ve tamamlanmasından hemen sonra (Post) tetiklenen kancalar. |
 | **Sequence Diagram** | İstemci ile sunucu arasındaki mesajlaşma ve metot çağrı sırasını adım adım gösteren zaman eksenli UML diyagramı. |
 | **Sidecar (`harness-daemon`)** | Antigravity'nin ana ajandan bağımsız yönettiği, arka plan önbellekleme ve Unix domain socket üzerinden sıcak kanca değerlendirmesi sunan yardımcı süreç. |
 | **Subagent Dispatch** | Ana ajanın alt ajan çalıştırmadan önce işin karmaşıklığını puanlayıp uygun model ve efor profilini damgalaması süreci. |
-| **Swarm (Antigravity Swarm)** | Koordinatör ajanın ortak mesaj panosu ve izole çalışma alanları (`workspace: "share"` / `"inherit"` / `"branch"`) üzerinden paralel işçi ajanları eşzamanlı koordine ettiği çoklu ajan yürütme mimarisi. |
-| **Swarm Kota Bekleme / Otomatik Devam (Pure-Wait Quota Resume)** | 5 saatlik veya haftalık kota dolduğunda işçileri öldürmeden ve model değiştirmeden `schedule` ve `harness-daemon` (`agy --conversation`) aracılığıyla kota açılınca oturumu kaldığı yerden devam ettirme mekanizması. |
+| **Swarm Hard Deny** | Harness kurulu projelerde `/swarm` ve tüm `swarm` araç çağrılarını `"Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."` mesajıyla fiziksel olarak reddedip standart `jev_classify` rotalarına zorlayan kural. |
+| **Track Exemption (`track.json` / `quick_fix`)** | `jev_classify` ile `quick_fix` olarak sınıflandırılan dalları dosya/satır sınırı olmaksızın Pre-PR damgaları ve Walkthrough zorunluluğundan muaf tutan dal bazlı durum kaydı. |
 | **Ubiquitous Language** | Ekip, dokümanlar ve kaynak kod arasında terim karmaşasını önlemek için kullanılan ortak ve tekil alan dili sözlüğü. |
+| **Unified Pre-PR Gate (`pr-review-pass.json`)** | Domain Canon, Clean Architecture, 7-Yüzey Güvenlik ve TDD kapsamını tek salt-okunur CLI geçişinde doğrulayan birleşik Pre-PR damgası. |
 | **Walkthrough** | Bir PR'ın mimari kararlarını, değişen katmanlarını ve doğrulama kanıtlarını görsel diyagramlarla anlatan rehber doküman. |

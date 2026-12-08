@@ -26,7 +26,7 @@ Kullanıcının ilk isteğini veya hedefini alarak `jev_classify` çağrısı ya
 > [!CRITICAL]
 > **Sıfır Fallback Kuralı:** Eğer `TYPESAFE_API_KEY` tanımlı değilse veya `jev` MCP çağrısı başarısız olursa **asla varsayım yapmayın veya sessizce atlamayın**. Derhal durun ve geliştiriciye `./scripts/harness-doctor.sh` komutunu çalıştırmasını söyleyin.
 
-Eğer sınıflandırma güven skoru `< 0.80` ise en güvenli yol olan `full_project` (`superpowers:brainstorming`) rotasını seçin.
+Eğer sınıflandırma güven skoru `< 0.80` ise en güvenli yol olan `full_project` (`superpowers:brainstorming`) rotasını seçin. Sınıflandırma **`quick_fix`** olduğunda gecikmeden `./scripts/stamp-gate.sh quick-fix` (veya `./scripts/stamp-gate.sh track --class quick_fix`) çalıştırarak dal muafiyetini (`track.json`) kaydedin.
 
 ---
 
@@ -34,13 +34,15 @@ Eğer sınıflandırma güven skoru `< 0.80` ise en güvenli yol olan `full_proj
 
 | Rota / Sınıf | Spec & Brainstorming | Uygulama Planı | Yürütme Modu | Zorunlu PR Kapıları |
 | :--- | :--- | :--- | :--- | :--- |
-| **`quick_fix` (Trivial)** | Atlanır | Mikro-kapsam (Doğrudan `allowedFiles`) | TDD ile tek dosya | `canon-auditor`, `security-reviewer`, 2-Mermaid Walkthrough, `pr-auditor` |
-| **`bug_investigation` (Bugfix)** | Atlanır (`systematic-debugging`) | Kök neden sonrası kısa plan | TDD ile düzeltme | Kök neden ve test kanıtlı Walkthrough, tüm PR kapıları |
-| **`small_change` (Standard)** | Atlanır (mimari trade-off yoksa) | Kısa Plan (`<= 5` görev) | SDD veya Inline TDD | Standart Walkthrough (min. 2 Mermaid), tüm PR kapıları |
-| **`full_project` (Architectural)** | Zorunlu (`brainstorming` + `ADR`) | Kapsamlı DDD Planı (`writing-plans`) | SDD (İzole Worktree) | Kapsamlı Walkthrough, tüm PR kapıları |
+| **`quick_fix` (Trivial)** | Atlanır | `./scripts/stamp-gate.sh quick-fix` (`track.json` + mikro `allowedFiles`) | TDD ile cerrahi düzeltme | Pre-PR & Walkthrough muaf; temiz `git status`, `.md` sözlük kontrolü ve otomatik **tek geçişli (`single-pass`) `pr-auditor`** |
+| **`bug_investigation` (Bugfix)** | Atlanır (`systematic-debugging`) | Kök neden sonrası kısa plan | TDD ile düzeltme | Koşullu `ui-pass.json`, 2 turlu `pr-review-pass.json`, kod donması sonrası Walkthrough, tek geçişli `pr-auditor` |
+| **`small_change` (Standard)** | Atlanır (mimari trade-off yoksa) | Kısa Plan (`<= 5` görev) | SDD veya Inline TDD | Koşullu `ui-pass.json`, 2 turlu `pr-review-pass.json`, kod donması sonrası Walkthrough, tek geçişli `pr-auditor` |
+| **`full_project` (Architectural)** | Zorunlu (`brainstorming` + `ADR`) | Kapsamlı DDD Planı (`writing-plans`) | SDD (İzole Worktree) | Koşullu `ui-pass.json`, 2 turlu `pr-review-pass.json`, kod donması sonrası Walkthrough, tek geçişli `pr-auditor` |
 
 > [!IMPORTANT]
-> **PR Sınır Kapıları Değişmezdir:** İş ne kadar küçük olursa olsun, `pre-pr-readiness` doğrulaması, `canon-pass.json`, `security-pass.json`, kod/betik değiştiyse koşullu `tdd-pass.json`, UI değiştiyse + `impeccable` kuruluysa koşullu `ui-pass.json`, en az 2 Mermaid diyagramı içeren Walkthrough dokümanı ve PR sonrası `pr-auditor` değerlendirmesi **istisnasız her PR için zorunludur**.
+> **PR Sınır Kapıları:**
+> - **`quick_fix` dalları (`track.json`):** Dosya/satır sınırı olmaksızın Pre-PR incelemesinden ve Walkthrough'tan muaftır (yalnızca temiz çalışma ağacı, `.md` sözlüğü ve otomatik **tek geçişli** Post-PR `pr-auditor` zorunludur; Spec/Plan veya `pre-pr-review.json` oluşmuş bir dalda sonradan `quick-fix` basmak `force_ask` gerektirir).
+> - **Diğer tüm rotalar:** `pre-pr-readiness` sırasıyla `run-quiet.sh`, UI değiştiyse + `impeccable` kuruluysa koşullu `ui-pass.json`, birleşik 2 turlu `stamp-gate.sh review --kind pre-pr --auto-stamp` (`pr-review-pass.json` veya `exit 43` devre kesici), kod donması sonrası 2-Mermaid Walkthrough ve PR sonrası tek geçişli `pr-auditor` zorunludur. (`canon-auditor` ve `security-reviewer` artık yalnızca isteğe bağlı *on-demand* uzman alt ajanlardır.)
 
 ---
 
@@ -69,10 +71,10 @@ Her dinamik `invoke_subagent` çağrısından önce, işin karmaşıklığına g
 Ana Oturum (`HOOK_INPUT.modelName`) Duyarlı Katman Eşlemesi:
 - **`trivial_lookup` (`LOW`):** Tüm ana oturumlarda `flash_lite`.
 - **`bounded_execution` (`MEDIUM` / `XHIGH`):** `Orchestrator` (`Neon`/`Carbon`), **Gemini 4 Hydrogen**, `Claude Sonnet 5.5` ve `frontier_low` (`Neon/Carbon/Opus Low`) oturumlarında `inherit`; **Gemini 4 Neon**, **Gemini 4 Carbon**, `Claude Opus 5.5` ve `custom` oturumlarında `pro`; eski `3.8 Flash` ve `unset` oturumlarında `flash`.
-- **`multi_module_integration` (`HIGH`, `canon-auditor` tabanı):** `Orchestrator`, **Gemini 4 Hydrogen**, `Claude Sonnet 5.5`, `frontier_low` ve `Flash` oturumlarında `pro` (yürütme turundaki Executor'ın miras alınmasını önler); `Neon` ve `Carbon` oturumlarında varsayılan `pro` (açık `Model: "inherit"` verilirse korunur); `Claude Opus 5.5` ve `custom` oturumlarında `inherit`.
-- **`critical_architecture_or_audit` (`MAX`, `security-reviewer` ve `pr-auditor`):** `Neon`, `Carbon`, `Claude Opus 5.5` ve `custom` oturumlarında `inherit` (tekil frontier oturumlarda düşürülmez; `Neon/Hydrogen (Extra)` için `pr-auditor` varsayılan eforu `XHIGH` olur); **`Orchestrator`**, `Hydrogen`, `Claude Sonnet 5.5`, `frontier_low` ve `Flash` oturumlarında `pro` (Executor turundaki denetimler frontier `pro` katmanına kilitlenir).
+- **`multi_module_integration` (`HIGH`, on-demand `canon-auditor` tabanı):** `Orchestrator`, **Gemini 4 Hydrogen**, `Claude Sonnet 5.5`, `frontier_low` ve `Flash` oturumlarında `pro` (yürütme turundaki Executor'ın miras alınmasını önler); `Neon` ve `Carbon` oturumlarında varsayılan `pro` (açık `Model: "inherit"` verilirse korunur); `Claude Opus 5.5` ve `custom` oturumlarında `inherit`.
+- **`critical_architecture_or_audit` (`MAX`, `pr-auditor` ve on-demand `security-reviewer`):** `Neon`, `Carbon`, `Claude Opus 5.5` ve `custom` oturumlarında `inherit` (tekil frontier oturumlarda düşürülmez; `Neon/Hydrogen (Extra)` için `pr-auditor` varsayılan eforu `XHIGH` olur); **`Orchestrator`**, `Hydrogen`, `Claude Sonnet 5.5`, `frontier_low` ve `Flash` oturumlarında `pro` (Executor turundaki denetimler frontier `pro` katmanına kilitlenir).
 
-`pre-subagent-guard.sh` hook'u canlı `HOOK_INPUT.modelName` alanını ve dispatch kaydını okur, kaydı tek seferlik tüketir (`consumed: true`) ve Antigravity'nin yerel `overwrite` yeteneğiyle alt ajanın modelini ve `[EFFORT_PROFILE: ...]` başlığını fiziksel olarak kilitler.
+`pre-subagent-guard.sh` (`invoke_subagent|swarm|run_workflow`) tüm `swarm` araç çağrılarını koşulsuz reddeder; `invoke_subagent` çağrılarında canlı `HOOK_INPUT.modelName` alanını ve dispatch kaydını okuyup (`consumed: true`) Antigravity `overwrite` ile model ve `[EFFORT_PROFILE: ...]` başlığını kilitler.
 
 ---
 
@@ -103,30 +105,22 @@ UI/Frontend içeren `small_change` veya `full_project` görevlerinde `impeccable
 - **Saf Backend İzolasyonu:** Backend/CLI görevlerinde `impeccable` tamamen pasiftir ve `ui-pass.json` üretilmez.
 
 Uygulama tamamlandığında:
-1. `pre-pr-readiness` skill'ini çağırın (`canon-auditor`, `security-reviewer`, kod/betik değiştiyse `stamp-gate.sh review --kind tdd --auto-stamp` → `tdd-pass.json`, UI değiştiyse + `impeccable` kuruluysa `stamp-gate.sh ui`, Walkthrough).
+1. `pre-pr-readiness` skill'ini çağırın: (0) `track.json == "quick_fix"` muafiyetini kontrol edin; (1) `run-quiet.sh` testleri; (2) UI değiştiyse + `impeccable` kuruluysa `stamp-gate.sh ui` (`ui-pass.json`); (3) birleşik 2 turlu `stamp-gate.sh review --kind pre-pr --auto-stamp` (`pr-review-pass.json` veya 2. tur sonunda `exit 43` devre kesici); (4) kod donması sonrası `docs/parking-lot.md` temizliği + `docs/walkthroughs/*.md` commit'i; (5) `stamp-gate.sh verify-pr-stamps`.
 2. `gh pr create` komutunu çalıştırın.
-3. `stop-gate.sh` devreye girdiğinde `review-pr` skill'i ile `pr-auditor` denetimini gerçekleştirin.
+3. `stop-gate.sh` devreye girdiğinde **tek geçişli (`single-pass`)** `review-pr` (`pr-auditor` + `clear-pr-audit`) denetimini tamamlayın (`CHANGES_REQUESTED` varsa en fazla 1 düzeltme commit + `git push`; yeniden denetim döngüsüne girmeyin).
 
 ---
 
-## 8. Antigravity Swarm Orkestrasyon Modu (Coordinator-Only & Kota Kurtarma)
+## 8. Swarm Desteklenmez Politikası (Swarm Hard-Deny)
 
-Kullanıcı `/swarm` veya çoklu ajan koordinasyonu başlattığında ana ajan **yalnızca Koordinatör** rolündedir; `swarm(action="add")` ile eklenen ajanlar ise **Swarm Worker** / **Integrator** rolündedir:
+Bu harness'ın kurulu olduğu projelerde (`.harness-ignore` bulunmadığı sürece) `/swarm` ve tüm `swarm` araç çağrıları **fiziksel olarak desteklenmez ve yasaktır**:
 
-1. **Sıkı Coordinator-Only Kuralı (Fiziksel Kanca Koruması):**
-   - Koordinatör yalnızca koordine eder (`swarm`, `post_message`, `read_board`, `swarm_wait`, `schedule`, `manage_task`, `ask_question`, `read_file`, salt-okunur inceleme ve `stamp-gate.sh swarm-coordinator|swarm-quota|dispatch|select-model|verify-pr-stamps`, `harness-doctor.sh` komutları).
-   - Aktif Swarm koordinatörü (`.harness/state/swarm/swarm-coordinator.json` veya `/swarm` çağrısı) doğrudan çalışma alanı dosyası yazamaz (`pre-edit-guard.sh` → `deny`), derleme/test/git mutasyonu/merge/`gh pr create` çalıştıramaz (`pre-command-guard.sh` → `deny`) ve iş yürütmek için `invoke_subagent` / `run_workflow` çağıramaz (`pre-subagent-guard.sh` → `deny`).
-   - Tüm işler uzman Swarm işçilerine devredilir:
-     - **`planner` (`workspace: "inherit"`):** `jev_classify`, `brainstorming`, ADR, Spec ve Plan dokümanları (`feat/<konu>` dalında).
-     - **`implementer-*` (`workspace: "share"`):** Kendi alt dallarında (`git checkout -b feat/<konu>-<ad>`) TDD ile kodlama ve test. **Ön koşul:** `workspace: "share"` için çalışma alanının geçerli bir Git deposu olması gerekir.
-     - **`verifier` (`workspace: "inherit"`):** Salt-okunur diff/test doğrulaması ve hata bildirimi.
-     - **`integrator` (`workspace: "share"` veya koordinasyon dalı):** Tüm işçi dallarını tek `feat/<konu>` entegrasyon dalında birleştirir ve `[SWARM_INTEGRATOR_CONTRACT]` kapsamında `pre-pr-readiness` (Walkthrough, `canon-auditor`, `security-reviewer`, `tdd-pass.json`, koşullu `ui-pass.json`), `gh pr create` ve `review-pr` (`pr-auditor`) kapılarını yürütür.
-2. **Engelleyici Olmayan Swarm Kancası (`pre-subagent-guard.sh`):** `hooks.json` hem `invoke_subagent`, hem `swarm`, hem `run_workflow` çağrılarını yakalar. `swarm(action="add")` çağrılarında engelleme yapmadan `overwrite.brief` ile `[EFFORT_PROFILE: ...]` ve `[SWARM_WORKER_CONTRACT ...]` (veya `integrator`/`release`/`pr-shepherd` rolleri için `[SWARM_INTEGRATOR_CONTRACT ...]`) ile `share`/`branch` modunda `[SWARM_BRANCH_GUARD ...]` başlıklarını enjekte eder; yerleşik sistem rollerini (`monitor`/`monitor-N`, `narrator`/`narrator-N`) doğrudan geçirir. `swarm(action="title")` ve `add` çağrıları aktif koordinatör `conversationId` değerini kaydeder.
-3. **Swarm Worker Kapsamı:** Normal işçiler yeniden `jev_classify`, `brainstorming`, Spec, Walkthrough veya `gh pr create` başlatmaz; kendi dalı ve atanmış dosyaları içinde TDD, `context7`, `run-quiet.sh`, İngilizce `REMEDIATION:` ve güvenlik/sözlük kurallarını uygular. `docs/parking-lot.md` veya `docs/canon/*` güncellemelerini panoda `@coordinator`'a bildirir. Yalnızca `integrator` rolündeki işçi entegrasyon dalında `pre-pr-readiness`, `gh pr create` ve `pr-auditor` çalıştırır.
-4. **Çift Katmanlı Saf Bekleme Kota Kurtarma (5 Saatlik & Haftalık Kota):**
-   - **Saf Bekleme Politikası:** 5 saatlik kayan pencere veya haftalık kota dolduğunda işçiler **asla öldürülmez (`kill`)** ve kullanıcı açıkça istemedikçe model **asla değiştirilmez** (`swarm-quota-wait.json` aktifken `swarm(action="model|kill")` çağrıları `force_ask` ile kullanıcı onayına bağlanır).
-   - **Katman 1 (Oturum İçi):** İşçi kotaya takıldığında veya `[quota]` uyarısı geldiğinde koordinatör `swarm(action="models")` ile canlı `quota_resets` zamanını okur, `./scripts/stamp-gate.sh swarm-quota pause --resume-at "<ISO>" --window 5h|weekly --member <işçi>` çalıştırır ve yerel `schedule(DurationSeconds=...)` kurup bekler (uzun haftalık beklemelerde 6 saatlik dilimler veya `harness-daemon` kullanılır). Kota açılınca `models` ile `quota_remaining > 0` doğrular, `stamp-gate.sh swarm-quota resume` çalıştırır ve duraklatılan işçileri `@<ad>` ile kaldığı yerden devam ettirir.
-   - **Katman 2 (Arka Plan `harness-daemon` Watchdog):** Koordinatörün kendisi kotaya çarpıp `Stop(ERROR)` ile durursa `stop-gate.sh` anlık döngüye girmeden `{}` döner, `swarm-quota-wait.json` dosyasını yazar ve `harness-daemon`'ı uyandırır. Daemon çalışma alanını TTL temizliğinden muaf tutup sıfır token harcayarak bekler ve kota sıfırlanınca `agy --conversation <id> --print=...` ile oturumu otomatik uyandırır. Yeniden başlatmalarda `SessionStart` kancası `[SWARM QUOTA WAIT ACTIVE]` kurtarma bilgisini enjekte eder.
+1. **Fiziksel Engelleme (`hooks.json` & `SessionStart`):**
+   - `pre-subagent-guard.sh` (`invoke_subagent|swarm|run_workflow`) gelen her `swarm` çağrısını (`add`, `title`, `status`, `models`, `model`, `kill`) istisnasız `decision: "deny"` ve şu tam mesajla reddeder:
+     `"Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."`
+   - `SessionStart`, kullanıcı mesajında `/swarm` tespit ettiğinde `[SWARM UNSUPPORTED]` uyarısını enjekte eder.
+2. **Zorunlu Ajan Davranışı:**
+   - Kullanıcı `/swarm` başlatsa veya çoklu Swarm işçisi istese bile kesinlikle `swarm` aracı çağırmayın, yukarıdaki standart Türkçe uyarıyı gösterin ve işi doğrudan Bölüm 1 (`jev_classify`) standart rotaları üzerinden (gerekirse sıradan `invoke_subagent` / `run_workflow` ile) yürütün.
 
 ---
 
@@ -139,22 +133,25 @@ Kullanıcı `/swarm` veya çoklu ajan koordinasyonu başlattığında ana ajan *
 
 ---
 
-## 10. Claude Code CLI (`claude -p`) Spec/Plan & TDD Kapsam İncelemesi ve 30 sn Fallback
+## 10. Claude Code CLI (`claude -p`) Spec/Plan & Birleşik Pre-PR İncelemesi (2 Tur Devre Kesici & 30 sn Fallback)
 
-Spec/Plan onayı öncesi ve TDD uygulama sonrası birim test kapsam denetimi birincil olarak yerel `claude -p` (salt-okunur `--permission-mode plan --tools Read,Grep,Glob`) üzerinden yürütülür:
+Spec/Plan onayı öncesi ve PR öncesi birleşik denetimler birincil olarak yerel salt-okunur `claude -p` (`--permission-mode plan --no-session-persistence --tools Read,Grep,Glob`) üzerinden yürütülür:
 
 ```bash
 # 1. Spec / Plan İncelemesi (opus / medium — kayıt: spec-plan-review.json)
 ./scripts/stamp-gate.sh review --kind spec-plan --target "docs/superpowers/specs/<spec>.md" --target "docs/superpowers/plans/<plan>.md"
 
-# 2. TDD Birim Test Kapsam Denetimi (sonnet / high — temizse tdd-pass.json damgalar)
-./scripts/stamp-gate.sh review --kind tdd --auto-stamp
+# 2. Birleşik Pre-PR İncelemesi (opus / high — maks. 2 tur, temizse pr-review-pass.json damgalar)
+./scripts/stamp-gate.sh review --kind pre-pr --plan "docs/superpowers/plans/<plan>.md" --allow-file "src/..." --auto-stamp
 ```
 
 ### `exit 42` (`claude_unavailable`) Durumunda 30 Saniyelik Fallback Protokolü
-1. `claude` CLI kurulu değilse veya herhangi bir sebeple (oturum/auth, kota/rate-limit, ağ, zaman aşımı, sıfır dışı çıkış) çalışmazsa komut **sessiz fallback yapmaz**; `reason` ve `fallbackChoices` içeren JSON dönüp `exit 42` ile çıkar.
-2. Ana ajan, `reason` değerini kullanıcıya açıkça bildirerek Antigravity'deki **Claude** modelini mi yoksa **Gemini 4** modelini mi kullanacağını sorar ve **aynı turda** `schedule(DurationSeconds=30, TimerCondition="any")` zamanlayıcısını kurup turu bitirir.
-3. Kullanıcı 30 saniye içinde seçim yaparsa o modelle, yanıt gelmezse otomatik varsayılanla `agy -p` çalıştırılır:
-   - **Spec / Plan Review:** Antigravity Claude → `--provider agy --model claude-opus-5-5-medium` | Gemini / 30 sn timeout → `--provider agy --model gemini-4-carbon-high`
-   - **TDD Kapsam Denetimi:** Antigravity Claude → `--provider agy --model claude-sonnet-5-5-high` | Gemini / 30 sn timeout → `--provider agy --model gemini-4-neon-medium`
-4. Kod/betik dosyası değişen her dalda `gh pr create` ve yerel `git merge` öncesi taze `tdd-pass.json` (`criticalGaps == 0`, `importantGaps == 0`, güncel `codeTreeSha`) zorunludur.
+1. `claude` CLI kurulu değilse veya hata/zaman aşımı verirse komut **sessiz fallback yapmaz**; `reason` ve `fallbackChoices` içeren JSON dönüp `exit 42` ile çıkar (tur hakkı yakmaz).
+2. Ana ajan, `reason` değerini kullanıcıya bildirerek Antigravity'deki **Claude** modelini mi yoksa **Gemini 4** modelini mi kullanacağını sorar ve **aynı turda** `schedule(DurationSeconds=30, TimerCondition="any")` kurar:
+   - **Spec / Plan (`--kind spec-plan`):** `claude-opus-5-5-medium` | Gemini / 30 sn timeout → `gemini-4-carbon-high`
+   - **Birleşik Pre-PR (`--kind pre-pr`):** `claude-opus-5-5-high` | Gemini / 30 sn timeout → `gemini-4-carbon-high`
+
+### 2 Turlu Devre Kesici (`exit 43`) ve `force_ask` Koruması
+- **1. Tur (`full`):** Canon, Clean Architecture, 7-Yüzey Güvenlik ve (kod değiştiyse) TDD davranışsal kapsamını tek geçişte denetler. `FAIL` dönerse tüm bulguları **tek toplu düzeltme (batch fix)** commit'inde giderin.
+- **2. Tur (`regression`):** Yalnızca 1. tur bulgularının kapanışını ve düzeltme farkındaki regresyonları denetler (`--allow-file` listeleri birleştirilir). Hâlâ `FAIL` dönerse (veya ardışık `>= 3` hata oluşursa) **`exit 43`** döner — otomatik döngüyü derhal durdurup bulguları kullanıcıya sunun.
+- Manuel `pr-review --verdict PASS`, `--reset-rounds`, `--circuit-breaker-override` ve korunmuş durum dosyası silme komutları `pre-command-guard.sh` üzerinde `force_ask` kullanıcı onayına bağlıdır.

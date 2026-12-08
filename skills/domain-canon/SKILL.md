@@ -1,13 +1,13 @@
 ---
 name: domain-canon
-description: "Üç parçalı yaşayan alan kanonunu (docs/canon/{glossary,flows,lessons}.md) şablonlarla yönetir, Ubiquitous Language sözleşmesini korur, graphify senkronizasyonunu sağlar ve canon-auditor denetimine hazırlar."
+description: "Üç parçalı yaşayan alan kanonunu (docs/canon/{glossary,flows,lessons}.md) şablonlarla yönetir, Ubiquitous Language sözleşmesini korur, graphify senkronizasyonunu sağlar ve birleşik Pre-PR / on-demand canon-auditor denetimine hazırlar."
 ---
 
 # Domain Canon: Yaşayan Alan Kanonu Yönetimi
 
 Bu skill, projede iş alanının kurallarını, ortak dilini ve geçmiş mühendislik hafızasını tek bir yaşayan kanonda birleştiren üç parçalı yapıyı yönetir.
 
-Proje kökünde `docs/canon/` altında yaşayan bu kaynaklar, `canon-auditor` alt ajanı ve mimari denetimler için bağlayıcı zemin oluşturur.
+Proje kökünde `docs/canon/` altında yaşayan bu kaynaklar, birleşik Pre-PR kapısı (`pr-review-pass.json`) ve isteğe bağlı (*on-demand*) `canon-auditor` mimari denetimleri için bağlayıcı zemin oluşturur.
 
 ---
 
@@ -57,8 +57,8 @@ Kanon üzerinde yeni bir kavram veya akış tanımlandığında, `graphify` arac
 
 ---
 
-## 4. `canon-auditor` Denetimine Hazırlık
+## 4. Birleşik Pre-PR Kapısı ve On-Demand `canon-auditor` Denetimi
 
 Kanon güncellendikten veya kod yazımı tamamlandıktan sonra:
-1. Planlanan `allowedFiles` listesini kontrol edin.
-2. `stamp-gate.sh canon` ile kanon denetim damgasını alın.
+1. Standart PR dallarında (`track.json != "quick_fix"`) `docs/canon/{glossary,flows,lessons}.md` uyumu ve `allowedFiles` kontrolü birleşik `./scripts/stamp-gate.sh review --kind pre-pr --auto-stamp` (`pr-review-pass.json`) kapısı içinde tek geçişte doğrulanır (`quick_fix` dalları Pre-PR kapısından muaftır).
+2. `canon-auditor` (`stamp-gate.sh canon`) zorunlu PR kapısından çıkarılmıştır; Pre-Spec/Pre-Plan derin incelemeleri, `entropy-sweep` veya manuel mimari denetimler için isteğe bağlı (**on-demand**) uzman alt ajan olarak çağrılır.

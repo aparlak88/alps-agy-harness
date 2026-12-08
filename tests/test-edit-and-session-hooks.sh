@@ -891,17 +891,17 @@ test_git_submodule_pre_edit_resolves_submodule_branch_independently() {
   assert_json_field "$d_sub_allowed" ".decision" "allow" "Warm daemon must allow write in submodule on fix/* while superproject is on main"
 }
 
-test_session_start_swarm_protocol_branch_guard_and_detached_head() {
+test_session_start_branch_guard_and_detached_head() {
   [ -x "$SESSION_START" ] || { echo "session-start.sh missing or not executable: $SESSION_START" >&2; return 1; }
   export HARNESS_DISABLE_DAEMON=1
 
   local repo
   repo=$(make_temp_repo)
 
-  # 1. Unborn main -> Swarm Worker Mode present, no [BRANCH GUARD], no [DETACHED HEAD]
+  # 1. Unborn main -> no Swarm Worker Mode, no [BRANCH GUARD], no [DETACHED HEAD]
   local msg_unborn
   msg_unborn=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
-  assert_contains "$msg_unborn" "Swarm Worker Mode" "SessionStart must inject Swarm Worker Mode protocol"
+  assert_not_contains "$msg_unborn" "Swarm Worker Mode" "SessionStart must not emit Swarm Worker Mode protocol"
   assert_not_contains "$msg_unborn" "[BRANCH GUARD]" "Unborn main must not emit [BRANCH GUARD]"
   assert_not_contains "$msg_unborn" "[DETACHED HEAD]" "Unborn main must not emit [DETACHED HEAD]"
 
@@ -911,7 +911,7 @@ test_session_start_swarm_protocol_branch_guard_and_detached_head() {
   git -C "$repo" commit -m "chore: init" --quiet
   local msg_main
   msg_main=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
-  assert_contains "$msg_main" "Swarm Worker Mode"
+  assert_not_contains "$msg_main" "Swarm Worker Mode"
   assert_contains "$msg_main" "[BRANCH GUARD]" "Committed main must emit [BRANCH GUARD]"
   assert_not_contains "$msg_main" "[DETACHED HEAD]"
 
@@ -919,15 +919,15 @@ test_session_start_swarm_protocol_branch_guard_and_detached_head() {
   git -C "$repo" checkout --detach --quiet
   local msg_detached
   msg_detached=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
-  assert_contains "$msg_detached" "Swarm Worker Mode"
+  assert_not_contains "$msg_detached" "Swarm Worker Mode"
   assert_contains "$msg_detached" "[DETACHED HEAD]" "Detached HEAD must emit [DETACHED HEAD]"
   assert_not_contains "$msg_detached" "[BRANCH GUARD]"
 
   # 4. Feature branch -> neither [BRANCH GUARD] nor [DETACHED HEAD]
-  git -C "$repo" checkout -b "feat/swarm-session" --quiet
+  git -C "$repo" checkout -b "feat/branch-session" --quiet
   local msg_feat
   msg_feat=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
-  assert_contains "$msg_feat" "Swarm Worker Mode"
+  assert_not_contains "$msg_feat" "Swarm Worker Mode"
   assert_not_contains "$msg_feat" "[BRANCH GUARD]" "Feature branch must not emit [BRANCH GUARD]"
   assert_not_contains "$msg_feat" "[DETACHED HEAD]" "Feature branch must not emit [DETACHED HEAD]"
 
@@ -936,7 +936,7 @@ test_session_start_swarm_protocol_branch_guard_and_detached_head() {
   nongit_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-nongit.XXXXXX")
   echo "$nongit_dir" >> "$_HARNESS_TEMP_TRACKER"
   msg_nongit=$(jq -nc --arg ws "$nongit_dir" '{workspacePaths: [$ws]}' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
-  assert_contains "$msg_nongit" "Swarm Worker Mode"
+  assert_not_contains "$msg_nongit" "Swarm Worker Mode"
   assert_not_contains "$msg_nongit" "[BRANCH GUARD]" "Non-git directory must not emit [BRANCH GUARD]"
   assert_not_contains "$msg_nongit" "[DETACHED HEAD]" "Non-git directory must not emit [DETACHED HEAD]"
 }
@@ -1027,166 +1027,264 @@ test_session_start_model_deprecation_warnings() {
   done
 }
 
-test_swarm_coordinator_only_pre_edit_and_session_start() {
+test_session_start_emits_swarm_unsupported_on_slash_swarm() {
   export HARNESS_DISABLE_DAEMON=1
-  local repo ext_dir
+  local repo
   repo=$(make_temp_repo)
-  ext_dir=$(mktemp -d "${TMPDIR:-/tmp}/swarm-ext.XXXXXX")
-  echo "$ext_dir" >> "$_HARNESS_TEMP_TRACKER"
 
   echo "init" > "$repo/README.md"
   git -C "$repo" add README.md
   git -C "$repo" commit -m "chore: init" --quiet
-  git -C "$repo" checkout -b "feat/swarm-coord" --quiet
+  git -C "$repo" checkout -b "feat/no-swarm" --quiet
 
-  # 1. Non-swarm prompt mentioning "swarm" in prose must NOT trigger Coordinator-Only guard
-  local p_prose out_prose
-  p_prose=$(jq -nc --arg ws "$repo" '{
+  # 1. Explicit /swarm slash command emits [SWARM UNSUPPORTED] and omits legacy Swarm lines
+  local msg_slash
+  msg_slash=$(jq -nc --arg ws "$repo" '{
     workspacePaths: [$ws],
-    conversationId: "conv-normal",
-    lastUserInput: "Explain how swarm architecture works in general.",
-    toolCall: {name: "write_file", args: {Path: "src/Normal.ts", Content: "export const ok = 1;"}}
-  }')
-  out_prose=$(printf '%s' "$p_prose" | "$PRE_EDIT_GUARD")
-  assert_json_field "$out_prose" ".decision" "allow" "Prose mentioning swarm without /swarm must NOT trigger Coordinator-Only"
+    conversationId: "conv-slash",
+    lastUserInput: "/swarm refactor auth module"
+  }' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  assert_contains "$msg_slash" "[SWARM UNSUPPORTED] Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."
+  assert_contains "$msg_slash" "Standart Faz 2 (jev_classify) iş akışı üzerinden ilerleyin."
+  assert_not_contains "$msg_slash" "Swarm Worker Mode"
+  assert_not_contains "$msg_slash" "SWARM COORDINATOR MODE"
+  assert_not_contains "$msg_slash" "SWARM QUOTA WAIT"
 
-  local out_swarming
-  out_swarming=$(jq -nc --arg ws "$repo" '{
+  # 2. Case-insensitive standalone /SWARM also triggers [SWARM UNSUPPORTED]
+  local msg_upper
+  msg_upper=$(jq -nc --arg ws "$repo" '{
     workspacePaths: [$ws],
-    conversationId: "conv-swarming",
-    lastUserInput: "/swarming should never trigger coordinator mode",
-    toolCall: {name: "write_file", args: {Path: "src/Swarming.ts", Content: "export const ok = 1;"}}
-  }' | "$PRE_EDIT_GUARD")
-  assert_json_field "$out_swarming" ".decision" "allow" "/swarming substring must NOT trigger Coordinator-Only"
+    lastUserInput: "/SWARM"
+  }' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  assert_contains "$msg_upper" "[SWARM UNSUPPORTED] Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."
 
-  # 2. Turn-1 explicit /swarm slash command triggers Coordinator-Only guard immediately
-  local p_slash out_slash
-  p_slash=$(jq -nc --arg ws "$repo" '{
+  # 3. Prose mentioning "swarm" or "/swarming" must NOT emit [SWARM UNSUPPORTED]
+  local msg_prose msg_swarming
+  msg_prose=$(jq -nc --arg ws "$repo" '{
     workspacePaths: [$ws],
-    conversationId: "conv-turn1",
+    lastUserInput: "Explain how swarm architecture works in general."
+  }' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  assert_not_contains "$msg_prose" "[SWARM UNSUPPORTED]"
+  assert_not_contains "$msg_prose" "Swarm Worker Mode"
+
+  msg_swarming=$(jq -nc --arg ws "$repo" '{
+    workspacePaths: [$ws],
+    lastUserInput: "/swarming should never trigger notice"
+  }' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  assert_not_contains "$msg_swarming" "[SWARM UNSUPPORTED]"
+
+  # 4. Pre-edit guard no longer enforces Coordinator-Only on /swarm or legacy swarm state files
+  mkdir -p "$repo/.harness/state/swarm"
+  printf '{"coordinators":{"conv-slash":{"active":true}}}\n' > "$repo/.harness/state/swarm/swarm-coordinator.json"
+  printf '{"status":"waiting","window":"5h","resumeAt":"2030-01-01T00:00:00Z"}\n' > "$repo/.harness/state/swarm/swarm-quota-wait.json"
+
+  local msg_legacy
+  msg_legacy=$(jq -nc --arg ws "$repo" '{
+    workspacePaths: [$ws],
+    conversationId: "conv-slash"
+  }' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  assert_not_contains "$msg_legacy" "Swarm Worker Mode"
+  assert_not_contains "$msg_legacy" "SWARM COORDINATOR MODE"
+  assert_not_contains "$msg_legacy" "SWARM QUOTA WAIT"
+
+  local out_edit
+  out_edit=$(jq -nc --arg ws "$repo" '{
+    workspacePaths: [$ws],
+    conversationId: "conv-slash",
     lastUserInput: "/swarm refactor auth module",
-    toolCall: {name: "write_file", args: {Path: "src/Auth.ts", Content: "export const a = 1;"}}
-  }')
-  out_slash=$(printf '%s' "$p_slash" | "$PRE_EDIT_GUARD")
-  assert_json_field "$out_slash" ".decision" "deny" "Turn-1 /swarm coordinator must be denied write_file"
-  assert_contains "$(printf '%s' "$out_slash" | jq -r '.reason')" "Coordinator-Only"
+    toolCall: {name: "write_file", args: {Path: "src/Normal.ts", Content: "export const ok = 1;"}}
+  }' | "$PRE_EDIT_GUARD")
+  assert_json_field "$out_edit" ".decision" "allow" "Feature branch write_file must not be blocked by removed Coordinator-Only guard"
 
-  # 3. Register coordinator via swarm(action="title") -> denies src, specs, walkthroughs, .superpowers, and .harness/state/swarm/*; allows external plan.json
-  local p_title
-  p_title=$(jq -nc --arg ws "$repo" '{
+  # 5. .harness-ignore returns {} even when lastUserInput has /swarm
+  touch "$repo/.harness-ignore"
+  local out_ignored
+  out_ignored=$(jq -nc --arg ws "$repo" '{
     workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    toolCall: {name: "swarm", args: {action: "title", title: "Auth Swarm"}}
-  }')
-  printf '%s' "$p_title" | "$PRE_SUBAGENT_GUARD" >/dev/null
+    lastUserInput: "/swarm refactor auth module"
+  }' | "$SESSION_START" | jq -c .)
+  assert_eq "{}" "$out_ignored" ".harness-ignore must suppress SessionStart output"
+}
 
-  local rel
-  for rel in "src/Auth.ts" "docs/superpowers/specs/2026-11-26-s.md" "docs/walkthroughs/2026-11-26-w.md" ".superpowers/tmp.md" ".harness/state/swarm/swarm-coordinator.json" ".harness/state/swarm/swarm-quota-wait.json" ".harness/state/swarm/note.json"; do
-    local p_den out_den
-    p_den=$(jq -nc --arg ws "$repo" --arg path "$rel" '{
-      workspacePaths: [$ws],
-      conversationId: "conv-coord",
-      toolCall: {name: "write_file", args: {Path: $path, Content: "x"}}
-    }')
-    out_den=$(printf '%s' "$p_den" | "$PRE_EDIT_GUARD")
-    assert_json_field "$out_den" ".decision" "deny" "Active coordinator must be denied write_file on $rel"
+test_pre_edit_denies_protected_harness_state_files_across_worktrees() {
+  [ -x "$PRE_EDIT_GUARD" ] || { echo "pre-edit-guard.sh missing or not executable: $PRE_EDIT_GUARD" >&2; return 1; }
+
+  local repo wt_parent wt_feat
+  repo=$(make_temp_repo)
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" checkout -b "feat/x" --quiet
+
+  wt_parent=$(mktemp -d "${TMPDIR:-/tmp}/harness-wt-tamper.XXXXXX")
+  echo "$wt_parent" >> "$_HARNESS_TEMP_TRACKER"
+  wt_feat="$wt_parent/wt-feat"
+  git -C "$repo" worktree add "$wt_feat" -b "feat/wt-tamper" --quiet
+
+  local fn out_w out_e
+  for fn in "pr-review-pass.json" "pre-pr-review.json" "pre-pr-review.md" "pre-pr-review-round-1.md" "pre-pr-review-round-2.md" "pre-pr-diff.patch" "pre-pr-fix-diff.patch" "track.json" "ui-pass.json" "pr-audit-pending.json"; do
+    out_w=$(jq -nc --arg ws "$repo" --arg path ".harness/state/feat-x/$fn" \
+      '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: $path, Content: "{\"verdict\":\"PASS\"}"}}}' \
+      | "$PRE_EDIT_GUARD")
+    assert_json_field "$out_w" ".decision" "deny" "write_file to .harness/state/feat-x/$fn must be denied"
+
+    out_e=$(jq -nc --arg ws "$repo" --arg path "$repo/.harness/state/feat-x/$fn" \
+      '{workspacePaths: [$ws], toolCall: {name: "edit_file", args: {Path: $path, Target: "FAIL", Replacement: "PASS"}}}' \
+      | "$PRE_EDIT_GUARD")
+    assert_json_field "$out_e" ".decision" "deny" "edit_file to .harness/state/feat-x/$fn must be denied"
   done
 
-  local p_edit_den out_edit_den
-  p_edit_den=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    toolCall: {name: "edit_file", args: {Path: "README.md", Replacement: "edited"}}
-  }')
-  out_edit_den=$(printf '%s' "$p_edit_den" | "$PRE_EDIT_GUARD")
-  assert_json_field "$out_edit_den" ".decision" "deny" "Active coordinator must be denied edit_file on README.md"
-
-  local p_ext out_ext
-  p_ext=$(jq -nc --arg ws "$repo" --arg path "$ext_dir/plan.json" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    toolCall: {name: "write_file", args: {Path: $path, Content: "{\"goal\":{}}"}}
-  }')
-  out_ext=$(printf '%s' "$p_ext" | "$PRE_EDIT_GUARD")
-  assert_json_field "$out_ext" ".decision" "allow" "External Swarm UI plan.json path stays allowed"
-
-  # 4. Worker exemption markers ([SWARM_WORKER_CONTRACT], [SWARM_INTEGRATOR_CONTRACT], <swarm_worker>) isolate even on registered conv-coord ID
-  local wmarker out_wmarker
-  for wmarker in "[SWARM_WORKER_CONTRACT] task" "[SWARM_INTEGRATOR_CONTRACT] merge" "<swarm_worker>implement</swarm_worker>"; do
-    out_wmarker=$(jq -nc --arg ws "$repo" --arg lu "$wmarker" '{
-      workspacePaths: [$ws],
-      conversationId: "conv-coord",
-      lastUserInput: $lu,
-      toolCall: {name: "write_file", args: {Path: "src/WorkerOk.ts", Content: "export const w = 1;"}}
-    }' | "$PRE_EDIT_GUARD")
-    assert_json_field "$out_wmarker" ".decision" "allow" "Worker prompt marker ($wmarker) must bypass Coordinator-Only even on registered convId"
+  # Case-variant paths on case-insensitive filesystems (macOS APFS/HFS+) must also be denied
+  local case_p out_case
+  for case_p in \
+    ".harness/state/feat-x/Track.json" \
+    ".harness/state/feat-x/PR-REVIEW-PASS.JSON" \
+    ".Harness/State/feat-x/pre-pr-review.json" \
+    ".HARNESS/STATE/feat-x/pre-pr-review-round-1.md" \
+    "$wt_feat/.Harness/State/feat-wt-tamper/Track.json"
+  do
+    out_case=$(jq -nc --arg ws "$repo" --arg path "$case_p" \
+      '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: $path, Content: "{\"track\":\"quick_fix\"}"}}}' \
+      | "$PRE_EDIT_GUARD")
+    assert_json_field "$out_case" ".decision" "deny" "Case-variant protected state write_file must be denied: $case_p"
   done
 
-  # 4b. Linked worktree cwd with /swarm must NOT trigger Coordinator-Only; __default__ key works when convId empty;
-  #     swarm-coordinator off unblocks edits and overrides /swarm; corrupt JSON fails safe without crash.
-  local wt_dir
-  wt_dir=$(mktemp -d "${TMPDIR:-/tmp}/swarm-wt-edit.XXXXXX")
-  echo "$wt_dir" >> "$_HARNESS_TEMP_TRACKER"
-  git -C "$repo" worktree add "$wt_dir" -b "feat/wt-worker" --quiet
-  local out_sib_coord
-  out_sib_coord=$(jq -nc --arg ws "$repo" --arg path "$wt_dir/src/SibCoord.ts" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    toolCall: {name: "write_file", args: {Path: $path, Content: "export const sc = 1;"}}
-  }' | "$PRE_EDIT_GUARD")
-  assert_json_field "$out_sib_coord" ".decision" "deny" "Active Coordinator editing sibling worktree file must be denied"
-  local out_wt_slash
-  out_wt_slash=$(jq -nc --arg ws "$repo" --arg cwd "$wt_dir" '{
-    workspacePaths: [$ws],
-    cwd: $cwd,
-    conversationId: "conv-wt",
-    lastUserInput: "/swarm run in worktree",
-    toolCall: {name: "write_file", args: {Path: "src/Wt.ts", Content: "export const wt = 1;"}}
-  }' | "$PRE_EDIT_GUARD")
-  assert_json_field "$out_wt_slash" ".decision" "allow" "Worker inside different linked worktree must not trigger Coordinator-Only on /swarm"
+  local upper_repo
+  upper_repo="$(dirname "$repo")/$(basename "$repo" | tr '[:lower:]' '[:upper:]')"
+  if [ "$upper_repo" != "$repo" ] && [ -d "$upper_repo" ]; then
+    out_case=$(jq -nc --arg ws "$repo" --arg path "$upper_repo/.Harness/State/feat-x/Track.json" \
+      '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: $path, Content: "{\"track\":\"quick_fix\"}"}}}' \
+      | "$PRE_EDIT_GUARD")
+    assert_json_field "$out_case" ".decision" "deny" "Case-variant workspace root protected state write_file must be denied"
+  fi
 
-  "$STAMP_GATE" swarm-coordinator off --workspace "$repo" --conversation-id "conv-coord" >/dev/null
-  local out_off_unblock
-  out_off_unblock=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    lastUserInput: "/swarm still in history",
-    toolCall: {name: "write_file", args: {Path: "src/Unblocked.ts", Content: "export const u = 1;"}}
-  }' | "$PRE_EDIT_GUARD")
-  assert_json_field "$out_off_unblock" ".decision" "allow" "swarm-coordinator off must unblock writes and override /swarm"
+  # Linked worktree protected state files must also be denied (absolute and cwd-relative)
+  local out_wt_abs out_wt_cwd
+  out_wt_abs=$(jq -nc --arg ws "$repo" --arg path "$wt_feat/.harness/state/feat-wt-tamper/track.json" \
+    '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: $path, Content: "{\"track\":\"quick_fix\"}"}}}' \
+    | "$PRE_EDIT_GUARD")
+  assert_json_field "$out_wt_abs" ".decision" "deny" "write_file to linked worktree track.json must be denied"
 
-  "$STAMP_GATE" swarm-coordinator on --workspace "$repo" --title "Default Coord" >/dev/null
-  local out_def_deny
-  out_def_deny=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    toolCall: {name: "write_file", args: {Path: "src/Def.ts", Content: "export const d = 1;"}}
-  }' | "$PRE_EDIT_GUARD")
-  assert_json_field "$out_def_deny" ".decision" "deny" "__default__ key must enforce Coordinator-Only when conversationId omitted"
-  "$STAMP_GATE" swarm-coordinator off --workspace "$repo" >/dev/null
+  out_wt_cwd=$(jq -nc --arg ws "$repo" --arg cwd "$wt_feat" \
+    '{workspacePaths: [$ws], cwd: $cwd, toolCall: {name: "write_file", args: {Path: ".harness/state/feat-wt-tamper/pr-review-pass.json", Content: "{}"}}}' \
+    | "$PRE_EDIT_GUARD")
+  assert_json_field "$out_wt_cwd" ".decision" "deny" "cwd-relative write_file to linked worktree pr-review-pass.json must be denied"
 
-  # 5. SessionStart omits [SWARM COORDINATOR MODE] & [SWARM QUOTA WAIT ACTIVE] when inactive,
-  #    and surfaces both when active; corrupt swarm-coordinator.json fails safe.
-  local ss_inactive
-  ss_inactive=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], conversationId: "conv-coord"}' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
-  assert_not_contains "$ss_inactive" "[SWARM COORDINATOR MODE]"
-  assert_not_contains "$ss_inactive" "[SWARM QUOTA WAIT ACTIVE]"
+  # Non-protected .harness paths (.harness/logs/last.log and subagent-dispatch.json) remain allowed
+  local out_log out_disp
+  out_log=$(jq -nc --arg ws "$repo" \
+    '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: ".harness/logs/last.log", Content: "ok"}}}' \
+    | "$PRE_EDIT_GUARD")
+  assert_json_field "$out_log" ".decision" "allow" ".harness/logs/last.log must remain allowed"
 
-  "$STAMP_GATE" swarm-coordinator on --workspace "$repo" --conversation-id "conv-coord" --title "Active Again" >/dev/null
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-coord" --wait-seconds 300 --buffer-seconds 0 --window 5h --member "auth-worker" --reason "5-hour quota reached" >/dev/null
-  local ss_msg
-  ss_msg=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], conversationId: "conv-coord"}' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
-  assert_contains "$ss_msg" "[SWARM COORDINATOR MODE]"
-  assert_contains "$ss_msg" "[SWARM QUOTA WAIT ACTIVE]"
-  assert_contains "$ss_msg" "auth-worker"
+  out_disp=$(jq -nc --arg ws "$repo" \
+    '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: ".harness/state/feat-x/subagent-dispatch.json", Content: "{}"}}}' \
+    | "$PRE_EDIT_GUARD")
+  assert_json_field "$out_disp" ".decision" "allow" "subagent-dispatch.json must remain allowed"
 
-  printf '{corrupt json' > "$repo/.harness/state/swarm/swarm-coordinator.json"
-  local out_corrupt
-  out_corrupt=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    toolCall: {name: "write_file", args: {Path: "src/Safe.ts", Content: "export const s = 1;"}}
-  }' | "$PRE_EDIT_GUARD")
-  assert_json_field "$out_corrupt" ".decision" "allow" "Corrupt swarm-coordinator.json must fail safe without crashing"
+  # .harness-ignore exempts protected state write check
+  touch "$repo/.harness-ignore"
+  local out_ign
+  out_ign=$(jq -nc --arg ws "$repo" \
+    '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: ".harness/state/feat-x/pr-review-pass.json", Content: "{}"}}}' \
+    | "$PRE_EDIT_GUARD")
+  assert_json_field "$out_ign" ".decision" "allow" ".harness-ignore must allow .harness/state writes"
+}
+
+test_session_start_pr_review_stale_notice_quick_fix_suppression_and_circuit_breaker() {
+  export HARNESS_DISABLE_DAEMON=1
+  local repo
+  repo=$(make_temp_repo)
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" checkout -b "feat/session-stamps" --quiet
+  mkdir -p "$repo/src"
+  echo "export const a = 1;" > "$repo/src/a.ts"
+  git -C "$repo" add src/a.ts
+  git -C "$repo" commit -m "feat: add a.ts" --quiet
+
+  local head_oid cache_dir
+  head_oid=$(git -C "$repo" rev-parse HEAD)
+  cache_dir="$repo/.harness/cache"
+  mkdir -p "$cache_dir"
+
+  # 1. Stale pr-review-pass with non-quick_fix track -> emits [DAEMON STAMP NOTICE] naming pr-review-pass
+  jq -nc --arg head "$head_oid" '{
+    schemaVersion: 1,
+    headOid: $head,
+    branch: "feat/session-stamps",
+    slug: "feat-session-stamps",
+    codeTreeSha: "abc",
+    securityTreeSha: "def",
+    track: "small_change",
+    prReviewStampStatus: "stale",
+    prReviewStampValid: false,
+    prReviewStampSha: "000",
+    uiStampStatus: "missing",
+    uiStampValid: false,
+    uiStampSha: "",
+    prePrCircuitBreakerTripped: false,
+    prAuditPending: false,
+    prAuditConversationId: ""
+  }' > "$cache_dir/tree-state.json"
+
+  local msg_stale
+  msg_stale=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  assert_contains "$msg_stale" "[DAEMON STAMP NOTICE]" "Stale pr-review-pass must emit [DAEMON STAMP NOTICE]"
+  assert_contains "$msg_stale" "pr-review-pass" "Stale notice must name pr-review-pass"
+  assert_not_contains "$msg_stale" "canon-pass" "Removed canon-pass must not appear in SessionStart stale notice"
+  assert_not_contains "$msg_stale" "security-pass" "Removed security-pass must not appear in SessionStart stale notice"
+  assert_not_contains "$msg_stale" "tdd-pass" "Removed tdd-pass must not appear in SessionStart stale notice"
+  assert_not_contains "$msg_stale" "[PRE-PR CIRCUIT BREAKER]" "Circuit breaker notice must not emit when false"
+
+  # 2. quick_fix track suppresses stale stamp notice even when prReviewStampStatus is stale
+  jq -nc --arg head "$head_oid" '{
+    schemaVersion: 1,
+    headOid: $head,
+    branch: "feat/session-stamps",
+    slug: "feat-session-stamps",
+    codeTreeSha: "abc",
+    securityTreeSha: "def",
+    track: "quick_fix",
+    prReviewStampStatus: "stale",
+    prReviewStampValid: false,
+    prReviewStampSha: "000",
+    uiStampStatus: "stale",
+    uiStampValid: false,
+    uiStampSha: "000",
+    prePrCircuitBreakerTripped: false,
+    prAuditPending: false,
+    prAuditConversationId: ""
+  }' > "$cache_dir/tree-state.json"
+
+  local msg_qf
+  msg_qf=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  assert_not_contains "$msg_qf" "[DAEMON STAMP NOTICE]" "quick_fix track must suppress stale stamp notice"
+
+  # 3. prePrCircuitBreakerTripped == true emits [PRE-PR CIRCUIT BREAKER] notice
+  jq -nc --arg head "$head_oid" '{
+    schemaVersion: 1,
+    headOid: $head,
+    branch: "feat/session-stamps",
+    slug: "feat-session-stamps",
+    codeTreeSha: "abc",
+    securityTreeSha: "def",
+    track: "small_change",
+    prReviewStampStatus: "missing",
+    prReviewStampValid: false,
+    prReviewStampSha: "",
+    uiStampStatus: "missing",
+    uiStampValid: false,
+    uiStampSha: "",
+    prePrCircuitBreakerTripped: true,
+    prAuditPending: false,
+    prAuditConversationId: ""
+  }' > "$cache_dir/tree-state.json"
+
+  local msg_cb
+  msg_cb=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  assert_contains "$msg_cb" "[PRE-PR CIRCUIT BREAKER]" "Tripped circuit breaker must emit [PRE-PR CIRCUIT BREAKER] notice"
 }
 
 run_tests "$@"

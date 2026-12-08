@@ -18,9 +18,11 @@ import ast
 import contextlib
 import fcntl
 import fnmatch
+import functools
 import glob
 import http.client
 import json
+import math
 import os
 import plistlib
 import posixpath
@@ -708,21 +710,6 @@ def get_head_oid(workspace: Path) -> str:
         return "UNBORN"
     oid = res.stdout.strip()
     return oid or "UNBORN"
-
-
-# Pre-edit guard and Coordinator-Only check follow worktree/external path resolution.
-def get_swarm_state_dir(workspace: Path) -> Path:
-    """Ensure branch-independent ``.harness/state/swarm`` exists and is git-excluded."""
-    state_dir = workspace / ".harness" / "state" / "swarm"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    ensure_harness_git_exclude(workspace)
-    return state_dir
-
-
-def _existing_swarm_state_dir(workspace: Path) -> Optional[Path]:
-    """Return ``.harness/state/swarm`` only if it already exists on disk."""
-    state_dir = workspace / ".harness" / "state" / "swarm"
-    return state_dir if state_dir.is_dir() else None
 
 
 def get_state_dir(workspace: Path) -> Path:
@@ -6273,23 +6260,95 @@ def _evaluate_ui_stamp_status(stamp_data: Optional[dict[str, Any]], current_sha:
     return "fresh", stamp_sha
 
 
-def _evaluate_tdd_stamp_status(stamp_data: Optional[dict[str, Any]], current_sha: str) -> tuple[str, str]:
-    """Return ``(status, stamp_sha)`` for ``tdd-pass.json`` (``fresh|stale|fail|missing``)."""
-    if not isinstance(stamp_data, dict):
-        return "missing", ""
-    verdict = str(stamp_data.get("verdict", ""))
-    stamp_sha = str(stamp_data.get("codeTreeSha", ""))
-    if verdict != "PASS":
-        return "fail", stamp_sha
-    if not _is_zero_int(stamp_data.get("criticalGaps")) or not _is_zero_int(stamp_data.get("importantGaps")):
-        return "fail", stamp_sha
-    if not current_sha or current_sha == "UNBORN" or stamp_sha != current_sha:
-        return "stale", stamp_sha
-    return "fresh", stamp_sha
+def _validate_pr_review_stamp_data(pr_file: Path, expected_sha: str, prefix: str) -> tuple[bool, str, dict[str, Any]]:
+    """Validate ``pr-review-pass.json`` verdict, zero counts, and ``codeTreeSha``."""
+    if not pr_file.is_file():
+        return False, f"{prefix}: missing pr-review stamp ({pr_file})", {}
+    pr_data = read_json_file(pr_file) or {}
+    pr_verdict = str(pr_data.get("verdict", ""))
+    pr_sha = str(pr_data.get("codeTreeSha", ""))
+    if pr_verdict != "PASS":
+        return False, f"{prefix}: pr-review-pass.json verdict is '{pr_verdict}' (expected PASS)", pr_data
+    if not _is_zero_int(pr_data.get("criticalCount")) or not _is_zero_int(pr_data.get("importantCount")):
+        return False, f"{prefix}: pr-review-pass.json has non-zero criticalCount or importantCount", pr_data
+    if pr_sha != expected_sha:
+        return (
+            False,
+            f"{prefix}: pr-review-pass.json codeTreeSha ({pr_sha}) does not match current HEAD codeTreeSha ({expected_sha})",
+            pr_data,
+        )
+    return True, "", pr_data
+
+
+def _validate_ui_stamp_data(
+    ui_file: Path,
+    expected_sha: str,
+    req_web: list[str],
+    prefix: str,
+) -> tuple[bool, str]:
+    """Validate conditional ``ui-pass.json`` verdict, zero counts, ``codeTreeSha``, and ``scannedWebFiles``."""
+    if not ui_file.is_file():
+        return (
+            False,
+            f"{prefix}: missing ui stamp ({ui_file}) required because UI/Frontend files changed and Impeccable is installed",
+        )
+    ui_data = read_json_file(ui_file) or {}
+    ui_verdict = str(ui_data.get("verdict", ""))
+    ui_sha = str(ui_data.get("codeTreeSha", ""))
+    if ui_verdict != "PASS":
+        return False, f"{prefix}: ui-pass.json verdict is '{ui_verdict}' (expected PASS)"
+    if (
+        not _is_zero_int(ui_data.get("p0Count"))
+        or not _is_zero_int(ui_data.get("p1Count"))
+        or not _is_zero_int(ui_data.get("detectorFindings", 0))
+    ):
+        return False, f"{prefix}: ui-pass.json has non-zero p0Count, p1Count, or detectorFindings"
+    if ui_sha != expected_sha:
+        return (
+            False,
+            f"{prefix}: ui-pass.json codeTreeSha ({ui_sha}) does not match current HEAD codeTreeSha ({expected_sha})",
+        )
+    raw_scanned = ui_data.get("scannedWebFiles")
+    scanned_web = {str(p) for p in raw_scanned if isinstance(p, str)} if isinstance(raw_scanned, list) else set()
+    missing_web = [f for f in req_web if f not in scanned_web]
+    if missing_web:
+        return False, f"{prefix}: ui-pass.json scannedWebFiles omits changed Web UI file(s): {', '.join(missing_web)}"
+    return True, ""
+
+
+def _check_allowed_files_scope(
+    diff_paths: list[str],
+    pr_data: dict[str, Any],
+    block_prefix: str,
+) -> Optional[dict[str, Any]]:
+    """Deny when ``pr-review-pass.json`` specifies non-empty ``allowedFiles`` and a non-doc file falls outside it."""
+    allowed_files = pr_data.get("allowedFiles")
+    if not isinstance(allowed_files, list) or len(allowed_files) == 0:
+        return None
+    allowed_set = {_normalize_rel_path(str(x)) for x in allowed_files if _normalize_rel_path(str(x))}
+    for raw_f in diff_paths:
+        f = _normalize_rel_path(raw_f)
+        if not f:
+            continue
+        if (
+            f.startswith("docs/superpowers/")
+            or f.startswith("docs/canon/")
+            or f.startswith("docs/walkthroughs/")
+            or f == "docs/parking-lot.md"
+            or f in ("PRODUCT.md", "DESIGN.md")
+            or f.startswith(".impeccable/")
+        ):
+            continue
+        if f not in allowed_set:
+            return {
+                "decision": "deny",
+                "reason": f"{block_prefix}: file '{f}' is not in allowedFiles list in pr-review-pass.json and not an allowed documentation path.",
+            }
+    return None
 
 
 def compute_tree_and_stamp_state(workspace: Path, existing_cache: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """Compute branch, HEAD OID, codeTreeSha, securityTreeSha, and PR stamp freshness.
+    """Compute branch, HEAD OID, codeTreeSha, securityTreeSha, track, circuit breaker, and PR stamp freshness.
 
     Reuses ``existing_cache["codeTreeSha"]`` and ``existing_cache["securityTreeSha"]``
     strictly when ``existing_cache`` was computed for the exact same live ``headOid``.
@@ -6319,18 +6378,19 @@ def compute_tree_and_stamp_state(workspace: Path, existing_cache: Optional[dict[
         security_sha = compute_security_tree_sha(workspace)
 
     state_dir = workspace / ".harness" / "state" / slug
-    canon_data = read_json_file(state_dir / "canon-pass.json")
-    sec_data = read_json_file(state_dir / "security-pass.json")
+    pr_review_data = read_json_file(state_dir / "pr-review-pass.json")
+    pre_pr_data = read_json_file(state_dir / "pre-pr-review.json")
     ui_data = read_json_file(state_dir / "ui-pass.json")
-    tdd_data = read_json_file(state_dir / "tdd-pass.json")
     pending_data = read_json_file(state_dir / "pr-audit-pending.json")
 
-    canon_status, canon_sha = _evaluate_stamp_status(canon_data, code_sha, require_zero_findings=False)
-    sec_status, sec_sha = _evaluate_stamp_status(
-        sec_data, security_sha, require_zero_findings=True, sha_field="securityTreeSha"
+    pr_review_status, pr_review_sha = _evaluate_stamp_status(
+        pr_review_data, code_sha, require_zero_findings=True, sha_field="codeTreeSha"
     )
     ui_status, ui_sha = _evaluate_ui_stamp_status(ui_data, code_sha)
-    tdd_status, tdd_sha = _evaluate_tdd_stamp_status(tdd_data, code_sha)
+    active_track = get_branch_track(workspace, state_dir=state_dir) if state_dir.is_dir() else ""
+    pre_pr_tripped = (
+        pre_pr_data.get("circuitBreakerTripped") is True if isinstance(pre_pr_data, dict) else False
+    )
 
     return {
         "schemaVersion": CACHE_SCHEMA_VERSION,
@@ -6340,18 +6400,14 @@ def compute_tree_and_stamp_state(workspace: Path, existing_cache: Optional[dict[
         "slug": slug,
         "codeTreeSha": code_sha,
         "securityTreeSha": security_sha,
-        "canonStampStatus": canon_status,
-        "canonStampValid": canon_status == "fresh",
-        "canonStampSha": canon_sha,
-        "securityStampStatus": sec_status,
-        "securityStampValid": sec_status == "fresh",
-        "securityStampSha": sec_sha,
+        "track": active_track,
+        "prReviewStampStatus": pr_review_status,
+        "prReviewStampValid": pr_review_status == "fresh",
+        "prReviewStampSha": pr_review_sha,
+        "prePrCircuitBreakerTripped": pre_pr_tripped,
         "uiStampStatus": ui_status,
         "uiStampValid": ui_status == "fresh",
         "uiStampSha": ui_sha,
-        "tddStampStatus": tdd_status,
-        "tddStampValid": tdd_status == "fresh",
-        "tddStampSha": tdd_sha,
         "prAuditPending": isinstance(pending_data, dict),
         "prAuditConversationId": str(pending_data.get("conversationId") or "") if isinstance(pending_data, dict) else "",
     }
@@ -6361,109 +6417,33 @@ def verify_pr_stamps(
     workspace: Path,
     diff_files: Optional[list[str]] = None,
     config_dir: Optional[Path] = None,
-    tdd_diff_files: Optional[list[str]] = None,
 ) -> tuple[bool, str]:
-    """Verify canon-pass.json (codeTreeSha), security-pass.json (securityTreeSha), conditional tdd-pass.json, and conditional ui-pass.json."""
+    """Verify quick_fix track exemption or pr-review-pass.json and conditional ui-pass.json."""
     live_head = get_head_oid(workspace)
     if live_head == "UNBORN":
         return False, "Error: verify-pr-stamps failed: repository HEAD is UNBORN (no commits found)"
 
-    current_sha = compute_code_tree_sha(workspace)
-    current_security_sha = compute_security_tree_sha(workspace)
+    if get_branch_track(workspace) == "quick_fix":
+        return True, ""
 
-    if current_sha == "UNBORN" or current_security_sha == "UNBORN":
+    current_sha = compute_code_tree_sha(workspace)
+    if current_sha == "UNBORN":
         return False, "Error: verify-pr-stamps failed: repository HEAD is UNBORN (no commits found)"
 
     state_dir = get_state_dir(workspace)
-    canon_file = state_dir / "canon-pass.json"
-    security_file = state_dir / "security-pass.json"
+    pr_review_file = state_dir / "pr-review-pass.json"
     ui_file = state_dir / "ui-pass.json"
-    tdd_file = state_dir / "tdd-pass.json"
 
-    if not canon_file.is_file():
-        return False, f"Error: verify-pr-stamps failed: missing canon stamp ({canon_file})"
-    if not security_file.is_file():
-        return False, f"Error: verify-pr-stamps failed: missing security stamp ({security_file})"
-
-    canon_data = read_json_file(canon_file) or {}
-    canon_verdict = str(canon_data.get("verdict", ""))
-    canon_sha = str(canon_data.get("codeTreeSha", ""))
-    if canon_verdict != "PASS":
-        return False, f"Error: verify-pr-stamps failed: canon-pass.json verdict is '{canon_verdict}' (expected PASS)"
-    if canon_sha != current_sha:
-        return (
-            False,
-            f"Error: verify-pr-stamps failed: canon-pass.json codeTreeSha ({canon_sha}) does not match current HEAD codeTreeSha ({current_sha})",
-        )
-
-    sec_data = read_json_file(security_file) or {}
-    sec_verdict = str(sec_data.get("verdict", ""))
-    sec_sha = str(sec_data.get("securityTreeSha", ""))
-    if sec_verdict != "PASS":
-        return False, f"Error: verify-pr-stamps failed: security-pass.json verdict is '{sec_verdict}' (expected PASS)"
-    if not _is_zero_int(sec_data.get("criticalCount")) or not _is_zero_int(sec_data.get("importantCount")):
-        return False, "Error: verify-pr-stamps failed: security-pass.json has non-zero criticalCount or importantCount"
-    if sec_sha != current_security_sha:
-        return (
-            False,
-            f"Error: verify-pr-stamps failed: security-pass.json securityTreeSha ({sec_sha}) does not match current HEAD securityTreeSha ({current_security_sha})",
-        )
-
-    need_tdd, _ = requires_tdd_stamp(workspace, diff_files=tdd_diff_files if tdd_diff_files is not None else diff_files)
-    if need_tdd and not tdd_file.is_file():
-        return (
-            False,
-            f"Error: verify-pr-stamps failed: missing tdd stamp ({tdd_file}) required because code/script files changed in branch diff",
-        )
-    if need_tdd or tdd_file.is_file():
-        tdd_data = read_json_file(tdd_file) or {}
-        tdd_verdict = str(tdd_data.get("verdict", ""))
-        tdd_sha = str(tdd_data.get("codeTreeSha", ""))
-        if tdd_verdict != "PASS":
-            return False, f"Error: verify-pr-stamps failed: tdd-pass.json verdict is '{tdd_verdict}' (expected PASS)"
-        if not _is_zero_int(tdd_data.get("criticalGaps")) or not _is_zero_int(tdd_data.get("importantGaps")):
-            return False, "Error: verify-pr-stamps failed: tdd-pass.json has non-zero criticalGaps or importantGaps"
-        if tdd_sha != current_sha:
-            return (
-                False,
-                f"Error: verify-pr-stamps failed: tdd-pass.json codeTreeSha ({tdd_sha}) does not match current HEAD codeTreeSha ({current_sha})",
-            )
+    pr_ok, pr_err, _ = _validate_pr_review_stamp_data(pr_review_file, current_sha, "Error: verify-pr-stamps failed")
+    if not pr_ok:
+        return False, pr_err
 
     need_ui, ui_info_chk, _ = requires_ui_stamp(workspace, diff_files=diff_files, config_dir=config_dir)
-    if need_ui and not ui_file.is_file():
-        return (
-            False,
-            f"Error: verify-pr-stamps failed: missing ui stamp ({ui_file}) required because UI/Frontend files changed and Impeccable is installed",
-        )
     if need_ui or ui_file.is_file():
-        ui_data = read_json_file(ui_file) or {}
-        ui_verdict = str(ui_data.get("verdict", ""))
-        ui_sha = str(ui_data.get("codeTreeSha", ""))
-        if ui_verdict != "PASS":
-            return False, f"Error: verify-pr-stamps failed: ui-pass.json verdict is '{ui_verdict}' (expected PASS)"
-        if (
-            not _is_zero_int(ui_data.get("p0Count"))
-            or not _is_zero_int(ui_data.get("p1Count"))
-            or not _is_zero_int(ui_data.get("detectorFindings", 0))
-        ):
-            return (
-                False,
-                "Error: verify-pr-stamps failed: ui-pass.json has non-zero p0Count, p1Count, or detectorFindings",
-            )
-        if ui_sha != current_sha:
-            return (
-                False,
-                f"Error: verify-pr-stamps failed: ui-pass.json codeTreeSha ({ui_sha}) does not match current HEAD codeTreeSha ({current_sha})",
-            )
         req_web = [f for f in ui_info_chk["webFiles"] if (workspace / f).is_file()]
-        raw_scanned = ui_data.get("scannedWebFiles")
-        scanned_web = {str(p) for p in raw_scanned if isinstance(p, str)} if isinstance(raw_scanned, list) else set()
-        missing_web = [f for f in req_web if f not in scanned_web]
-        if missing_web:
-            return (
-                False,
-                f"Error: verify-pr-stamps failed: ui-pass.json scannedWebFiles omits changed Web UI file(s): {', '.join(missing_web)}",
-            )
+        ui_ok, ui_err = _validate_ui_stamp_data(ui_file, current_sha, req_web, "Error: verify-pr-stamps failed")
+        if not ui_ok:
+            return False, ui_err
 
     return True, ""
 
@@ -6585,7 +6565,19 @@ def _resolve_rel_path(workspace: Path, raw_path: str) -> tuple[str, bool]:
     elif real_target.startswith(real_ws + "/"):
         rel_path = real_target[len(real_ws) + 1 :]
     else:
-        return "", True
+        ws_parts = [p for p in real_ws.split("/") if p]
+        tgt_parts = [p for p in real_target.split("/") if p]
+        matched_samefile = False
+        if len(tgt_parts) >= len(ws_parts) and ws_parts:
+            prefix_path = "/" + "/".join(tgt_parts[: len(ws_parts)])
+            try:
+                if os.path.exists(real_ws) and os.path.exists(prefix_path) and os.path.samefile(real_ws, prefix_path):
+                    rel_path = "/".join(tgt_parts[len(ws_parts) :])
+                    matched_samefile = True
+            except OSError:
+                matched_samefile = False
+        if not matched_samefile:
+            return "", True
 
     while rel_path.startswith("./"):
         rel_path = rel_path[2:]
@@ -6683,17 +6675,16 @@ def evaluate_pre_edit(
         if on_worktree_resolved is not None:
             on_worktree_resolved(effective_ws)
 
-    if is_active_swarm_coordinator(workspace, hook_input):
-        return {
-            "decision": "deny",
-            "reason": (
-                f"Swarm Coordinator-Only guard: active Swarm Coordinator cannot write or edit workspace file '{rel_path}' directly. "
-                "Delegate all file edits (specs, plans, code, tests, walkthroughs, and docs) to a Swarm worker via "
-                "swarm(action='add', workspace='share') or post_message."
-            ),
-        }
-
-    if rel_path == ".harness" or rel_path.startswith(".harness/"):
+    rel_lower = rel_path.lower()
+    if rel_lower == ".harness" or rel_lower.startswith(".harness/"):
+        if rel_lower.startswith(".harness/state/") and posixpath.basename(rel_lower) in PROTECTED_HARNESS_STATE_FILES:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Direct write/edit to protected harness state file '{rel_path}' is blocked. "
+                    "Use scripts/stamp-gate.sh to manage gate stamps and track state."
+                ),
+            }
         return {"decision": "allow"}
 
     if rel_path == ".superpowers" or rel_path.startswith(".superpowers/"):
@@ -7013,6 +7004,401 @@ def _check_pkg_in_specs_with_index(workspace: Path, pkg: str, spec_index: Option
     return False
 
 
+def _matches_harness_glob_segment(target_name: str, seg_tok: str) -> bool:
+    """Return True when ``seg_tok`` equals or statically globs/brace-expands to ``target_name`` (case-insensitively)."""
+    t_low = target_name.lower()
+    s_low = seg_tok.lower()
+    if s_low == t_low:
+        return True
+    if any(ch in seg_tok for ch in ("*", "?", "[")) and (
+        fnmatch.fnmatchcase(target_name, seg_tok) or fnmatch.fnmatchcase(t_low, s_low)
+    ):
+        return True
+    if "{" in seg_tok and "}" in seg_tok:
+        expanded, too_complex = _expand_word_braces(seg_tok, [True] * len(seg_tok))
+        if too_complex:
+            return True
+        for alt in expanded:
+            alt_low = alt.lower()
+            if alt_low == t_low or (
+                any(ch in alt for ch in ("*", "?", "["))
+                and (fnmatch.fnmatchcase(target_name, alt) or fnmatch.fnmatchcase(t_low, alt_low))
+            ):
+                return True
+    return False
+
+
+def _is_protected_state_shell_target(
+    raw_target: str,
+    base_dirs: list[Path],
+    include_harness_root: bool = False,
+) -> bool:
+    """Return True if ``raw_target`` resolves into ``.harness/state``, a glob hitting it, or a protected state file."""
+    if not raw_target or raw_target == "*":
+        return False
+    exp = os.path.expanduser(raw_target)
+    candidates = [exp] if os.path.isabs(exp) else [str(d / exp) for d in base_dirs]
+    for cand in candidates:
+        norm_p = os.path.normpath(cand).replace("\\", "/")
+        try:
+            real_p = os.path.realpath(cand).replace("\\", "/")
+        except OSError:
+            real_p = norm_p
+        for p_str in (norm_p, real_p):
+            if len(p_str) > 1:
+                p_str = p_str.rstrip("/")
+            p_low = p_str.lower()
+            if (
+                p_low == ".harness/state"
+                or p_low.endswith("/.harness/state")
+                or "/.harness/state/" in p_low
+                or p_low.startswith(".harness/state/")
+            ):
+                return True
+            parts = [pt for pt in p_str.split("/") if pt]
+            for h_idx, part in enumerate(parts):
+                part_low = part.lower()
+                if part_low == ".harness" or (
+                    (part_low.startswith(".") or part_low.startswith("[.]"))
+                    and part_low not in (".", "..")
+                    and _matches_harness_glob_segment(".harness", part)
+                ):
+                    tail = parts[h_idx + 1 :]
+                    if not tail:
+                        if include_harness_root:
+                            return True
+                    else:
+                        if _matches_harness_glob_segment("state", tail[0]):
+                            return True
+                        if len(tail) == 1 and any(
+                            _matches_harness_glob_segment(pfile, tail[0]) for pfile in PROTECTED_HARNESS_STATE_FILES
+                        ):
+                            return True
+    return False
+
+
+def _extract_stamp_gate_or_core_invocation(seg: list[str]) -> Optional[tuple[str, list[str]]]:
+    """Return ``('stamp-gate'|'harness-core', args)`` when ``seg`` invokes stamp-gate.sh or harness_core.py."""
+    if not seg:
+        return None
+    exe_base = os.path.basename(seg[0])
+    if exe_base == "stamp-gate.sh":
+        return "stamp-gate", seg[1:]
+    if exe_base == "harness_core.py":
+        return "harness-core", seg[1:]
+
+    if exe_base in _SHELL_C_EXES:
+        c_payload, script_op, _, _, _ = _inspect_shell_invocation_detailed(seg)
+        if c_payload is None and script_op and os.path.basename(script_op) == "stamp-gate.sh":
+            i = 1
+            n = len(seg)
+            while i < n:
+                tok = seg[i]
+                if tok == "--":
+                    if i + 1 < n and os.path.basename(seg[i + 1]) == "stamp-gate.sh":
+                        return "stamp-gate", seg[i + 2 :]
+                    break
+                if tok in ("--rcfile", "--init-file"):
+                    i += 2
+                    continue
+                if tok.startswith(("+", "-")) and len(tok) > 1:
+                    if not tok.startswith("--") and any(ch in ("o", "O") for ch in tok[1:]) and tok[-1] in ("o", "O"):
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if os.path.basename(tok) == "stamp-gate.sh":
+                    return "stamp-gate", seg[i + 1 :]
+                break
+        return None
+
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", exe_base):
+        _py_bool_opts = frozenset("bBdEhiIOPqsStuvVx?")
+        i = 1
+        n = len(seg)
+        while i < n:
+            tok = seg[i]
+            if tok == "--":
+                if i + 1 < n and os.path.basename(seg[i + 1]) == "harness_core.py":
+                    return "harness-core", seg[i + 2 :]
+                break
+            if tok == "-":
+                break
+            if tok == "--check-hash-based-pycs":
+                i += 2
+                continue
+            if tok.startswith("--"):
+                i += 1
+                continue
+            if tok.startswith("-"):
+                opts = tok[1:]
+                step = 1
+                stop_scan = False
+                for k, ch in enumerate(opts):
+                    if ch == "c":
+                        stop_scan = True
+                        break
+                    if ch == "m":
+                        rest = opts[k + 1 :]
+                        if rest:
+                            mod, mod_args = rest, seg[i + 1 :]
+                        elif i + 1 < n:
+                            mod, mod_args = seg[i + 1], seg[i + 2 :]
+                        else:
+                            mod, mod_args = "", []
+                        if mod in ("harness_core", "scripts.lib.harness_core", "lib.harness_core"):
+                            return "harness-core", mod_args
+                        stop_scan = True
+                        break
+                    if ch in ("W", "X"):
+                        rest = opts[k + 1 :]
+                        step = 1 if rest else 2
+                        break
+                    if ch in _py_bool_opts:
+                        continue
+                    stop_scan = True
+                    break
+                if stop_scan:
+                    break
+                i += step
+                continue
+            if os.path.basename(tok) == "harness_core.py":
+                return "harness-core", seg[i + 1 :]
+            break
+    return None
+
+
+def _match_long_flag(tok: str, full_flag: str, min_prefix: str) -> tuple[bool, Optional[str]]:
+    """Match ``tok`` as an exact or abbreviated prefix (>= ``min_prefix``) of ``full_flag``, returning optional ``=value``."""
+    if "=" in tok:
+        flag_part, val_part = tok.split("=", 1)
+        if flag_part.startswith(min_prefix) and full_flag.startswith(flag_part):
+            return True, val_part
+        return False, None
+    if tok.startswith(min_prefix) and full_flag.startswith(tok):
+        return True, None
+    return False, None
+
+
+def _check_quick_fix_late_registration(target_ws: Path) -> Optional[str]:
+    """Return a human-readable ``force_ask`` reason if ``quick_fix`` registration conflicts with branch state."""
+    existing_track = get_branch_track(target_ws)
+    if existing_track and existing_track != "quick_fix":
+        return f"Track is already registered as '{existing_track}'; switching to 'quick_fix' requires explicit approval."
+
+    state_dir = _existing_state_dir(target_ws)
+    if state_dir is not None and (state_dir / "pre-pr-review.json").is_file():
+        return (
+            "Unified pre-pr review state (pre-pr-review.json) already exists on this branch; "
+            "switching to 'quick_fix' requires explicit approval."
+        )
+
+    st_res = _run_git(target_ws, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"])
+    if st_res.returncode != 0:
+        return "Unable to verify git status before quick_fix track registration; explicit confirmation required."
+    for line in st_res.stdout.splitlines():
+        if len(line) <= 3:
+            continue
+        raw_p = line[3:].strip()
+        cands = [p.strip().strip('"') for p in raw_p.split(" -> ")] if " -> " in raw_p else [raw_p.strip('"')]
+        for cand in cands:
+            norm_c = _normalize_rel_path(cand)
+            if norm_c.startswith(("docs/superpowers/specs/", "docs/superpowers/plans/")) or norm_c in (
+                "docs/superpowers/specs",
+                "docs/superpowers/plans",
+            ):
+                return (
+                    f"Spec/Plan artifact '{norm_c}' exists in working tree; "
+                    "using 'quick_fix' exemption requires explicit approval."
+                )
+
+    if get_head_oid(target_ws) != "UNBORN":
+        base_ref = _resolve_base_branch(target_ws)
+        if base_ref:
+            mb_res = _run_git(target_ws, ["merge-base", base_ref, "HEAD"])
+            cand_mb = mb_res.stdout.strip()
+            diff_base = cand_mb if (mb_res.returncode == 0 and HEX_OID_RE.fullmatch(cand_mb)) else base_ref
+            diff_res = _run_git(target_ws, ["-c", "core.quotePath=false", "diff", "--name-only", f"{diff_base}..HEAD"])
+            if diff_res.returncode != 0:
+                return "Unable to inspect branch diff before quick_fix track registration; explicit confirmation required."
+            for dline in diff_res.stdout.splitlines():
+                norm_d = _normalize_rel_path(dline)
+                if norm_d.startswith(("docs/superpowers/specs/", "docs/superpowers/plans/")):
+                    return (
+                        f"Spec/Plan artifact '{norm_d}' exists in branch diff; "
+                        "using 'quick_fix' exemption requires explicit approval."
+                    )
+    return None
+
+
+def _check_stamp_gate_manipulation_guard(
+    seg: list[str],
+    seg_ws: Path,
+    seg_cwd: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    """Return ``force_ask`` decision when a command segment tampers with breaker/state files or late-registers ``quick_fix``."""
+    if not seg:
+        return None
+    cwd_for_paths = seg_cwd or seg_ws
+    base_dirs = [cwd_for_paths, seg_ws] if cwd_for_paths != seg_ws else [seg_ws]
+    exe_base = os.path.basename(seg[0])
+
+    if exe_base in ("rm", "unlink", "mv", "tee", "truncate", "cp"):
+        explicit_targets: list[str] = []
+        operands: list[str] = []
+        i = 1
+        n = len(seg)
+        saw_dd = False
+        while i < n:
+            tok = seg[i]
+            if not saw_dd and tok == "--":
+                saw_dd = True
+                i += 1
+                continue
+            if not saw_dd and tok.startswith("-") and tok != "-":
+                if exe_base in ("mv", "cp"):
+                    if tok.startswith("--target-directory="):
+                        explicit_targets.append(tok.split("=", 1)[1])
+                        i += 1
+                        continue
+                    if tok == "--target-directory" and i + 1 < n:
+                        explicit_targets.append(seg[i + 1])
+                        i += 2
+                        continue
+                    if tok == "--suffix" and i + 1 < n:
+                        i += 2
+                        continue
+                    if not tok.startswith("--"):
+                        for k, ch in enumerate(tok[1:]):
+                            if ch == "S":
+                                if k + 1 >= len(tok) - 1 and i + 1 < n:
+                                    i += 1
+                                break
+                            if ch == "t":
+                                if k + 1 < len(tok) - 1:
+                                    explicit_targets.append(tok[1 + k + 1 :])
+                                elif i + 1 < n:
+                                    explicit_targets.append(seg[i + 1])
+                                    i += 1
+                                break
+                        i += 1
+                        continue
+                elif exe_base == "truncate" and tok in ("-s", "--size", "-r", "--reference"):
+                    i += 2
+                    continue
+                i += 1
+                continue
+            operands.append(tok)
+            i += 1
+
+        if exe_base == "cp":
+            check_ops = explicit_targets if explicit_targets else (operands[-1:] if operands else [])
+        elif exe_base == "mv":
+            check_ops = explicit_targets + operands
+        else:
+            check_ops = operands
+        include_root = exe_base in ("rm", "unlink", "mv")
+        for op in check_ops:
+            if _is_protected_state_shell_target(op, base_dirs, include_harness_root=include_root):
+                return {
+                    "decision": "force_ask",
+                    "reason": (
+                        f"Shell '{exe_base}' targeting protected harness state directory or file requires explicit user confirmation."
+                    ),
+                }
+        return None
+
+    inv = _extract_stamp_gate_or_core_invocation(seg)
+    if inv is None:
+        return None
+    tool_kind, raw_args = inv
+
+    explicit_ws = ""
+    clean_args: list[str] = []
+    ws_min_prefix = "--work" if tool_kind == "harness-core" else "--workspace"
+    ai = 0
+    an = len(raw_args)
+    while ai < an:
+        atok = raw_args[ai]
+        matched_ws, ws_val = _match_long_flag(atok, "--workspace", ws_min_prefix)
+        if matched_ws:
+            if ws_val is not None:
+                explicit_ws = ws_val
+                ai += 1
+                continue
+            if ai + 1 < an:
+                explicit_ws = raw_args[ai + 1]
+                ai += 2
+                continue
+        clean_args.append(atok)
+        ai += 1
+
+    target_ws = seg_ws
+    if explicit_ws:
+        resolved_dir = _resolve_dir_arg(cwd_for_paths, explicit_ws, physical=True)
+        top_dir, _ = get_git_repo_identity(resolved_dir)
+        target_ws = top_dir if top_dir is not None else resolved_dir
+        if is_harness_ignored(target_ws):
+            return None
+
+    if not clean_args:
+        return None
+    subcmd = clean_args[0]
+
+    reset_min_prefix = "--r" if (tool_kind == "harness-core" and subcmd == "external-review") else "--reset-r"
+    if any(_match_long_flag(tok, "--reset-rounds", reset_min_prefix)[0] for tok in clean_args[1:]):
+        return {
+            "decision": "force_ask",
+            "reason": "Resetting Pre-PR circuit breaker rounds (--reset-rounds) requires explicit user confirmation.",
+        }
+    cb_min_prefix = "--ci" if tool_kind == "harness-core" else "--circuit-breaker-override"
+    if any(_match_long_flag(tok, "--circuit-breaker-override", cb_min_prefix)[0] for tok in clean_args[1:]):
+        return {
+            "decision": "force_ask",
+            "reason": "Overriding Pre-PR circuit breaker (--circuit-breaker-override) requires explicit user confirmation.",
+        }
+    if tool_kind == "harness-core" and subcmd == "pr-review-reset":
+        return {
+            "decision": "force_ask",
+            "reason": "Resetting Pre-PR circuit breaker rounds (pr-review-reset) requires explicit user confirmation.",
+        }
+
+    if (tool_kind == "stamp-gate" and subcmd == "pr-review") or (
+        tool_kind == "harness-core" and subcmd == "pr-review-stamp"
+    ):
+        verdict_min_prefix = "--v" if tool_kind == "harness-core" else "--verdict"
+        for idx, tok in enumerate(clean_args[1:], start=1):
+            matched_v, v_val = _match_long_flag(tok, "--verdict", verdict_min_prefix)
+            if matched_v:
+                resolved_v = v_val if v_val is not None else (clean_args[idx + 1] if idx + 1 < len(clean_args) else "")
+                if resolved_v == "PASS":
+                    return {
+                        "decision": "force_ask",
+                        "reason": "Manual 'pr-review --verdict PASS' stamp registration bypasses automated pre-pr review and requires explicit user confirmation.",
+                    }
+
+    is_quick_fix = tool_kind == "stamp-gate" and subcmd == "quick-fix"
+    if not is_quick_fix and (
+        (tool_kind == "stamp-gate" and subcmd == "track")
+        or (tool_kind == "harness-core" and subcmd == "track-register")
+    ):
+        class_min_prefix = "--cl" if tool_kind == "harness-core" else "--class"
+        for idx, tok in enumerate(clean_args[1:], start=1):
+            matched_cls, cls_val = _match_long_flag(tok, "--class", class_min_prefix)
+            if matched_cls:
+                resolved_cls = cls_val if cls_val is not None else (clean_args[idx + 1] if idx + 1 < len(clean_args) else "")
+                if resolved_cls == "quick_fix":
+                    is_quick_fix = True
+                    break
+
+    if is_quick_fix:
+        late_reason = _check_quick_fix_late_registration(target_ws)
+        if late_reason:
+            return {"decision": "force_ask", "reason": late_reason}
+
+    return None
+
+
 def evaluate_pre_command(
     workspace: Path,
     hook_input: dict[str, Any],
@@ -7035,42 +7421,8 @@ def evaluate_pre_command(
 
     initial_cwd = _resolve_initial_cwd(workspace, hook_input)
 
-    if is_active_swarm_coordinator(workspace, hook_input):
-        segments_with_cwds = iter_command_segments_with_possible_cwds(cmd_line, initial_cwd)
-        segments_with_cwd = [(seg, seg_cwd) for seg, cwds in segments_with_cwds for seg_cwd in cwds]
-        raw_err = _check_coordinator_raw_segments(cmd_line)
-        if raw_err:
-            return {"decision": "deny", "reason": raw_err}
-        unsafe_syntax = _has_unsafe_shell_syntax_for_coordinator(cmd_line)
-        if unsafe_syntax:
-            return {
-                "decision": "deny",
-                "reason": (
-                    f"Swarm Coordinator-Only guard: shell syntax ({unsafe_syntax}) is blocked for the active Swarm Coordinator. "
-                    "Only read-only inspection and harness coordination commands are allowed; delegate work to Swarm workers."
-                ),
-            }
-        if cmd_line.strip() and not segments_with_cwd:
-            return {
-                "decision": "deny",
-                "reason": (
-                    "Swarm Coordinator-Only guard: command produced no executable segment (e.g. env -S or bare assignment) "
-                    "and is blocked for the active Swarm Coordinator."
-                ),
-            }
-        pending_ask_reason = ""
-        for seg, seg_cwd in segments_with_cwd:
-            if not seg:
-                continue
-            seg_decision, seg_reason = _evaluate_coordinator_command_segment(seg, seg_cwd, workspace)
-            if seg_decision == "deny":
-                return {"decision": "deny", "reason": seg_reason}
-            if seg_decision == "force_ask" and not pending_ask_reason:
-                pending_ask_reason = seg_reason
-        if pending_ask_reason:
-            return {"decision": "force_ask", "reason": pending_ask_reason}
-
-    expanded_segments, expand_deny = _expand_shell_c_segments(cmd_line, initial_cwd)
+    written_targets: set[str] = set()
+    expanded_segments, expand_deny = _expand_shell_c_segments(cmd_line, initial_cwd, written_targets=written_targets)
     if expand_deny:
         return {"decision": "deny", "reason": expand_deny}
 
@@ -7085,6 +7437,18 @@ def evaluate_pre_command(
     _, base_common_dir = get_git_repo_identity(workspace)
     ws_resolve_memo: dict[str, Path] = {}
     ws_ctx_memo: dict[str, dict[str, Any]] = {}
+
+    pending_force_ask: Optional[dict[str, Any]] = None
+    for redir_target in sorted(written_targets):
+        if _is_protected_state_shell_target(redir_target, [initial_cwd, workspace], include_harness_root=False):
+            near_dir = _nearest_existing_dir(Path(redir_target))
+            redir_ws = _resolve_segment_workspace(workspace, base_common_dir, near_dir, ws_resolve_memo) if near_dir else workspace
+            if not is_harness_ignored(redir_ws):
+                pending_force_ask = {
+                    "decision": "force_ask",
+                    "reason": "Shell output redirection targeting protected harness state file/directory requires explicit user confirmation.",
+                }
+                break
 
     def get_ws_ctx(seg_ws: Path) -> dict[str, Any]:
         key = str(seg_ws)
@@ -7138,6 +7502,17 @@ def evaluate_pre_command(
             continue
         for seg_cwd in cwds:
             exe_base = os.path.basename(seg[0])
+
+            if pending_force_ask is None and (
+                exe_base in ("rm", "unlink", "mv", "cp", "tee", "truncate", "stamp-gate.sh", "harness_core.py")
+                or exe_base in _SHELL_C_EXES
+                or exe_base.startswith("python")
+            ):
+                guard_ws = _resolve_segment_workspace(workspace, base_common_dir, seg_cwd, ws_resolve_memo)
+                if not is_harness_ignored(guard_ws):
+                    manip_res = _check_stamp_gate_manipulation_guard(seg, guard_ws, seg_cwd=seg_cwd)
+                    if manip_res is not None:
+                        pending_force_ask = manip_res
 
             # Gate 1: Infinite mobile log stream block
             if exe_base == "adb" and "logcat" in seg:
@@ -7377,43 +7752,55 @@ def evaluate_pre_command(
                                     wt_for_branch = Path(wt_info["path"])
                                     break
 
-                            walkthrough_found = False
-                            has_any_wt = False
-                            wt_err = ""
-                            for f in diff_files:
-                                if f.startswith("docs/walkthroughs/") and f.endswith(".md"):
-                                    has_any_wt = True
-                                    show_res = _run_git(seg_ws, ["show", f"{target_branch}:{f}"])
-                                    wt_content = show_res.stdout if show_res.returncode == 0 else ""
-                                    ok, err = validate_walkthrough(wt_content, all_merge_diff)
-                                    if ok:
-                                        walkthrough_found = True
-                                        break
-                                    wt_err = err
-                            if not walkthrough_found:
-                                check_ws = wt_for_branch or seg_ws
-                                search_roots = (
-                                    [wt_for_branch, seg_ws]
-                                    if (wt_for_branch is not None and wt_for_branch != seg_ws)
-                                    else [seg_ws]
-                                )
-                                local_ok, local_has_any, local_err = _find_valid_gitignored_walkthrough(
-                                    check_ws, search_roots, all_merge_diff
-                                )
-                                if local_ok:
-                                    walkthrough_found = True
-                                elif local_has_any:
-                                    has_any_wt = True
-                                    if local_err:
-                                        wt_err = local_err
+                            target_slug = slugify_branch(target_branch)
+                            wt_state_dir = wt_for_branch / ".harness" / "state" / target_slug if wt_for_branch is not None else None
+                            seg_state_dir = seg_ws / ".harness" / "state" / target_slug
 
-                            if not walkthrough_found:
-                                if not has_any_wt:
-                                    return {
-                                        "decision": "deny",
-                                        "reason": "Local merge into main requires a walkthrough in docs/walkthroughs/*.md covering every changed file.",
-                                    }
-                                return {"decision": "deny", "reason": f"Local merge into main blocked: {wt_err}"}
+                            track_state_dir = (
+                                wt_state_dir
+                                if (wt_state_dir is not None and (wt_state_dir / "track.json").is_file())
+                                else seg_state_dir
+                            )
+                            branch_track = get_branch_track(seg_ws, state_dir=track_state_dir, target_ref=target_branch)
+
+                            if branch_track != "quick_fix":
+                                walkthrough_found = False
+                                has_any_wt = False
+                                wt_err = ""
+                                for f in diff_files:
+                                    if f.startswith("docs/walkthroughs/") and f.endswith(".md"):
+                                        has_any_wt = True
+                                        show_res = _run_git(seg_ws, ["show", f"{target_branch}:{f}"])
+                                        wt_content = show_res.stdout if show_res.returncode == 0 else ""
+                                        ok, err = validate_walkthrough(wt_content, all_merge_diff)
+                                        if ok:
+                                            walkthrough_found = True
+                                            break
+                                        wt_err = err
+                                if not walkthrough_found:
+                                    check_ws = wt_for_branch or seg_ws
+                                    search_roots = (
+                                        [wt_for_branch, seg_ws]
+                                        if (wt_for_branch is not None and wt_for_branch != seg_ws)
+                                        else [seg_ws]
+                                    )
+                                    local_ok, local_has_any, local_err = _find_valid_gitignored_walkthrough(
+                                        check_ws, search_roots, all_merge_diff
+                                    )
+                                    if local_ok:
+                                        walkthrough_found = True
+                                    elif local_has_any:
+                                        has_any_wt = True
+                                        if local_err:
+                                            wt_err = local_err
+
+                                if not walkthrough_found:
+                                    if not has_any_wt:
+                                        return {
+                                            "decision": "deny",
+                                            "reason": "Local merge into main requires a walkthrough in docs/walkthroughs/*.md covering every changed file.",
+                                        }
+                                    return {"decision": "deny", "reason": f"Local merge into main blocked: {wt_err}"}
 
                             for f in diff_files:
                                 if f in ("docs/canon/glossary.md", "docs/parking-lot.md"):
@@ -7427,116 +7814,58 @@ def evaluate_pre_command(
                                             "reason": f"Local merge documentation file '{f}' is missing a valid Technical Glossary section",
                                         }
 
-                            target_slug = slugify_branch(target_branch)
-                            target_state_dir = seg_ws / ".harness" / "state" / target_slug
-                            if (
-                                (not (target_state_dir / "canon-pass.json").is_file() or not (target_state_dir / "security-pass.json").is_file())
-                                and wt_for_branch is not None
-                            ):
-                                wt_state_dir = wt_for_branch / ".harness" / "state" / target_slug
-                                if (wt_state_dir / "canon-pass.json").is_file() and (wt_state_dir / "security-pass.json").is_file():
-                                    target_state_dir = wt_state_dir
-                            target_tree_sha = compute_code_tree_sha(seg_ws, target_branch)
-                            target_security_sha = compute_security_tree_sha(seg_ws, target_branch)
-                            if target_tree_sha == "UNBORN" or target_security_sha == "UNBORN":
-                                return {
-                                    "decision": "deny",
-                                    "reason": f"Local merge stamps cannot verify UNBORN tree SHA for '{target_branch}'.",
-                                }
-
-                            canon_path = target_state_dir / "canon-pass.json"
-                            sec_path = target_state_dir / "security-pass.json"
-                            if not canon_path.is_file() or not sec_path.is_file():
-                                return {
-                                    "decision": "deny",
-                                    "reason": f"Local merge requires valid canon-pass.json and security-pass.json under .harness/state/{target_slug}",
-                                }
-
-                            canon_data = read_json_file(canon_path) or {}
-                            sec_data = read_json_file(sec_path) or {}
-                            if (
-                                canon_data.get("verdict") != "PASS"
-                                or canon_data.get("codeTreeSha") != target_tree_sha
-                            ):
-                                return {
-                                    "decision": "deny",
-                                    "reason": f"Local merge stamps for '{target_branch}' do not match target branch codeTreeSha ({target_tree_sha}) or verdict is not PASS",
-                                }
-                            if (
-                                sec_data.get("verdict") != "PASS"
-                                or not _is_zero_int(sec_data.get("criticalCount"))
-                                or not _is_zero_int(sec_data.get("importantCount"))
-                                or sec_data.get("securityTreeSha") != target_security_sha
-                            ):
-                                return {
-                                    "decision": "deny",
-                                    "reason": f"Local merge security-pass.json for '{target_branch}' does not match target branch securityTreeSha ({target_security_sha}) or verdict is not PASS",
-                                }
-
-                            need_tdd, _ = requires_tdd_stamp(wt_for_branch or seg_ws, diff_files=all_merge_diff)
-                            tdd_path = target_state_dir / "tdd-pass.json"
-                            if not tdd_path.is_file() and wt_for_branch is not None:
-                                wt_tdd = wt_for_branch / ".harness" / "state" / target_slug / "tdd-pass.json"
-                                if wt_tdd.is_file():
-                                    tdd_path = wt_tdd
-                            if need_tdd or tdd_path.is_file():
-                                if not tdd_path.is_file():
+                            if branch_track != "quick_fix":
+                                target_tree_sha = compute_code_tree_sha(seg_ws, target_branch)
+                                if target_tree_sha == "UNBORN":
                                     return {
                                         "decision": "deny",
-                                        "reason": f"Local merge requires valid tdd-pass.json under .harness/state/{target_slug} (code/script files changed in branch diff)",
-                                    }
-                                tdd_data = read_json_file(tdd_path) or {}
-                                if (
-                                    tdd_data.get("verdict") != "PASS"
-                                    or not _is_zero_int(tdd_data.get("criticalGaps"))
-                                    or not _is_zero_int(tdd_data.get("importantGaps"))
-                                    or tdd_data.get("codeTreeSha") != target_tree_sha
-                                ):
-                                    return {
-                                        "decision": "deny",
-                                        "reason": f"Local merge tdd-pass.json for '{target_branch}' does not match target branch codeTreeSha ({target_tree_sha}) or has non-PASS/non-zero gaps",
+                                        "reason": f"Local merge stamps cannot verify UNBORN tree SHA for '{target_branch}'.",
                                     }
 
-                            need_ui, seg_ui_info, _ = requires_ui_stamp(wt_for_branch or seg_ws, diff_files=diff_files)
-                            ui_path = target_state_dir / "ui-pass.json"
-                            if not ui_path.is_file() and wt_for_branch is not None:
-                                wt_ui = wt_for_branch / ".harness" / "state" / target_slug / "ui-pass.json"
-                                if wt_ui.is_file():
-                                    ui_path = wt_ui
-                            if need_ui or ui_path.is_file():
-                                if not ui_path.is_file():
-                                    return {
-                                        "decision": "deny",
-                                        "reason": f"Local merge requires valid ui-pass.json under .harness/state/{target_slug} (UI/Frontend files changed and Impeccable is installed)",
-                                    }
-                                ui_data = read_json_file(ui_path) or {}
-                                if (
-                                    ui_data.get("verdict") != "PASS"
-                                    or not _is_zero_int(ui_data.get("p0Count"))
-                                    or not _is_zero_int(ui_data.get("p1Count"))
-                                    or not _is_zero_int(ui_data.get("detectorFindings", 0))
-                                    or ui_data.get("codeTreeSha") != target_tree_sha
-                                ):
-                                    return {
-                                        "decision": "deny",
-                                        "reason": f"Local merge ui-pass.json for '{target_branch}' does not match target branch codeTreeSha ({target_tree_sha}) or has non-PASS/non-zero findings",
-                                    }
-                                if wt_for_branch is not None:
-                                    req_web = [f for f in seg_ui_info["webFiles"] if (wt_for_branch / f).is_file()]
-                                else:
-                                    req_web = [
-                                        f
-                                        for f in seg_ui_info["webFiles"]
-                                        if _run_git(seg_ws, ["cat-file", "-e", f"{target_branch}:{f}"]).returncode == 0
-                                    ]
-                                raw_scanned = ui_data.get("scannedWebFiles")
-                                scanned_web = {str(p) for p in raw_scanned if isinstance(p, str)} if isinstance(raw_scanned, list) else set()
-                                missing_web = [f for f in req_web if f not in scanned_web]
-                                if missing_web:
-                                    return {
-                                        "decision": "deny",
-                                        "reason": f"Local merge ui-pass.json scannedWebFiles omits changed Web UI file(s): {', '.join(missing_web)}",
-                                    }
+                                pr_review_path = (
+                                    wt_state_dir / "pr-review-pass.json"
+                                    if (wt_state_dir is not None and (wt_state_dir / "pr-review-pass.json").is_file())
+                                    else seg_state_dir / "pr-review-pass.json"
+                                )
+                                pr_ok, pr_err, pr_data = _validate_pr_review_stamp_data(
+                                    pr_review_path,
+                                    target_tree_sha,
+                                    f"Local merge into main blocked (state .harness/state/{target_slug})",
+                                )
+                                if not pr_ok:
+                                    return {"decision": "deny", "reason": pr_err}
+
+                                scope_err = _check_allowed_files_scope(
+                                    all_merge_diff,
+                                    pr_data,
+                                    "Local merge blocked",
+                                )
+                                if scope_err is not None:
+                                    return scope_err
+
+                                need_ui, seg_ui_info, _ = requires_ui_stamp(wt_for_branch or seg_ws, diff_files=diff_files)
+                                ui_path = (
+                                    wt_state_dir / "ui-pass.json"
+                                    if (wt_state_dir is not None and (wt_state_dir / "ui-pass.json").is_file())
+                                    else seg_state_dir / "ui-pass.json"
+                                )
+                                if need_ui or ui_path.is_file():
+                                    if wt_for_branch is not None:
+                                        req_web = [f for f in seg_ui_info["webFiles"] if (wt_for_branch / f).is_file()]
+                                    else:
+                                        req_web = [
+                                            f
+                                            for f in seg_ui_info["webFiles"]
+                                            if _run_git(seg_ws, ["cat-file", "-e", f"{target_branch}:{f}"]).returncode == 0
+                                        ]
+                                    ui_ok, ui_err = _validate_ui_stamp_data(
+                                        ui_path,
+                                        target_tree_sha,
+                                        req_web,
+                                        f"Local merge blocked (state .harness/state/{target_slug})",
+                                    )
+                                    if not ui_ok:
+                                        return {"decision": "deny", "reason": ui_err}
 
             # Gate 3: Package install verification
             pkgs = extract_install_packages(seg)
@@ -7613,56 +7942,59 @@ def evaluate_pre_command(
                     diff_files = [l for l in diff_res.stdout.splitlines() if l.strip()]
                     all_diff = [l for l in all_res.stdout.splitlines() if l.strip()]
 
-                    walkthrough_found = False
-                    has_any_wt = False
-                    wt_err = ""
+                    branch_track = get_branch_track(seg_ws, state_dir=state_dir)
                     cached_docs = seg_doc_cache.get("docs", {}) if isinstance(seg_doc_cache, dict) else {}
 
-                    for f in diff_files:
-                        if f.startswith("docs/walkthroughs/") and f.endswith(".md"):
-                            has_any_wt = True
-                            wt_path = seg_ws / f
-                            if wt_path.is_file():
-                                try:
-                                    fst = wt_path.stat()
-                                    c_entry = cached_docs.get(f)
-                                    if (
-                                        isinstance(c_entry, dict)
-                                        and c_entry.get("mtimeNs") == fst.st_mtime_ns
-                                        and c_entry.get("size") == fst.st_size
-                                        and c_entry.get("diffKey") == diff_key
-                                    ):
-                                        ok = bool(c_entry.get("walkthroughValid"))
-                                        err = str(c_entry.get("walkthroughError") or "")
-                                    else:
-                                        ok, err = validate_walkthrough(
-                                            wt_path.read_text(encoding="utf-8", errors="ignore"), all_diff
-                                        )
-                                except OSError:
-                                    ok, err = False, "Unable to read walkthrough file."
-                                if ok:
-                                    walkthrough_found = True
-                                    break
-                                wt_err = err
+                    if branch_track != "quick_fix":
+                        walkthrough_found = False
+                        has_any_wt = False
+                        wt_err = ""
 
-                    if not walkthrough_found:
-                        local_ok, local_has_any, local_err = _find_valid_gitignored_walkthrough(
-                            seg_ws, [seg_ws], all_diff, cached_docs=cached_docs, diff_key=diff_key
-                        )
-                        if local_ok:
-                            walkthrough_found = True
-                        elif local_has_any:
-                            has_any_wt = True
-                            if local_err:
-                                wt_err = local_err
+                        for f in diff_files:
+                            if f.startswith("docs/walkthroughs/") and f.endswith(".md"):
+                                has_any_wt = True
+                                wt_path = seg_ws / f
+                                if wt_path.is_file():
+                                    try:
+                                        fst = wt_path.stat()
+                                        c_entry = cached_docs.get(f)
+                                        if (
+                                            isinstance(c_entry, dict)
+                                            and c_entry.get("mtimeNs") == fst.st_mtime_ns
+                                            and c_entry.get("size") == fst.st_size
+                                            and c_entry.get("diffKey") == diff_key
+                                        ):
+                                            ok = bool(c_entry.get("walkthroughValid"))
+                                            err = str(c_entry.get("walkthroughError") or "")
+                                        else:
+                                            ok, err = validate_walkthrough(
+                                                wt_path.read_text(encoding="utf-8", errors="ignore"), all_diff
+                                            )
+                                    except OSError:
+                                        ok, err = False, "Unable to read walkthrough file."
+                                    if ok:
+                                        walkthrough_found = True
+                                        break
+                                    wt_err = err
 
-                    if not walkthrough_found:
-                        if not has_any_wt:
-                            return {
-                                "decision": "deny",
-                                "reason": "PR creation blocked: missing walkthrough. PR diff must include at least one docs/walkthroughs/*.md file.",
-                            }
-                        return {"decision": "deny", "reason": f"PR creation blocked: {wt_err}"}
+                        if not walkthrough_found:
+                            local_ok, local_has_any, local_err = _find_valid_gitignored_walkthrough(
+                                seg_ws, [seg_ws], all_diff, cached_docs=cached_docs, diff_key=diff_key
+                            )
+                            if local_ok:
+                                walkthrough_found = True
+                            elif local_has_any:
+                                has_any_wt = True
+                                if local_err:
+                                    wt_err = local_err
+
+                        if not walkthrough_found:
+                            if not has_any_wt:
+                                return {
+                                    "decision": "deny",
+                                    "reason": "PR creation blocked: missing walkthrough. PR diff must include at least one docs/walkthroughs/*.md file.",
+                                }
+                            return {"decision": "deny", "reason": f"PR creation blocked: {wt_err}"}
 
                     for f in diff_files:
                         if f in ("docs/canon/glossary.md", "docs/parking-lot.md"):
@@ -7692,38 +8024,30 @@ def evaluate_pre_command(
                                         "reason": f"PR creation blocked: documentation file '{f}' is missing a valid Technical Glossary / Teknik Terimler Sözlüğü section.",
                                     }
 
-                    stamps_ok, verify_err = verify_pr_stamps(seg_ws, diff_files=diff_files, tdd_diff_files=all_diff)
-                    if not stamps_ok:
-                        return {
-                            "decision": "deny",
-                            "reason": f"PR creation blocked: PR stamps verification failed: {verify_err}",
-                        }
-
-                    canon_data = read_json_file(state_dir / "canon-pass.json") or {}
-                    allowed_files = canon_data.get("allowedFiles")
-                    if isinstance(allowed_files, list) and len(allowed_files) > 0:
-                        allowed_set = set(str(x) for x in allowed_files)
-                        base_diff_res = _run_git(seg_ws, ["diff", "--name-only", f"{base}..HEAD"])
-                        if base_diff_res.returncode != 0:
+                    if branch_track != "quick_fix":
+                        stamps_ok, verify_err = verify_pr_stamps(seg_ws, diff_files=diff_files)
+                        if not stamps_ok:
                             return {
                                 "decision": "deny",
-                                "reason": "PR creation blocked: unable to verify allowedFiles scope (git diff failed or timed out).",
+                                "reason": f"PR creation blocked: PR stamps verification failed: {verify_err}",
                             }
-                        for f in [l for l in base_diff_res.stdout.splitlines() if l.strip()]:
-                            if (
-                                f.startswith("docs/superpowers/")
-                                or f.startswith("docs/canon/")
-                                or f.startswith("docs/walkthroughs/")
-                                or f == "docs/parking-lot.md"
-                                or f in ("PRODUCT.md", "DESIGN.md")
-                                or f.startswith(".impeccable/")
-                            ):
-                                continue
-                            if f not in allowed_set:
+
+                        pr_data = read_json_file(state_dir / "pr-review-pass.json") or {}
+                        allowed_files = pr_data.get("allowedFiles")
+                        if isinstance(allowed_files, list) and len(allowed_files) > 0:
+                            base_diff_res = _run_git(seg_ws, ["diff", "--name-only", f"{base}..HEAD"])
+                            if base_diff_res.returncode != 0:
                                 return {
                                     "decision": "deny",
-                                    "reason": f"PR creation blocked: file '{f}' is not in allowedFiles list in canon-pass.json and not an allowed documentation path.",
+                                    "reason": "PR creation blocked: unable to verify allowedFiles scope (git diff failed or timed out).",
                                 }
+                            scope_err = _check_allowed_files_scope(
+                                [l for l in base_diff_res.stdout.splitlines() if l.strip()],
+                                pr_data,
+                                "PR creation blocked",
+                            )
+                            if scope_err is not None:
+                                return scope_err
 
         if seg_delim != "&&":
             for k in list(branch_pipeline_uncertain):
@@ -7735,6 +8059,9 @@ def evaluate_pre_command(
     live_block = _check_impeccable_live_guard(cmd_line)
     if live_block is not None:
         return live_block
+
+    if pending_force_ask is not None:
+        return pending_force_ask
 
     return {"decision": "allow"}
 
@@ -7868,159 +8195,8 @@ EFFORT_PROFILE_HEADERS = {
     "XHIGH": "[EFFORT_PROFILE: XHIGH — Derin çok adımlı muhakeme uygula; katman sözleşmelerini, tip güvenliğini ve tüm hata/kenar yollarını uçtan uca doğrula.]",
     "MAX": "[EFFORT_PROFILE: MAX — Sıfır varsayım; tüm bağımlılık zincirini, karşı-örnekleri ve güvenlik/kanon değişmezlerini satır satır kanıtla.]",
 }
-SWARM_WORKER_CONTRACT_HEADER = (
-    "[SWARM_WORKER_CONTRACT — Koordinatör brief kapsamına sadık kal; "
-    "yeniden jev_classify, brainstorming, Spec, Walkthrough veya gh pr create çalıştırma; "
-    "docs/parking-lot.md ve docs/canon/* önerilerini panoda @coordinator'a bildir.]"
-)
-SWARM_INTEGRATOR_ROLE_RE = re.compile(r"^(?:integrator|release|pr-shepherd)(?:-\d+)?$")
-SWARM_INTEGRATOR_CONTRACT_HEADER = (
-    "[SWARM_INTEGRATOR_CONTRACT — Tüm işçi dallarını tek feat/<konu> entegrasyon dalında birleştir; "
-    "pre-pr-readiness (Walkthrough, canon-auditor, security-reviewer, tdd-pass, koşullu ui-pass), "
-    "gh pr create ve review-pr (pr-auditor) kapılarını yürütüp sonucu @coordinator'a bildir.]"
-)
-SWARM_BRANCH_GUARD_HEADER = (
-    "[SWARM_BRANCH_GUARD — Koda dokunmadan önce kendi özellik dalını aç "
-    "(git checkout -b feat/<konu>-<ad>); detached HEAD veya main üzerinde kalma.]"
-)
-SWARM_SYSTEM_ROLE_RE = re.compile(r"^(?:monitor|narrator)(?:-\d+)?$")
+SWARM_UNSUPPORTED_REASON = "Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."
 SWARM_SLASH_CMD_RE = re.compile(r"(?:^|\s)/swarm(?:\s|$)", re.IGNORECASE)
-SWARM_QUOTA_ERROR_RE = re.compile(
-    r"(?:"
-    r"quota\s*(?:exceeded|exhausted|limit|depleted|reached)"
-    r"|out\s+of\s+quota"
-    r"|insufficient\s+quota"
-    r"|resource[_\s-]*exhausted"
-    r"|rate[_\s-]*limit(?:ed|s)?"
-    r"|too\s+many\s+requests"
-    r"|\b429\b"
-    r"|usage\s+limit"
-    r"|(?:5[\s-]*hour|weekly|haftalık)\s*(?:quota|limit|cap|window)"
-    r"|capacity\s+exhausted"
-    r")",
-    re.IGNORECASE,
-)
-SWARM_QUOTA_STDOUT_ERROR_RE = re.compile(
-    r"(?im)^[ \t]*(?:error|fatal|exception|resource[_\s-]*exhausted|quota[_\s-]*(?:exceeded|exhausted)|rate[_\s-]*limit|http[ \t]*429)\b[^\n]*"
-    r"(?:quota|rate[_\s-]*limit|resource[_\s-]*exhausted|429|usage\s+limit|capacity)"
-)
-DEFAULT_SWARM_QUOTA_BUFFER_SEC = 60
-DEFAULT_SWARM_QUOTA_PROBE_SEC = 900.0
-DEFAULT_SWARM_QUOTA_MAX_BACKOFF_SEC = 3600.0
-DEFAULT_SWARM_RESUME_TIMEOUT_SEC = 120.0
-
-COORDINATOR_TRUSTED_BIN_PREFIXES = ("/bin/", "/usr/bin/", "/opt/homebrew/bin/", "/usr/local/bin/")
-COORDINATOR_DANGEROUS_ENV_VARS = frozenset(
-    (
-        "GIT_EXTERNAL_DIFF",
-        "GIT_SSH_COMMAND",
-        "GIT_SSH",
-        "GIT_ASKPASS",
-        "GIT_PAGER",
-        "GIT_EDITOR",
-        "GIT_SEQUENCE_EDITOR",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_EXEC_PATH",
-        "GIT_TEMPLATE_DIR",
-        "LD_PRELOAD",
-        "LD_LIBRARY_PATH",
-        "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH",
-        "BASH_ENV",
-        "ENV",
-        "CDPATH",
-        "IFS",
-        "PAGER",
-        "EDITOR",
-        "VISUAL",
-        "PATH",
-        "PYTHONPATH",
-        "RIPGREP_CONFIG_PATH",
-        "HOME",
-        "XDG_CONFIG_HOME",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GH_PAGER",
-        "GH_BROWSER",
-        "BROWSER",
-        "SHELLOPTS",
-        "BASHOPTS",
-        "PS4",
-        "PROMPT_COMMAND",
-        "ZDOTDIR",
-        "GH_CONFIG_DIR",
-    )
-)
-
-
-def _is_dangerous_coordinator_env_var(key: str) -> bool:
-    """Return True if ``key`` can redirect execution, git/gh hooks, or trace output to disk."""
-    return key in COORDINATOR_DANGEROUS_ENV_VARS or key.startswith(("GIT_TRACE", "HARNESS_", "PYTHON", "LD_", "DYLD_"))
-COORDINATOR_READ_ONLY_BINS = frozenset(
-    (
-        "cd",
-        "pwd",
-        "ls",
-        "cat",
-        "head",
-        "tail",
-        "wc",
-        "grep",
-        "egrep",
-        "fgrep",
-        "rg",
-        "stat",
-        "file",
-        "which",
-        "date",
-        "uname",
-        "jq",
-        "sort",
-        "uniq",
-        "cut",
-        "tr",
-        "test",
-        "[",
-        "echo",
-        "printf",
-        "true",
-        "false",
-    )
-)
-COORDINATOR_FIND_FORBIDDEN_FLAGS = frozenset(
-    ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls")
-)
-COORDINATOR_STAMP_GATE_ALLOWED_SUBCMDS = frozenset(
-    ("swarm-coordinator", "swarm-quota", "dispatch", "select-model", "tree-sha", "security-tree-sha", "security-scope", "verify-pr-stamps")
-)
-COORDINATOR_READ_ONLY_GIT_SUBCMDS = frozenset(
-    (
-        "status",
-        "log",
-        "diff",
-        "show",
-        "rev-parse",
-        "ls-files",
-        "ls-tree",
-        "merge-base",
-        "shortlog",
-        "describe",
-        "rev-list",
-        "check-ignore",
-    )
-)
-COORDINATOR_GIT_FORBIDDEN_GLOBAL_FLAGS = frozenset(
-    ("-c", "--config-env", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree")
-)
-COORDINATOR_READ_ONLY_GH_VERBS = {
-    "auth": frozenset(("status",)),
-    "pr": frozenset(("list", "view", "status", "checks", "diff")),
-    "issue": frozenset(("list", "view", "status")),
-    "repo": frozenset(("view",)),
-}
 TIER_DEFAULT_EFFORT = {
     "trivial_lookup": "LOW",
     "bounded_execution": "MEDIUM",
@@ -8398,1135 +8574,11 @@ def _try_consume_optional_dispatch(
     return entry, wt
 
 
-def _leading_bracket_header_block(text: str) -> str:
-    """Return contiguous leading ``[...]`` header lines before the first blank or body line."""
-    header_lines: list[str] = []
-    for raw_line in text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped:
-            break
-        if stripped.startswith("[") and stripped.endswith("]"):
-            header_lines.append(stripped)
-        else:
-            break
-    return "\n".join(header_lines)
-
-
-def _is_worker_prompt_text(text: str) -> bool:
-    """Return True if prompt/user text carries Swarm worker contract or XML wrapper markers."""
+def _has_explicit_swarm_slash_command(text: str) -> bool:
+    """Return True strictly when user input explicitly invokes ``/swarm``."""
     if not text:
         return False
-    return (
-        "[SWARM_WORKER_CONTRACT" in text
-        or "[SWARM_INTEGRATOR_CONTRACT" in text
-        or "<swarm_worker>" in text
-    )
-
-
-def _has_explicit_swarm_slash_command(last_user_input: str) -> bool:
-    """Return True strictly when user input explicitly invokes ``/swarm`` outside worker briefs."""
-    if not last_user_input or _is_worker_prompt_text(last_user_input):
-        return False
-    return bool(SWARM_SLASH_CMD_RE.search(last_user_input))
-
-
-def _is_in_different_linked_worktree(workspace: Path, target_dir: Path) -> bool:
-    """Return True when ``target_dir`` belongs to a different linked worktree of ``workspace``."""
-    try:
-        real_ws = Path(os.path.realpath(str(workspace)))
-    except OSError:
-        real_ws = workspace
-    linked = resolve_linked_worktree(workspace, target_dir)
-    return linked is not None and linked != real_ws
-
-
-def _read_swarm_coordinator_data(workspace: Path) -> dict[str, Any]:
-    """Read ``swarm-coordinator.json`` safely without creating directories."""
-    swarm_dir = _existing_swarm_state_dir(workspace)
-    if swarm_dir is None:
-        return {}
-    data = read_json_file(swarm_dir / "swarm-coordinator.json")
-    return data if isinstance(data, dict) else {}
-
-
-def register_swarm_coordinator(
-    workspace: Path,
-    conversation_id: str = "",
-    active: bool = True,
-    title: str = "",
-    source: str = "swarm-tool",
-    worker_name: str = "",
-    explicitly_disabled: bool = False,
-) -> dict[str, Any]:
-    """Atomically register or update a Swarm Coordinator state entry in ``swarm-coordinator.json``."""
-    state_dir = get_swarm_state_dir(workspace)
-    conv_key = conversation_id.strip() or "__default__"
-    now_iso = utc_now_iso()
-    clean_title = title.strip()
-    clean_worker = worker_name.strip()
-
-    with locked_state_file(state_dir, "swarm-coordinator"):
-        coord_path = state_dir / "swarm-coordinator.json"
-        data = read_json_file(coord_path)
-        if not isinstance(data, dict):
-            data = {}
-        raw_coords = data.get("coordinators")
-        coords: dict[str, Any] = dict(raw_coords) if isinstance(raw_coords, dict) else {}
-
-        existing = coords.get(conv_key)
-        entry: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
-        workers_raw = entry.get("workers")
-        workers: list[str] = [str(w) for w in workers_raw if isinstance(w, str) and w.strip()] if isinstance(workers_raw, list) else []
-        if clean_worker and not SWARM_SYSTEM_ROLE_RE.match(clean_worker.lower()) and clean_worker not in workers:
-            workers.append(clean_worker)
-
-        entry["active"] = bool(active)
-        entry["explicitlyDisabled"] = bool(explicitly_disabled) if not active else False
-        entry["source"] = source
-        entry["workers"] = workers
-        if clean_title:
-            entry["title"] = clean_title
-        elif "title" not in entry:
-            entry["title"] = ""
-        if not entry.get("startedAt"):
-            entry["startedAt"] = now_iso
-        entry["updatedAt"] = now_iso
-
-        coords[conv_key] = entry
-        data["schemaVersion"] = CACHE_SCHEMA_VERSION
-        data["coordinators"] = coords
-        data["updatedAt"] = now_iso
-        atomic_write_json(state_dir, "swarm-coordinator.json", data)
-        return dict(entry)
-
-
-def get_swarm_coordinator_status(workspace: Path, conversation_id: str = "") -> dict[str, Any]:
-    """Return Swarm Coordinator registration summary for ``conversation_id`` or workspace."""
-    data = _read_swarm_coordinator_data(workspace)
-    raw_coords = data.get("coordinators")
-    coords: dict[str, Any] = dict(raw_coords) if isinstance(raw_coords, dict) else {}
-    conv_key = conversation_id.strip() or "__default__"
-    entry = coords.get(conv_key) if isinstance(coords.get(conv_key), dict) else {}
-    return {
-        "active": bool(entry.get("active", False)) and not bool(entry.get("explicitlyDisabled", False)),
-        "conversationId": conv_key,
-        "title": str(entry.get("title") or ""),
-        "workers": list(entry.get("workers") or []),
-        "coordinators": coords,
-    }
-
-
-def is_active_swarm_coordinator(workspace: Path, hook_input: dict[str, Any]) -> bool:
-    """Return True if the current caller is an active Swarm Coordinator (never a worker)."""
-    if not isinstance(hook_input, dict):
-        return False
-    last_input = str(hook_input.get("lastUserInput") or "")
-    if _is_worker_prompt_text(last_input):
-        return False
-
-    cur_conv = str(hook_input.get("conversationId") or "").strip()
-    data = _read_swarm_coordinator_data(workspace)
-    coords = data.get("coordinators") if isinstance(data.get("coordinators"), dict) else {}
-
-    lookup_key = cur_conv if cur_conv else "__default__"
-    entry = coords.get(lookup_key)
-    if isinstance(entry, dict):
-        if entry.get("explicitlyDisabled") is True:
-            return False
-        if entry.get("active") is True:
-            return True
-
-    if _has_explicit_swarm_slash_command(last_input):
-        initial_cwd = _resolve_initial_cwd(workspace, hook_input)
-        if not _is_in_different_linked_worktree(workspace, initial_cwd):
-            return True
-    return False
-
-
-def _has_unsafe_shell_syntax_for_coordinator(cmd_line: str) -> Optional[str]:
-    """Detect command substitutions, process substitutions, or file-writing redirections."""
-    cmd_line = _strip_shell_line_continuations(cmd_line)
-    in_single = False
-    in_double = False
-    escape = False
-    at_token_start = True
-    n = len(cmd_line)
-    i = 0
-
-    while i < n:
-        c = cmd_line[i]
-        if escape:
-            escape = False
-            at_token_start = False
-            i += 1
-            continue
-        if c == "\\" and not in_single:
-            escape = True
-            at_token_start = False
-            i += 1
-            continue
-        if c == "'" and not in_double:
-            in_single = not in_single
-            at_token_start = False
-            i += 1
-            continue
-        if c == '"' and not in_single:
-            in_double = not in_double
-            at_token_start = False
-            i += 1
-            continue
-
-        if not in_single:
-            if c == "`":
-                return "backtick command substitution"
-            if c == "$" and i + 1 < n and cmd_line[i + 1] == "(":
-                return "$(...) command substitution"
-            if c == "$" and i + 1 < n and (
-                cmd_line[i + 1] == "{"
-                or cmd_line[i + 1].isalpha()
-                or cmd_line[i + 1] in ("_", "*", "@", "#", "?", "-", "$", "!")
-                or cmd_line[i + 1].isdigit()
-            ):
-                return "shell parameter expansion"
-
-        if not in_single and not in_double:
-            if c == "#" and at_token_start:
-                while i < n and cmd_line[i] != "\n":
-                    i += 1
-                continue
-            if c == "{":
-                return "brace expansion or command group"
-            if c == "$" and i + 1 < n and cmd_line[i + 1] == "'":
-                return "ANSI-C $'...' quoting"
-            if c == "$" and i + 1 < n and cmd_line[i + 1] == '"':
-                return 'locale $"..." quoting'
-            if c == "<" and i + 1 < n and cmd_line[i + 1] == "<":
-                return "here-document or here-string redirection"
-            if c in ("<", ">") and i + 1 < n and cmd_line[i + 1] == "(":
-                return "process substitution"
-            if c == ">" or (c == "&" and i + 1 < n and cmd_line[i + 1] == ">"):
-                # Inspect redirection starting at > (or &>)
-                gt_idx = i + 1 if c == "&" else i
-                rest = cmd_line[gt_idx:]
-                # Allow 2>&1, 1>&2, >&1, >&2 (fd duplication)
-                if re.match(r"^>&[12](?:\s|$|[;&|)])", rest):
-                    at_token_start = False
-                    i = gt_idx + 3
-                    continue
-                # Allow >/dev/null, >>/dev/null, >|/dev/null (and fd-prefixed 1>/dev/null, 2>/dev/null, &>/dev/null)
-                m_devnull = re.match(r"^>(?:>|\|)?\s*/dev/null(?:\s|$|[;&|)])", rest)
-                if m_devnull:
-                    at_token_start = False
-                    i = gt_idx + m_devnull.end() - 1
-                    continue
-                return "output redirection"
-            if c in (" ", "\t", "\n", ";", "&", "|", "(", ")"):
-                at_token_start = True
-                i += 1
-                continue
-        at_token_start = False
-        i += 1
-    return None
-
-
-def _safe_float(val: Any, default: float = 0.0) -> float:
-    """Safely convert ``val`` to float, returning ``default`` on invalid/non-finite input."""
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        out = float(val)
-    except (TypeError, ValueError):
-        return default
-    return out if (out == out and abs(out) != float("inf")) else default
-
-
-def _resolve_swarm_resume_timeout_sec() -> float:
-    """Resolve ``agy --conversation`` resume subprocess timeout from env or default."""
-    raw_timeout = os.environ.get("HARNESS_SWARM_RESUME_TIMEOUT_SEC", str(DEFAULT_SWARM_RESUME_TIMEOUT_SEC)).strip()
-    return max(0.2, _safe_float(raw_timeout, DEFAULT_SWARM_RESUME_TIMEOUT_SEC))
-
-
-def _stale_resuming_threshold_sec(timeout_sec: Optional[float] = None) -> float:
-    """Return stale ``resuming`` takeover threshold in seconds (supports test and env overrides)."""
-    raw = os.environ.get("HARNESS_SWARM_STALE_RESUMING_SEC", "").strip()
-    if raw:
-        parsed = _safe_float(raw, -1.0)
-        if parsed > 0:
-            return max(0.2, parsed)
-    eff_timeout = _resolve_swarm_resume_timeout_sec() if timeout_sec is None else float(timeout_sec)
-    return max(30.0, eff_timeout + 30.0)
-
-
-def _check_coordinator_raw_segments(cmd_line: str) -> Optional[str]:
-    """Reject ``sudo``, ``env -S``, wrapper-prefixed bypasses, or dangerous env vars in raw segments."""
-    for raw_seg, _ in _tokenize_raw_segments(cmd_line):
-        if not raw_seg:
-            continue
-        try:
-            tokens = shlex.split(raw_seg)
-        except Exception:
-            return (
-                "Swarm Coordinator-Only guard: malformed shell quoting is blocked for the active Swarm Coordinator."
-            )
-        if not tokens:
-            continue
-        idx = 0
-        while idx < len(tokens):
-            tok = tokens[idx]
-            if "=" in tok and tok.split("=", 1)[0].isidentifier():
-                key = tok.split("=", 1)[0]
-                if _is_dangerous_coordinator_env_var(key):
-                    return (
-                        f"Swarm Coordinator-Only guard: setting execution env var '{key}' is blocked for the active Swarm Coordinator."
-                    )
-                idx += 1
-                continue
-            if tok in ("{", "!", "then", "do", "else", "elif", "if", "while", "until"):
-                idx += 1
-                continue
-            base_tok = os.path.basename(tok)
-            if base_tok == "sudo":
-                return "Swarm Coordinator-Only guard: 'sudo' is blocked for the active Swarm Coordinator."
-            if base_tok == "exec":
-                return "Swarm Coordinator-Only guard: 'exec' is blocked for the active Swarm Coordinator."
-            if base_tok in ("nohup", "time", "builtin", "command", "env") and not _is_trusted_coordinator_exe(tok):
-                return f"Swarm Coordinator-Only guard: untrusted wrapper path '{tok}' is blocked for the active Swarm Coordinator."
-            if base_tok in ("time", "nohup"):
-                idx += 1
-                if idx < len(tokens) and tokens[idx].startswith("-"):
-                    return f"Swarm Coordinator-Only guard: options on '{base_tok}' are blocked for the active Swarm Coordinator."
-                continue
-            if base_tok in ("builtin", "command"):
-                idx += 1
-                while idx < len(tokens) and tokens[idx].startswith("-"):
-                    if tokens[idx] == "--":
-                        idx += 1
-                        break
-                    idx += 1
-                continue
-            if base_tok == "env":
-                idx += 1
-                while idx < len(tokens):
-                    etok = tokens[idx]
-                    if etok == "-S" or etok.startswith(("--split-string", "-S")) or (
-                        etok.startswith("-") and not etok.startswith("--") and "S" in etok[1:]
-                    ):
-                        return "Swarm Coordinator-Only guard: 'env -S/--split-string' is blocked for the active Swarm Coordinator."
-                    if etok.startswith("-"):
-                        return "Swarm Coordinator-Only guard: options on 'env' are blocked for the active Swarm Coordinator."
-                    elif "=" in etok and etok.split("=", 1)[0].isidentifier():
-                        key = etok.split("=", 1)[0]
-                        if _is_dangerous_coordinator_env_var(key):
-                            return (
-                                f"Swarm Coordinator-Only guard: setting execution env var '{key}' via env is blocked for the active Swarm Coordinator."
-                            )
-                        idx += 1
-                    else:
-                        break
-                continue
-            break
-        if idx >= len(tokens):
-            return (
-                "Swarm Coordinator-Only guard: bare assignment or wrapper-only segment is blocked for the active Swarm Coordinator."
-            )
-    return None
-
-
-def _is_trusted_coordinator_exe(raw_exe: str) -> bool:
-    """Return True if ``raw_exe`` is a bare command name or normalized trusted system bin path."""
-    if not raw_exe:
-        return False
-    if "/" not in raw_exe and "\\" not in raw_exe:
-        return True
-    if "\\" in raw_exe or ".." in raw_exe.split("/"):
-        return False
-    norm = os.path.normpath(raw_exe)
-    if not any(norm.startswith(pref) for pref in COORDINATOR_TRUSTED_BIN_PREFIXES):
-        return False
-    if os.path.lexists(norm):
-        try:
-            real = os.path.realpath(norm)
-        except OSError:
-            return False
-        trusted_real = COORDINATOR_TRUSTED_BIN_PREFIXES + ("/opt/homebrew/Cellar/", "/usr/local/Cellar/", "/System/")
-        if not any(real.startswith(pref) for pref in trusted_real):
-            if any(real.startswith(pref) for pref in ("/usr/lib/", "/usr/libexec/")):
-                try:
-                    if os.stat(real).st_uid != 0:
-                        return False
-                except OSError:
-                    return False
-            else:
-                return False
-    return True
-
-
-def _is_trusted_harness_script_path(raw_script: str, seg_cwd: Path, workspace: Path, expected_name: str) -> bool:
-    """Verify script path resolves to ``PLUGIN_ROOT/scripts/<name>`` or ``workspace/scripts/<name>``."""
-    if not raw_script or os.path.basename(raw_script) != expected_name:
-        return False
-    plugin_script = Path(os.path.realpath(str(PLUGIN_ROOT / "scripts" / expected_name)))
-    expanded = os.path.expanduser(raw_script)
-    joined = expanded if os.path.isabs(expanded) else os.path.join(str(seg_cwd), expanded)
-    try:
-        real_script = Path(os.path.realpath(joined))
-    except OSError:
-        return False
-    if not real_script.is_file():
-        return False
-    allowed_targets = [plugin_script, workspace / "scripts" / expected_name]
-    for cand in allowed_targets:
-        try:
-            if real_script == Path(os.path.realpath(str(cand))):
-                return True
-        except OSError:
-            continue
-    return False
-
-
-def _extract_stamp_gate_subcmd_and_actions(args: list[str]) -> tuple[str, list[str]]:
-    """Return ``(subcommand, all_actions)`` skipping known value flags so overrides cannot hide."""
-    i = 0
-    n = len(args)
-    subcmd = ""
-    actions: list[str] = []
-    while i < n:
-        tok = args[i]
-        if tok == "--workspace":
-            i += 2
-            continue
-        if tok.startswith("--workspace="):
-            i += 1
-            continue
-        if not subcmd:
-            if tok.startswith("-"):
-                i += 1
-                continue
-            subcmd = tok
-            i += 1
-            continue
-        if tok == "--action":
-            if i + 1 < n:
-                actions.append(args[i + 1])
-                i += 2
-            else:
-                actions.append("")
-                i += 1
-            continue
-        if tok.startswith("--action="):
-            actions.append(tok[len("--action=") :])
-            i += 1
-            continue
-        if tok.startswith("-"):
-            if tok in ("--conversation-id", "--title", "--resume-at", "--wait-seconds", "--buffer-seconds", "--window", "--model", "--reason", "--member", "--role", "--type", "--tier", "--parent-model", "--effort"):
-                i += 2
-            else:
-                i += 1
-            continue
-        actions.append(tok)
-        i += 1
-    return subcmd, actions
-
-
-def _evaluate_coordinator_stamp_gate(args: list[str], workspace: Path) -> tuple[str, str]:
-    """Evaluate ``stamp-gate.sh`` invocation for an active Swarm Coordinator."""
-    subcmd, actions = _extract_stamp_gate_subcmd_and_actions(args)
-    if subcmd not in COORDINATOR_STAMP_GATE_ALLOWED_SUBCMDS:
-        return (
-            "deny",
-            f"Swarm Coordinator-Only guard: 'stamp-gate.sh {subcmd or '(missing)'}' is restricted to Swarm workers/integrator.",
-        )
-    if subcmd in ("swarm-coordinator", "swarm-quota") and len(actions) > 1:
-        return (
-            "deny",
-            "Swarm Coordinator-Only guard: multiple or conflicting --action arguments in stamp-gate.sh are forbidden.",
-        )
-    sub_action = actions[0] if actions else ""
-    if subcmd == "swarm-coordinator":
-        if sub_action == "off":
-            return (
-                "deny",
-                "Swarm Coordinator-Only guard: active Swarm Coordinator cannot disable its own guard via 'stamp-gate.sh swarm-coordinator off'.",
-            )
-        if sub_action not in ("status", "on"):
-            return (
-                "deny",
-                f"Swarm Coordinator-Only guard: unsupported swarm-coordinator action '{sub_action}'.",
-            )
-    elif subcmd == "swarm-quota":
-        if sub_action == "clear":
-            return (
-                "deny",
-                "Swarm Coordinator-Only guard: active Swarm Coordinator cannot clear quota wait via 'stamp-gate.sh swarm-quota clear'.",
-            )
-        if sub_action == "resume":
-            q_state = get_swarm_quota_state(workspace)
-            q_status = str(q_state.get("status") or "")
-            next_probe = _safe_float(q_state.get("nextProbeEpoch"), 0.0)
-            if q_status in ("waiting", "resuming") and next_probe > time.time():
-                return (
-                    "force_ask",
-                    f"Swarm Pure-Wait Quota Policy: reset time ({q_state.get('resumeAt')}) has not elapsed yet. Confirm only if user explicitly overrides waiting.",
-                )
-        elif sub_action not in ("status", "pause"):
-            return (
-                "deny",
-                f"Swarm Coordinator-Only guard: 'stamp-gate.sh swarm-quota {sub_action}' is blocked for active Coordinator.",
-            )
-    return "allow", ""
-
-
-def _evaluate_coordinator_command_segment(seg: list[str], seg_cwd: Path, workspace: Path) -> tuple[str, str]:
-    """Return ``(decision, reason)`` for a single command segment run by an active Coordinator."""
-    if not seg:
-        return "allow", ""
-    raw_exe = seg[0]
-    exe = os.path.basename(raw_exe)
-
-    def _deny_seg() -> tuple[str, str]:
-        return (
-            "deny",
-            f"Swarm Coordinator-Only guard: command '{' '.join(seg[:3])}' ({exe}) is blocked for the active Swarm Coordinator. "
-            "Delegate builds, tests, git mutations, Walkthroughs, and PR operations to Swarm workers (e.g. implementer, verifier, integrator).",
-        )
-
-    if exe in ("bash", "sh"):
-        if not _is_trusted_coordinator_exe(raw_exe) or len(seg) < 2 or seg[1].startswith("-"):
-            return _deny_seg()
-        target_base = os.path.basename(seg[1])
-        if target_base == "harness-doctor.sh" and _is_trusted_harness_script_path(seg[1], seg_cwd, workspace, "harness-doctor.sh"):
-            return "allow", ""
-        if target_base == "stamp-gate.sh" and _is_trusted_harness_script_path(seg[1], seg_cwd, workspace, "stamp-gate.sh"):
-            return _evaluate_coordinator_stamp_gate(seg[2:], workspace)
-        return _deny_seg()
-
-    if exe == "harness-doctor.sh":
-        if _is_trusted_harness_script_path(raw_exe, seg_cwd, workspace, "harness-doctor.sh"):
-            return "allow", ""
-        return _deny_seg()
-
-    if exe == "stamp-gate.sh":
-        if _is_trusted_harness_script_path(raw_exe, seg_cwd, workspace, "stamp-gate.sh"):
-            return _evaluate_coordinator_stamp_gate(seg[1:], workspace)
-        return _deny_seg()
-
-    if not _is_trusted_coordinator_exe(raw_exe):
-        return _deny_seg()
-
-    if exe in COORDINATOR_READ_ONLY_BINS:
-        if exe == "sort":
-            for tok in seg[1:]:
-                if tok == "--":
-                    break
-                if tok.startswith("--"):
-                    opt_name = tok.split("=", 1)[0]
-                    if opt_name.startswith("--o") or opt_name.startswith("--co"):
-                        return _deny_seg()
-                elif tok.startswith("-") and len(tok) > 1:
-                    if "o" in tok[1:]:
-                        return _deny_seg()
-        elif exe == "uniq":
-            pos_args: list[str] = []
-            idx = 1
-            after_dd = False
-            while idx < len(seg):
-                tok = seg[idx]
-                if not after_dd and not pos_args and tok == "--":
-                    after_dd = True
-                    idx += 1
-                    continue
-                if not after_dd and not pos_args and tok in ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"):
-                    idx += 2
-                    continue
-                if not after_dd and not pos_args and tok.startswith("-") and tok != "-":
-                    idx += 1
-                    continue
-                pos_args.append(tok)
-                idx += 1
-            if len(pos_args) >= 2:
-                return _deny_seg()
-        elif exe == "rg":
-            for tok in seg[1:]:
-                if tok in ("--pre", "--pre-glob", "--hostname-bin") or tok.startswith(("--pre=", "--pre-glob=", "--hostname-bin=")):
-                    return _deny_seg()
-        elif exe in ("printf", "test", "["):
-            if any(tok == "-v" or (exe == "printf" and tok.startswith("-v")) for tok in seg[1:]):
-                return _deny_seg()
-        elif exe == "file":
-            if any(
-                tok == "-C" or tok.startswith("--co") or (tok.startswith("-") and not tok.startswith("--") and "C" in tok[1:])
-                for tok in seg[1:]
-            ):
-                return _deny_seg()
-        return "allow", ""
-
-    if exe == "find":
-        if any(tok in COORDINATOR_FIND_FORBIDDEN_FLAGS for tok in seg[1:]):
-            return _deny_seg()
-        return "allow", ""
-
-    if exe == "git":
-        if any(tok == "--output" or tok.startswith("--output=") for tok in seg[1:]):
-            return _deny_seg()
-        git_subcmd, _, subcmd_idx = _parse_git_invocation(seg, Path.cwd())
-        if not git_subcmd:
-            return _deny_seg()
-        global_opts = seg[1:subcmd_idx] if subcmd_idx >= 1 else seg[1:]
-        for gtok in global_opts:
-            if (
-                gtok in COORDINATOR_GIT_FORBIDDEN_GLOBAL_FLAGS
-                or gtok.startswith(("-c", "--config-env=", "--exec-path=", "--upload-pack=", "--receive-pack=", "--git-dir=", "--work-tree="))
-            ):
-                return _deny_seg()
-
-        if git_subcmd in COORDINATOR_READ_ONLY_GIT_SUBCMDS:
-            return "allow", ""
-        rest = seg[subcmd_idx + 1 :] if subcmd_idx >= 0 else []
-        if git_subcmd == "branch":
-            value_flags = {"--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format"}
-            value_eq_prefixes = tuple(f"{f}=" for f in value_flags)
-            bool_flags = {
-                "-a", "--all", "-r", "--remotes", "-l", "--list",
-                "-v", "-vv", "--verbose", "--show-current",
-                "-i", "--ignore-case", "--no-color", "--color",
-                "--abbrev", "--no-abbrev", "--column", "--no-column",
-                "-q", "--quiet",
-            }
-            idx = 0
-            while idx < len(rest):
-                tok = rest[idx]
-                if tok in value_flags:
-                    if idx + 1 >= len(rest):
-                        return _deny_seg()
-                    idx += 2
-                    continue
-                if tok in bool_flags or tok.startswith(value_eq_prefixes + ("--color=", "--abbrev=", "--column=")):
-                    idx += 1
-                    continue
-                return _deny_seg()
-            return "allow", ""
-        if git_subcmd == "worktree":
-            return ("allow", "") if (len(rest) >= 1 and rest[0] == "list") else _deny_seg()
-        if git_subcmd == "remote":
-            pos = [t for t in rest if not t.startswith("-")]
-            return ("allow", "") if (len(pos) == 0 or pos[0] == "show") else _deny_seg()
-        if git_subcmd == "tag":
-            if any(t in ("-a", "-s", "-d", "-f", "-m", "--annotate", "--sign", "--delete", "--force") for t in rest):
-                return _deny_seg()
-            pos = [t for t in rest if not t.startswith("-")]
-            return ("allow", "") if (len(pos) == 0 or ("-l" in rest or "--list" in rest)) else _deny_seg()
-        return _deny_seg()
-
-    if exe == "gh":
-        if len(seg) < 3:
-            return _deny_seg()
-        noun, verb = seg[1], seg[2]
-        allowed_verbs = COORDINATOR_READ_ONLY_GH_VERBS.get(noun)
-        if not (allowed_verbs and verb in allowed_verbs):
-            return _deny_seg()
-        if any(tok == "-w" or tok.startswith("--w") or (tok.startswith("-") and not tok.startswith("--") and "w" in tok[1:]) for tok in seg[3:]):
-            return _deny_seg()
-        return "allow", ""
-
-    return _deny_seg()
-
-
-def is_quota_exhausted_error(error_text: str) -> bool:
-    """Return True if ``error_text`` indicates quota, capacity, or rate-limit exhaustion."""
-    return bool(error_text and SWARM_QUOTA_ERROR_RE.search(error_text))
-
-
-def classify_quota_window(error_text: str = "", wait_seconds: Optional[float] = None) -> str:
-    """Classify quota pause window into ``5h``, ``weekly``, or ``unknown``."""
-    low = (error_text or "").lower()
-    if any(tok in low for tok in ("weekly", "haftalık", "7-day", "7 day", "7d")):
-        return "weekly"
-    if any(tok in low for tok in ("5-hour", "5 hour", "5h", "5 saat", "rolling")):
-        return "5h"
-    if wait_seconds is not None:
-        if wait_seconds > 6 * 3600:
-            return "weekly"
-        if wait_seconds > 0:
-            return "5h"
-    return "unknown"
-
-
-def _parse_iso_timestamp_epoch(raw_ts: str) -> Optional[float]:
-    """Parse an ISO-8601 timestamp string into a UTC epoch float."""
-    cleaned = raw_ts.strip()
-    if not cleaned:
-        return None
-    if cleaned.endswith("Z"):
-        cleaned = cleaned[:-1] + "+00:00"
-    elif re.search(r"[+-]\d{4}$", cleaned):
-        cleaned = cleaned[:-2] + ":" + cleaned[-2:]
-    try:
-        dt = datetime.fromisoformat(cleaned)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
-
-
-def _default_quota_probe_seconds() -> float:
-    raw = os.environ.get("HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC", "").strip()
-    if raw:
-        try:
-            return max(0.1, float(raw))
-        except ValueError:
-            pass
-    return DEFAULT_SWARM_QUOTA_PROBE_SEC
-
-
-def _max_quota_backoff_seconds() -> float:
-    raw = os.environ.get("HARNESS_SWARM_QUOTA_MAX_BACKOFF_SEC", "").strip()
-    if raw:
-        try:
-            return max(0.2, float(raw))
-        except ValueError:
-            pass
-    return DEFAULT_SWARM_QUOTA_MAX_BACKOFF_SEC
-
-
-def parse_quota_reset_epoch(
-    error_text: str,
-    now_epoch: Optional[float] = None,
-    buffer_sec: int = DEFAULT_SWARM_QUOTA_BUFFER_SEC,
-    default_probe_sec: Optional[float] = None,
-) -> tuple[float, bool]:
-    """Extract reset time (ISO-8601 or relative duration) from ``error_text`` with buffer.
-
-    Returns ``(target_epoch, parsed_explicitly)``.
-    """
-    now = time.time() if now_epoch is None else float(now_epoch)
-    buf = max(0, int(buffer_sec))
-    probe = _default_quota_probe_seconds() if default_probe_sec is None else max(0.1, float(default_probe_sec))
-
-    text = re.sub(r"\btimed\s+out\s+after\s+\d+(?:\.\d+)?\s*[a-z]+", "", error_text or "", flags=re.IGNORECASE)
-    iso_m = re.search(r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)", text)
-    if iso_m:
-        parsed_ep = _parse_iso_timestamp_epoch(iso_m.group(1))
-        if parsed_ep is not None and parsed_ep > now:
-            return parsed_ep + buf, True
-
-    # Prefer clause after resets/retry/wait/after if present
-    clause_m = re.search(
-        r"(?:resets?|retry|try\s+again|available|wait)(?:[ \t]+(?:in|after))?[ \t]*[: ][ \t]*([^\n.;]+)",
-        text,
-        re.IGNORECASE,
-    )
-    dur_target = clause_m.group(1) if clause_m else text
-    unit_pat = r"(?:days?|gün|hours?|hrs?|saat|minutes?|mins?|dakika|seconds?|secs?|saniye|d|h|m|s)"
-    term_pat = rf"\d+(?:\.\d+)?\s*{unit_pat}"
-    sep_pat = r"(?:\s*,\s*|\s+(?:and|ve)\s+|\s*)"
-    dur_seq_re = re.compile(
-        rf"(?<![A-Za-z0-9-])({term_pat}(?:{sep_pat}{term_pat})*)"
-        r"(?![A-Za-z0-9-])(?!\s*[-–]?\s*(?:quota|limit|cap|window|kota))",
-        re.IGNORECASE,
-    )
-    dur_part_re = re.compile(rf"(\d+(?:\.\d+)?)\s*({unit_pat})(?![A-Za-z])", re.IGNORECASE)
-    total_sec = 0.0
-    matched_any = False
-    for seq_m in dur_seq_re.finditer(dur_target):
-        for m in dur_part_re.finditer(seq_m.group(1)):
-            val = float(m.group(1))
-            unit = m.group(2).lower()
-            matched_any = True
-            if unit in ("d", "day", "days", "gün"):
-                total_sec += val * 86400.0
-            elif unit in ("h", "hr", "hrs", "hour", "hours", "saat"):
-                total_sec += val * 3600.0
-            elif unit in ("m", "min", "mins", "minute", "minutes", "dakika"):
-                total_sec += val * 60.0
-            else:
-                total_sec += val
-
-    if matched_any and total_sec > 0:
-        return now + total_sec + buf, True
-
-    return now + probe, False
-
-
-def _epoch_to_iso_utc(epoch: float) -> str:
-    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def get_swarm_quota_state(workspace: Path) -> dict[str, Any]:
-    """Read ``.harness/state/swarm/swarm-quota-wait.json`` safely without side effects."""
-    swarm_dir = _existing_swarm_state_dir(workspace)
-    if swarm_dir is None:
-        return {}
-    data = read_json_file(swarm_dir / "swarm-quota-wait.json")
-    return data if isinstance(data, dict) else {}
-
-
-def has_active_swarm_quota_wait(workspace: Path) -> bool:
-    """Return True if workspace has an active ``waiting`` or ``resuming`` quota wait."""
-    state = get_swarm_quota_state(workspace)
-    return str(state.get("status") or "") in ("waiting", "resuming")
-
-
-def record_swarm_quota_pause(
-    workspace: Path,
-    *,
-    conversation_id: str = "",
-    model: str = "",
-    reason: str = "",
-    resume_at: str = "",
-    wait_seconds: Optional[float] = None,
-    buffer_seconds: int = DEFAULT_SWARM_QUOTA_BUFFER_SEC,
-    window: str = "",
-    paused_members: Optional[list[str]] = None,
-    source: str = "manual",
-    now_epoch: Optional[float] = None,
-) -> dict[str, Any]:
-    """Persist ``swarm-quota-wait.json`` for Pure-Wait quota recovery across 5h/weekly windows."""
-    now = time.time() if now_epoch is None else float(now_epoch)
-    buf = max(0, int(buffer_seconds))
-    state_dir = get_swarm_state_dir(workspace)
-
-    target_epoch: Optional[float] = None
-    if resume_at.strip():
-        parsed = _parse_iso_timestamp_epoch(resume_at)
-        if parsed is None:
-            raise ValueError(f"Invalid --resume-at ISO-8601 timestamp: {resume_at}")
-        target_epoch = parsed + buf
-    elif wait_seconds is not None:
-        if wait_seconds < 0:
-            raise ValueError("--wait-seconds must be non-negative")
-        target_epoch = now + float(wait_seconds) + buf
-    else:
-        target_epoch, _ = parse_quota_reset_epoch(reason, now_epoch=now, buffer_sec=buf)
-
-    inferred_window = window.strip().lower() if window.strip() else ""
-    if inferred_window not in ("5h", "weekly", "unknown"):
-        inferred_window = classify_quota_window(reason, wait_seconds=(target_epoch - now))
-
-    clean_conv = conversation_id.strip()
-    coord_data = _read_swarm_coordinator_data(workspace)
-    coords = coord_data.get("coordinators") if isinstance(coord_data.get("coordinators"), dict) else {}
-    coord_entry = coords.get(clean_conv or "__default__") if isinstance(coords, dict) else None
-    coord_workers = list(coord_entry.get("workers") or []) if isinstance(coord_entry, dict) else []
-
-    with locked_state_file(state_dir, "swarm-quota-wait"):
-        quota_path = state_dir / "swarm-quota-wait.json"
-        existing = read_json_file(quota_path) or {}
-        is_active_wait = existing.get("status") in ("waiting", "resuming")
-        if not clean_conv and is_active_wait:
-            clean_conv = str(existing.get("conversationId") or "").strip()
-
-        merged_members: list[str] = []
-        prior_members = existing.get("pausedMembers") if is_active_wait else []
-        for src_list in (prior_members or [], coord_workers, paused_members or []):
-            if not isinstance(src_list, list):
-                continue
-            for m in src_list:
-                ms = str(m).strip()
-                if ms and ms not in merged_members:
-                    merged_members.append(ms)
-
-        delta_sec = max(0.0, target_epoch - now)
-        rec_sched = max(1, int(round(delta_sec)))
-        payload: dict[str, Any] = {
-            "schemaVersion": CACHE_SCHEMA_VERSION,
-            "status": "waiting",
-            "conversationId": clean_conv,
-            "model": model.strip() or (str(existing.get("model") or "") if is_active_wait else ""),
-            "window": inferred_window,
-            "reason": SECRET_REDACT_RE.sub("[REDACTED]", (reason or "").strip())[:500],
-            "pausedMembers": merged_members,
-            "source": source,
-            "pausedAt": existing.get("pausedAt") if is_active_wait and existing.get("pausedAt") else _epoch_to_iso_utc(now),
-            "resumeAt": _epoch_to_iso_utc(target_epoch),
-            "resumeAtEpoch": int(round(target_epoch)),
-            "nextProbeEpoch": round(target_epoch, 3),
-            "resumingToken": "",
-            "resumingStartedAtEpoch": 0,
-            "attemptCount": int(existing.get("attemptCount", 0)) if is_active_wait else 0,
-            "lastAttemptAt": existing.get("lastAttemptAt", "") if is_active_wait else "",
-            "lastAttemptError": existing.get("lastAttemptError", "") if is_active_wait else "",
-            "recommendedScheduleSeconds": rec_sched,
-            "chunkedScheduleSeconds": min(rec_sched, 21600),
-            "updatedAt": _epoch_to_iso_utc(now),
-        }
-        atomic_write_json(state_dir, "swarm-quota-wait.json", payload)
-        return payload
-
-
-def resume_swarm_quota_wait(workspace: Path) -> dict[str, Any]:
-    """Transition ``swarm-quota-wait.json`` to ``resumed`` under lock."""
-    state_dir = get_swarm_state_dir(workspace)
-    now_iso = utc_now_iso()
-    with locked_state_file(state_dir, "swarm-quota-wait"):
-        quota_path = state_dir / "swarm-quota-wait.json"
-        existing = read_json_file(quota_path) or {}
-        existing["schemaVersion"] = CACHE_SCHEMA_VERSION
-        existing["status"] = "resumed"
-        existing["resumingToken"] = ""
-        existing["resumingStartedAtEpoch"] = 0
-        existing["resumedAt"] = now_iso
-        existing["updatedAt"] = now_iso
-        atomic_write_json(state_dir, "swarm-quota-wait.json", existing)
-        return existing
-
-
-def clear_swarm_quota_wait(workspace: Path) -> dict[str, Any]:
-    """Clear ``swarm-quota-wait.json`` state under lock."""
-    swarm_dir = _existing_swarm_state_dir(workspace)
-    if swarm_dir is None:
-        return {"cleared": True}
-    quota_path = swarm_dir / "swarm-quota-wait.json"
-    with locked_state_file(swarm_dir, "swarm-quota-wait"):
-        if quota_path.is_file():
-            quota_path.unlink()
-    return {"cleared": True}
-
-
-def attempt_swarm_quota_resume(workspace: Path, now_epoch: Optional[float] = None) -> dict[str, Any]:
-    """Probe and resume a paused Swarm Coordinator via ``agy --conversation`` when due."""
-    now = time.time() if now_epoch is None else float(now_epoch)
-    swarm_dir = _existing_swarm_state_dir(workspace)
-    if swarm_dir is None:
-        return {"status": "idle", "reason": "no swarm state directory"}
-    quota_path = swarm_dir / "swarm-quota-wait.json"
-
-    timeout_sec = _resolve_swarm_resume_timeout_sec()
-    stale_threshold = _stale_resuming_threshold_sec(timeout_sec)
-
-    with locked_state_file(swarm_dir, "swarm-quota-wait"):
-        state = read_json_file(quota_path)
-        if not isinstance(state, dict):
-            return {"status": "idle"}
-        cur_status = str(state.get("status") or "")
-        if cur_status not in ("waiting", "resuming"):
-            return {"status": cur_status or "idle"}
-        if cur_status == "resuming":
-            started_ep = _safe_float(state.get("resumingStartedAtEpoch"), 0.0)
-            if started_ep > 0 and (now - started_ep) < stale_threshold:
-                return dict(state)
-        else:
-            next_probe = _safe_float(state.get("nextProbeEpoch"), 0.0)
-            if next_probe > now:
-                return {"status": "waiting", "nextProbeEpoch": next_probe}
-
-        conv_id = str(state.get("conversationId") or "").strip()
-        if not conv_id or conv_id.startswith("-"):
-            state["status"] = "waiting"
-            state["resumingToken"] = ""
-            state["resumingStartedAtEpoch"] = 0
-            state["lastAttemptAt"] = _epoch_to_iso_utc(now)
-            state["lastAttemptError"] = "missing or invalid conversationId for agy --conversation resume"
-            state["nextProbeEpoch"] = round(now + _default_quota_probe_seconds(), 3)
-            state["resumeAt"] = _epoch_to_iso_utc(state["nextProbeEpoch"])
-            state["updatedAt"] = _epoch_to_iso_utc(now)
-            atomic_write_json(swarm_dir, "swarm-quota-wait.json", state)
-            return dict(state)
-
-        resume_token = f"{os.getpid()}-{threading.get_ident()}-{int(now * 1_000_000)}"
-        state["status"] = "resuming"
-        state["resumingToken"] = resume_token
-        state["resumingStartedAtEpoch"] = round(now, 3)
-        state["lastAttemptAt"] = _epoch_to_iso_utc(now)
-        state["updatedAt"] = _epoch_to_iso_utc(now)
-        atomic_write_json(swarm_dir, "swarm-quota-wait.json", state)
-        paused_members = [str(m) for m in (state.get("pausedMembers") or []) if str(m).strip()]
-        model_hint = str(state.get("model") or "").strip()
-        attempt_num = int(_safe_float(state.get("attemptCount"), 0.0)) + 1
-
-    agy_bin = _resolve_cli_binary("HARNESS_AGY_BIN", "agy")
-    members_str = ", ".join(f"@{m}" for m in paused_members) if paused_members else "all paused workers"
-    resume_prompt = (
-        "[SWARM_QUOTA_AUTO_RESUME] Quota wait window elapsed. Follow Pure-Wait Quota Policy strictly: "
-        "do NOT kill workers and do NOT switch models unless the user asked. "
-        "1) Call swarm(action='models') and check quota_remaining for your current model"
-        + (f" ({model_hint})" if model_hint else "")
-        + ". 2) If quota is still exhausted, run `./scripts/stamp-gate.sh swarm-quota pause` with the new reset time and set `schedule`. "
-        "3) If quota is restored, run `./scripts/stamp-gate.sh swarm-quota resume`, call `read_board`, and post to resume "
-        f"{members_str} from where they left off."
-    )
-
-    err_msg = ""
-    succeeded = False
-    if not agy_bin:
-        err_msg = "agy CLI binary not found in PATH"
-    else:
-        clean_env = {k: v for k, v in os.environ.items() if k not in REVIEW_SCRUB_ENV_KEYS}
-        cmd = [agy_bin, "--conversation", conv_id, f"--print={resume_prompt}"]
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(workspace),
-                env=clean_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-            )
-            out_txt = proc.stdout or ""
-            err_txt = proc.stderr or ""
-            if proc.returncode == 0 and not is_quota_exhausted_error(err_txt) and not SWARM_QUOTA_STDOUT_ERROR_RE.search(out_txt):
-                succeeded = True
-            else:
-                err_msg = _summarize_cli_failure(proc.returncode, err_txt, out_txt)
-        except subprocess.TimeoutExpired:
-            err_msg = f"agy --conversation timed out after {timeout_sec}s"
-        except OSError as exc:
-            err_msg = f"Failed to execute agy CLI: {exc}"
-
-    done_now = time.time() if now_epoch is None else max(now, float(now_epoch))
-    with locked_state_file(swarm_dir, "swarm-quota-wait"):
-        cur = read_json_file(quota_path)
-        if not isinstance(cur, dict):
-            return {"status": "cleared"}
-        if cur.get("status") != "resuming" or cur.get("resumingToken") != resume_token:
-            return dict(cur)
-
-        cur["attemptCount"] = attempt_num
-        cur["lastAttemptAt"] = _epoch_to_iso_utc(done_now)
-        cur["updatedAt"] = _epoch_to_iso_utc(done_now)
-        cur["resumingToken"] = ""
-        cur["resumingStartedAtEpoch"] = 0
-        if succeeded:
-            cur["status"] = "resumed"
-            cur["resumedAt"] = _epoch_to_iso_utc(done_now)
-            cur["lastAttemptError"] = ""
-        else:
-            parsed_next, explicit_reset = parse_quota_reset_epoch(err_msg, now_epoch=done_now)
-            if explicit_reset:
-                next_probe = parsed_next
-            else:
-                base_probe = _default_quota_probe_seconds()
-                max_backoff = _max_quota_backoff_seconds()
-                delay = min(max_backoff, base_probe * (2 ** min(attempt_num - 1, 3)))
-                next_probe = done_now + delay
-            cur["status"] = "waiting"
-            cur["lastAttemptError"] = SECRET_REDACT_RE.sub("[REDACTED]", err_msg)[:400]
-            cur["nextProbeEpoch"] = round(next_probe, 3)
-            cur["resumeAtEpoch"] = int(round(next_probe))
-            cur["resumeAt"] = _epoch_to_iso_utc(next_probe)
-        atomic_write_json(swarm_dir, "swarm-quota-wait.json", cur)
-        return dict(cur)
-
-
-def evaluate_pre_swarm(workspace: Path, hook_input: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate ``swarm`` PreToolUse guard with Coordinator tracking, Pure-Wait protection, and brief enrichment."""
-    if is_harness_ignored(workspace):
-        return {"decision": "allow"}
-    if not isinstance(hook_input, dict):
-        return {"decision": "allow"}
-    tool_call = hook_input.get("toolCall")
-    if not isinstance(tool_call, dict):
-        return {"decision": "allow"}
-    tool_name = str(tool_call.get("name") or "")
-    if tool_name and tool_name != "swarm":
-        return {"decision": "allow"}
-    args = tool_call.get("args")
-    if not isinstance(args, dict):
-        return {"decision": "allow"}
-
-    action = str(args.get("action") or "").strip().lower()
-    cur_conv = str(hook_input.get("conversationId") or "").strip()
-    last_input = str(hook_input.get("lastUserInput") or "")
-
-    if action == "title":
-        if cur_conv and not _is_worker_prompt_text(last_input):
-            register_swarm_coordinator(
-                workspace,
-                conversation_id=cur_conv,
-                active=True,
-                title=str(args.get("title") or "").strip(),
-                source="swarm-tool",
-            )
-        return {"decision": "allow"}
-
-    if action in ("model", "kill"):
-        q_state = get_swarm_quota_state(workspace)
-        q_status = str(q_state.get("status") or "")
-        q_conv = str(q_state.get("conversationId") or "").strip()
-        if q_status in ("waiting", "resuming") and (not cur_conv or not q_conv or cur_conv == q_conv):
-            resume_at = str(q_state.get("resumeAt") or "quota reset")
-            return {
-                "decision": "force_ask",
-                "reason": (
-                    f"Swarm Pure-Wait Quota Policy active (status: {q_status}, resumeAt: {resume_at}). "
-                    f"Confirm only if you explicitly want to execute swarm(action='{action}') instead of waiting for quota reset on the current model."
-                ),
-            }
-        return {"decision": "allow"}
-
-    if action != "add":
-        return {"decision": "allow"}
-
-    worker_name = str(args.get("name") or "").strip()
-    is_system_role = bool(worker_name and SWARM_SYSTEM_ROLE_RE.match(worker_name.lower()))
-
-    if cur_conv and not _is_worker_prompt_text(last_input):
-        coord_data = _read_swarm_coordinator_data(workspace)
-        coords = coord_data.get("coordinators") if isinstance(coord_data.get("coordinators"), dict) else {}
-        existing_entry = coords.get(cur_conv)
-        other_active = any(
-            k != cur_conv and isinstance(v, dict) and v.get("active") is True and v.get("explicitlyDisabled") is not True
-            for k, v in coords.items()
-        )
-        initial_cwd = _resolve_initial_cwd(workspace, hook_input)
-        in_other_wt = _is_in_different_linked_worktree(workspace, initial_cwd)
-
-        should_register = False
-        if isinstance(existing_entry, dict):
-            should_register = existing_entry.get("active") is True and existing_entry.get("explicitlyDisabled") is not True
-        elif _has_explicit_swarm_slash_command(last_input) or (not other_active and not in_other_wt):
-            should_register = True
-
-        if should_register:
-            register_swarm_coordinator(
-                workspace,
-                conversation_id=cur_conv,
-                active=True,
-                source="swarm-tool",
-                worker_name="" if is_system_role else worker_name,
-            )
-
-    if is_system_role:
-        return {"decision": "allow"}
-
-    brief = str(args.get("brief") or "")
-    if not brief.strip():
-        return {"decision": "allow"}
-
-    ws_mode = str(args.get("workspace") or "inherit").strip().lower()
-
-    effort = "MEDIUM"
-    if worker_name:
-        candidates = _ordered_candidate_worktrees(workspace, brief)
-        entry, _ = _try_consume_optional_dispatch(
-            candidates,
-            worker_name,
-            expected_type="swarm",
-            cur_conv=cur_conv,
-        )
-        if entry is not None:
-            reg_effort = str(entry.get("effortProfile") or "").strip()
-            if is_valid_effort_profile(reg_effort):
-                effort = reg_effort
-
-    is_integrator = bool(worker_name and SWARM_INTEGRATOR_ROLE_RE.match(worker_name.lower()))
-    leading_headers = _leading_bracket_header_block(brief)
-    headers: list[str] = []
-    if "[EFFORT_PROFILE:" not in leading_headers:
-        headers.append(EFFORT_PROFILE_HEADERS[effort])
-    if is_integrator:
-        if "[SWARM_INTEGRATOR_CONTRACT" not in leading_headers:
-            headers.append(SWARM_INTEGRATOR_CONTRACT_HEADER)
-    elif "[SWARM_WORKER_CONTRACT" not in leading_headers:
-        headers.append(SWARM_WORKER_CONTRACT_HEADER)
-    if ws_mode in ("share", "branch") and "[SWARM_BRANCH_GUARD" not in leading_headers:
-        headers.append(SWARM_BRANCH_GUARD_HEADER)
-
-    if not headers:
-        return {"decision": "allow"}
-
-    new_brief = "\n".join(headers) + "\n\n" + brief
-    return {"decision": "allow", "overwrite": {"brief": new_brief}}
+    return bool(SWARM_SLASH_CMD_RE.search(text))
 
 
 def _build_subagent_overwrite(model: str, effort: str, orig_prompt: str) -> dict[str, Any]:
@@ -9739,16 +8791,7 @@ def evaluate_pre_subagent(workspace: Path, hook_input: dict[str, Any]) -> dict[s
         return {"decision": "allow"}
     tool_name = str(tool_call.get("name") or "")
     if tool_name == "swarm":
-        return evaluate_pre_swarm(workspace, hook_input)
-    if tool_name in ("invoke_subagent", "run_workflow") and is_active_swarm_coordinator(workspace, hook_input):
-        return {
-            "decision": "deny",
-            "reason": (
-                f"Swarm Coordinator-Only guard: active Swarm Coordinator cannot invoke '{tool_name}' directly. "
-                "Delegate research, implementation, verification, and integration/audit tasks to Swarm workers "
-                "(e.g. planner, implementer, verifier, integrator) via swarm(action='add') or post_message."
-            ),
-        }
+        return {"decision": "deny", "reason": SWARM_UNSUPPORTED_REASON}
     if tool_name == "run_workflow":
         return evaluate_pre_workflow(workspace, hook_input)
     if tool_name and tool_name != "invoke_subagent":
@@ -9880,9 +8923,8 @@ def evaluate_pre_subagent(workspace: Path, hook_input: dict[str, Any]) -> dict[s
 def evaluate_stop_gate(
     workspace: Path,
     hook_input: dict[str, Any],
-    on_swarm_quota_wait: Optional[Callable[[Path], None]] = None,
 ) -> dict[str, Any]:
-    """Evaluate Stop hook gate scoped by worktree, ``conversationId``, and Swarm quota ERROR recovery."""
+    """Evaluate Stop hook gate scoped by worktree and ``conversationId``."""
     if is_harness_ignored(workspace):
         return {}
     if not isinstance(hook_input, dict):
@@ -9890,20 +8932,6 @@ def evaluate_stop_gate(
 
     term_reason = str(hook_input.get("terminationReason") or "")
     cur_conv = str(hook_input.get("conversationId") or "").strip()
-
-    if term_reason == "ERROR":
-        err_text = str(hook_input.get("error") or "")
-        if is_quota_exhausted_error(err_text) and is_active_swarm_coordinator(workspace, hook_input):
-            record_swarm_quota_pause(
-                workspace,
-                conversation_id=cur_conv,
-                model=str(hook_input.get("modelName") or ""),
-                reason=err_text,
-                source="stop-error",
-            )
-            if on_swarm_quota_wait is not None:
-                on_swarm_quota_wait(workspace)
-        return {}
 
     if term_reason != "NO_TOOL_CALL":
         return {}
@@ -10361,7 +9389,28 @@ def ui_stamp_register(
 
 
 REVIEW_CLAUDE_UNAVAILABLE_EXIT = 42
+REVIEW_CIRCUIT_BREAKER_EXIT = 43
 DEFAULT_REVIEW_TIMEOUT_SEC = 300
+MAX_PRE_PR_REVIEW_ROUNDS = 2
+MAX_PRE_PR_CONSECUTIVE_ERRORS = 3
+PROTECTED_HARNESS_STATE_FILES = frozenset(
+    (
+        "pr-review-pass.json",
+        "pre-pr-review.json",
+        "pre-pr-review.md",
+        "pre-pr-review-round-1.md",
+        "pre-pr-review-round-2.md",
+        "pre-pr-diff.patch",
+        "pre-pr-fix-diff.patch",
+        "track.json",
+        "ui-pass.json",
+        "pr-audit-pending.json",
+    )
+)
+VALID_TRACK_CLASSES = frozenset(
+    ("quick_fix", "bug_investigation", "small_change", "full_project", "pr_review", "entropy_sweep")
+)
+VALID_PR_REVIEW_PROVIDERS = frozenset(("claude-cli", "agy-cli", "manual"))
 REVIEW_PROFILES: dict[str, dict[str, str]] = {
     "spec-plan": {
         "claudeModel": "opus",
@@ -10370,6 +9419,14 @@ REVIEW_PROFILES: dict[str, dict[str, str]] = {
         "agyDefaultModel": "gemini-4-carbon-high",
         "stateFile": "spec-plan-review.json",
         "reportFile": "spec-plan-review.md",
+    },
+    "pre-pr": {
+        "claudeModel": "opus",
+        "claudeEffort": "high",
+        "agyClaudeModel": "claude-opus-5-5-high",
+        "agyDefaultModel": "gemini-4-carbon-high",
+        "stateFile": "pre-pr-review.json",
+        "reportFile": "pre-pr-review.md",
     },
     "tdd": {
         "claudeModel": "sonnet",
@@ -10713,6 +9770,380 @@ def _build_external_review_prompt(workspace: Path, kind: str, targets: Optional[
     )
 
 
+def track_register(
+    workspace: Path,
+    track_class: str,
+    confidence: Optional[float] = None,
+) -> tuple[bool, str, int]:
+    """Validate and atomically write ``track.json`` bound to branch and ``recordedHeadOid``."""
+    clean_track = (track_class or "").strip()
+    if clean_track not in VALID_TRACK_CLASSES:
+        allowed = "|".join(sorted(VALID_TRACK_CLASSES))
+        return False, f"Error: track --class must be one of {allowed} (got '{track_class}')", 1
+
+    norm_conf: Optional[float] = None
+    if confidence is not None:
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not math.isfinite(confidence):
+            return False, f"Error: track --confidence must be a finite number in [0.0, 1.0] (got '{confidence}')", 1
+        norm_conf = float(confidence)
+        if norm_conf < 0.0 or norm_conf > 1.0:
+            return False, f"Error: track --confidence must be in [0.0, 1.0] (got '{confidence}')", 1
+
+    state_dir = get_state_dir(workspace)
+    payload = {
+        "track": clean_track,
+        "confidence": norm_conf,
+        "branch": get_branch_name(workspace),
+        "recordedHeadOid": get_head_oid(workspace),
+        "timestamp": utc_now_iso(),
+    }
+    with locked_state_file(state_dir, "track"):
+        atomic_write_json(state_dir, "track.json", payload)
+    return True, "", 0
+
+
+def get_branch_track(
+    workspace: Path,
+    state_dir: Optional[Path] = None,
+    target_ref: str = "HEAD",
+) -> str:
+    """Return validated ``track`` from ``track.json`` when ``recordedHeadOid`` is ``UNBORN`` or an ancestor of ``target_ref``."""
+    resolved_dir = state_dir if state_dir is not None else _existing_state_dir(workspace)
+    if resolved_dir is None:
+        return ""
+    data = read_json_file(resolved_dir / "track.json")
+    if not isinstance(data, dict):
+        return ""
+    track_val = str(data.get("track") or "").strip()
+    if track_val not in VALID_TRACK_CLASSES:
+        return ""
+    recorded_oid = str(data.get("recordedHeadOid") or "").strip()
+    if not recorded_oid:
+        return ""
+    if recorded_oid == "UNBORN":
+        return track_val
+    if not HEX_OID_RE.fullmatch(recorded_oid):
+        return ""
+    clean_ref = (target_ref or "").strip()
+    if not clean_ref or clean_ref.startswith("-"):
+        return ""
+    ver = _run_git(workspace, ["rev-parse", "--verify", "--quiet", f"{clean_ref}^{{commit}}"])
+    if ver.returncode != 0:
+        return ""
+    anc = _run_git(workspace, ["merge-base", "--is-ancestor", recorded_oid, clean_ref])
+    if anc.returncode != 0:
+        return ""
+    return track_val
+
+
+def _pre_pr_default_state(
+    merge_base_oid: str = "",
+    plan: str = "",
+    allowed_files: Optional[list[str]] = None,
+    rebase_resets: int = 0,
+) -> dict[str, Any]:
+    """Return canonical initial/reset payload for ``pre-pr-review.json``."""
+    return {
+        "status": "ok",
+        "kind": "pre-pr",
+        "mergeBaseOid": merge_base_oid,
+        "codeTreeSha": "",
+        "lastErrorTreeSha": "",
+        "completedRounds": 0,
+        "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+        "consecutiveErrors": 0,
+        "rebaseResets": rebase_resets,
+        "circuitBreakerTripped": False,
+        "latestVerdict": "",
+        "plan": plan,
+        "allowedFiles": list(allowed_files or []),
+        "rounds": [],
+        "timestamp": utc_now_iso(),
+    }
+
+
+def reset_pre_pr_rounds(workspace: Path) -> dict[str, Any]:
+    """Reset ``pre-pr-review.json`` round counters, error counters, allowedFiles, and circuit breaker state."""
+    state_dir = get_state_dir(workspace)
+    with locked_state_file(state_dir, "pre-pr-review"):
+        existing = read_json_file(state_dir / "pre-pr-review.json") or {}
+        merge_base_oid = str(existing.get("mergeBaseOid") or "").strip()
+        existing_plan = _normalize_rel_path(str(existing.get("plan") or ""))
+        payload = _pre_pr_default_state(merge_base_oid=merge_base_oid, plan=existing_plan, allowed_files=[])
+        atomic_write_json(state_dir, "pre-pr-review.json", payload)
+    return payload
+
+
+def pr_review_stamp_register(
+    workspace: Path,
+    verdict: str,
+    critical: int,
+    important: int,
+    provider: str,
+    model: str,
+    effort: str = "",
+    plan: str = "",
+    allowed_files: Optional[list[str]] = None,
+    round_num: int = 1,
+    circuit_breaker_override: bool = False,
+    override_reason: str = "",
+) -> tuple[bool, str, int]:
+    """Validate and atomically write ``pr-review-pass.json`` bound to HEAD ``codeTreeSha``."""
+    if verdict not in ("PASS", "FAIL"):
+        return False, f"Error: pr-review --verdict must be PASS or FAIL (got '{verdict}')", 1
+    if type(critical) is not int or type(important) is not int or critical < 0 or important < 0:
+        return False, "Error: pr-review --critical and --important must be non-negative integers", 1
+    if verdict == "PASS" and (critical != 0 or important != 0):
+        return (
+            False,
+            f"Error: pr-review stamp cannot record PASS when criticalCount ({critical}) or importantCount ({important}) is non-zero",
+            1,
+        )
+    if provider not in VALID_PR_REVIEW_PROVIDERS:
+        return False, f"Error: pr-review --provider must be claude-cli, agy-cli, or manual (got '{provider}')", 1
+    clean_model = (model or "").strip()
+    if not clean_model or clean_model.startswith("-"):
+        return False, "Error: pr-review requires a valid non-empty --model", 1
+    if type(round_num) is not int or round_num < 1:
+        return False, "Error: pr-review --round must be a positive integer", 1
+
+    state_dir = get_state_dir(workspace)
+    clean_reason = (override_reason or "").strip()
+    existing_pre = read_json_file(state_dir / "pre-pr-review.json")
+    breaker_currently_tripped = isinstance(existing_pre, dict) and existing_pre.get("circuitBreakerTripped") is True
+    if verdict == "PASS" and (provider == "manual" or breaker_currently_tripped):
+        if not circuit_breaker_override or not clean_reason:
+            return (
+                False,
+                "Error: pr-review --verdict PASS when provider is manual or circuit breaker is tripped requires --circuit-breaker-override and non-empty --reason",
+                1,
+            )
+    elif circuit_breaker_override and not clean_reason:
+        return False, "Error: pr-review --circuit-breaker-override requires a non-empty --reason", 1
+
+    head_oid = get_head_oid(workspace)
+    code_sha = compute_code_tree_sha(workspace)
+    if verdict == "PASS" and (head_oid == "UNBORN" or code_sha == "UNBORN"):
+        return False, "Error: pr-review stamp cannot record PASS on UNBORN repository", 1
+
+    clean_plan = _normalize_rel_path(plan)
+    clean_allowed = list(dict.fromkeys(_normalize_rel_path(f) for f in (allowed_files or []) if _normalize_rel_path(f)))
+    payload = {
+        "gate": "pr-review",
+        "verdict": verdict,
+        "round": round_num,
+        "criticalCount": critical,
+        "importantCount": important,
+        "provider": provider,
+        "model": clean_model,
+        "effort": (effort or "").strip(),
+        "branch": get_branch_name(workspace),
+        "headOid": "" if head_oid == "UNBORN" else head_oid,
+        "codeTreeSha": code_sha,
+        "plan": clean_plan,
+        "allowedFiles": clean_allowed,
+        "circuitBreakerOverride": bool(circuit_breaker_override),
+        "overrideReason": clean_reason,
+        "timestamp": utc_now_iso(),
+    }
+    with locked_state_file(state_dir, "pr-review-pass"):
+        atomic_write_json(state_dir, "pr-review-pass.json", payload)
+
+    if verdict == "PASS" and (state_dir / "pre-pr-review.json").is_file():
+        with locked_state_file(state_dir, "pre-pr-review"):
+            pre_data = read_json_file(state_dir / "pre-pr-review.json")
+            if isinstance(pre_data, dict):
+                pre_data["circuitBreakerTripped"] = False
+                pre_data["consecutiveErrors"] = 0
+                pre_data["latestVerdict"] = "PASS"
+                pre_data["codeTreeSha"] = code_sha
+                pre_data["timestamp"] = utc_now_iso()
+                atomic_write_json(state_dir, "pre-pr-review.json", pre_data)
+
+    return True, "", 0
+
+
+def _resolve_pre_pr_merge_base(workspace: Path) -> str:
+    """Return merge-base OID between base branch and HEAD, or empty string when unavailable."""
+    if get_head_oid(workspace) == "UNBORN":
+        return ""
+    base_ref = _resolve_base_branch(workspace)
+    if not base_ref:
+        return ""
+    mb_res = _run_git(workspace, ["merge-base", base_ref, "HEAD"])
+    cand = mb_res.stdout.strip()
+    if mb_res.returncode == 0 and HEX_OID_RE.fullmatch(cand):
+        return cand
+    return ""
+
+
+def _run_git_diff_safe(workspace: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run ``git -C workspace ...`` decoding non-UTF8 diff hunks safely with replacement."""
+    cmd = ["git", "-C", str(workspace), *args]
+    timeout_sec = max(1, int(os.environ.get("HARNESS_GIT_TIMEOUT_SEC", "15")))
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args=cmd, returncode=124, stdout="", stderr="git timed out")
+
+
+def _materialize_pre_pr_diff_patch(
+    workspace: Path,
+    diff_range: str,
+    state_dir: Path,
+    filename: str,
+) -> tuple[Optional[Path], str]:
+    """Materialize ``git diff --name-status``, a per-file line-offset index, and unified ``git diff`` (fail-closed)."""
+    ns_res = _run_git_diff_safe(workspace, ["-c", "core.quotePath=true", "diff", "--name-status", diff_range])
+    if ns_res.returncode != 0:
+        return None, f"git diff --name-status failed for '{diff_range}' (exit {ns_res.returncode})"
+    diff_res = _run_git_diff_safe(workspace, ["-c", "core.quotePath=true", "diff", diff_range])
+    if diff_res.returncode != 0:
+        return None, f"git diff failed for '{diff_range}' (exit {diff_res.returncode})"
+    ns_body = ns_res.stdout.strip()
+    diff_body = diff_res.stdout or "(empty diff)\n"
+
+    diff_lines = diff_body.splitlines()
+    raw_sections: list[tuple[str, int, int, int, int]] = []
+    cur_label = ""
+    cur_start = 0
+    cur_add = 0
+    cur_del = 0
+    for idx, line in enumerate(diff_lines, start=1):
+        if line.startswith("diff --git "):
+            if cur_label:
+                raw_sections.append((cur_label, cur_start, idx - 1, cur_add, cur_del))
+            parts = line.split(" b/", 1)
+            cur_label = parts[1].strip() if len(parts) == 2 else line[len("diff --git ") :].strip()
+            cur_start = idx
+            cur_add = 0
+            cur_del = 0
+        elif cur_label:
+            if line.startswith("+") and not line.startswith("+++"):
+                cur_add += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                cur_del += 1
+    if cur_label:
+        raw_sections.append((cur_label, cur_start, len(diff_lines), cur_add, cur_del))
+
+    header_lines = [
+        f"# Diff Range: {diff_range}",
+        "# Changed Files (--name-status):",
+        *(ns_body.splitlines() if ns_body else ["(none)"]),
+        "",
+        "# Diff File Line Index (jump directly by StartLine..EndLine instead of sequential paging):",
+    ]
+    base_offset = len(header_lines) + (len(raw_sections) if raw_sections else 1) + 2
+    if raw_sections:
+        index_lines = [
+            f"L{s + base_offset}-L{e + base_offset} (+{a}/-{d}): {lbl}"
+            for lbl, s, e, a, d in raw_sections
+        ]
+    else:
+        index_lines = ["(no file sections)"]
+    full_lines = [*header_lines, *index_lines, "", "# Unified Diff:", *diff_lines]
+    return _atomic_write_text(state_dir, filename, "\n".join(full_lines) + "\n"), ""
+
+
+def _format_prompt_path_list(label: str, items: list[str], limit: int = 50) -> str:
+    """Format a bounded bullet list of relative paths for CLI prompts."""
+    if not items:
+        return ""
+    shown = items[:limit]
+    lines = [f"{label}:"] + [f"- {item}" for item in shown]
+    if len(items) > limit:
+        lines.append(f"- ... (+{len(items) - limit} more; see diff patch)")
+    return "\n".join(lines) + "\n"
+
+
+def _build_pre_pr_review_prompt(
+    workspace: Path,
+    round_num: int,
+    targets: Optional[list[str]] = None,
+    plan: str = "",
+    allowed_files: Optional[list[str]] = None,
+    diff_patch_path: Optional[Path] = None,
+    round1_report_path: Optional[Path] = None,
+    fix_diff_patch_path: Optional[Path] = None,
+) -> str:
+    """Build a concise (<4 KB) read-only Round 1 Full or Round 2 Regression Pre-PR review prompt."""
+    clean_targets = [_normalize_rel_path(t) for t in (targets or []) if _normalize_rel_path(t)]
+    clean_allowed = [_normalize_rel_path(f) for f in (allowed_files or []) if _normalize_rel_path(f)]
+    clean_plan = _normalize_rel_path(plan)
+
+    plan_line = f"Plan file: {clean_plan}\n" if clean_plan else ""
+    allowed_block = _format_prompt_path_list("Allowed files scope lock", clean_allowed)
+    target_block = _format_prompt_path_list("Focus targets", clean_targets)
+    patch_str = str(diff_patch_path) if diff_patch_path else "(not generated)"
+
+    verdict_footer = (
+        "Report concrete file:line findings grouped by Critical, Important, and Minor.\n"
+        "End your response with a single final line in exact JSON format:\n"
+        'VERDICT_JSON: {"verdict":"PASS"|"FAIL","criticalCount":<int>,"importantCount":<int>,"summary":"<one sentence>"}\n'
+        "(Use verdict PASS only when criticalCount == 0 and importantCount == 0.)\n"
+    )
+
+    if round_num >= 2:
+        r1_str = str(round1_report_path) if round1_report_path else "(round 1 report unavailable)"
+        fix_str = str(fix_diff_patch_path) if fix_diff_patch_path else "(fix diff unavailable)"
+        return (
+            "You are performing a read-only Unified Pre-PR Review in REGRESSION-ONLY MODE (Round 2 of 2).\n"
+            f"Workspace: {workspace}\n"
+            f"{plan_line}"
+            f"{allowed_block}"
+            f"{target_block}"
+            f"Round 1 findings report (Read this first): {r1_str}\n"
+            f"Fix diff since Round 1 (Read this first): {fix_str}\n"
+            f"Full branch diff for context (Read only if needed): {patch_str}\n\n"
+            "Use your read-only tools (Read, Grep, Glob) to inspect the Round 1 report, the fix diff, and touched files.\n"
+            "Evaluate STRICTLY under Regression-Only rules:\n"
+            "1. Closure Check: Verify whether every Critical and Important blocking finding from Round 1 is resolved.\n"
+            "2. Fix Regression Check: Verify whether the fix diff introduces any NEW Critical or Important security, correctness, scope (`allowedFiles`), or test-regression defect.\n"
+            "3. STRICTLY PROHIBITED: Do NOT invent new style preferences, speculative abstractions, or unrelated edge-case test requests on untouched code.\n\n"
+            f"{verdict_footer}"
+        )
+
+    need_tdd, branch_code_files = requires_tdd_stamp(workspace)
+    if need_tdd:
+        code_scope = _format_prompt_path_list("Changed code/script files requiring TDD coverage", branch_code_files, limit=40)
+        tdd_section = (
+            "4. TDD Behavioral Rigor: Inspect changed production files and tests for real observable behavior "
+            "(reject tautological mock-echo assertions), edge cases/fail-closed guards, mutation resistance, "
+            "and deterministic concurrency synchronization (no sleep-based timing).\n"
+            f"{code_scope}"
+        )
+    else:
+        tdd_section = (
+            "4. TDD Behavioral Rigor: N/A (docs-only or exempt diff — mark TDD N/A and do NOT fail for missing code tests).\n"
+        )
+
+    return (
+        "You are performing a read-only Unified Pre-PR Review in FULL AUDIT MODE (Round 1 of 2).\n"
+        f"Workspace: {workspace}\n"
+        f"{plan_line}"
+        f"{allowed_block}"
+        f"{target_block}"
+        f"Branch diff patch (Read lines 1-80 first for `# Changed Files` and `# Diff File Line Index`, then Read runtime/security/contract sections directly by line offset instead of paging sequentially through large deleted blocks): {patch_str}\n\n"
+        "Use your read-only tools (Read, Grep, Glob) to inspect the branch diff patch and changed workspace files.\n"
+        "Audit all 4 dimensions in a single pass:\n"
+        "1. Intent, Scope Lock & YAGNI / Rule of Three: Verify changes align with the plan/intent, stay within allowedFiles (if specified), and avoid speculative bloat.\n"
+        "2. Domain Canon & Clean Architecture: Check docs/canon/ alignment (if present), Clean Architecture boundaries, English `REMEDIATION:` architectural fitness rule guidance where applicable, "
+        "and end-of-doc Glossary (`## Teknik Terimler Sözlüğü` or `## Technical Glossary`) on modified Markdown docs (excluding docs/canon/glossary.md and docs/parking-lot.md). "
+        "EXPLICITLY EXCLUDE Walkthrough checks (`docs/walkthroughs/*`); Walkthroughs are generated post-freeze after this review passes.\n"
+        "3. 7-Surface Security: Check Authn/Authz/IDOR/fail-closed guards, Injection & cache-key safety, Secrets/PII/`RequestUri` leakage, "
+        "Serialization boundaries, Firebase/Firestore rules (if present), Mobile Keychain/Keystore & ATS (if present), and CI/CD SHA pinning & permissions.\n"
+        f"{tdd_section}\n"
+        f"{verdict_footer}"
+    )
+
+
 def _extract_verdict_json(output_text: str) -> Optional[dict[str, Any]]:
     """Extract ``VERDICT_JSON: {...}`` strictly from the final non-empty output line."""
     non_empty = [line.strip() for line in (output_text or "").splitlines() if line.strip()]
@@ -10727,13 +10158,18 @@ def _extract_verdict_json(output_text: str) -> Optional[dict[str, Any]]:
         return None
     if not isinstance(parsed, dict) or parsed.get("verdict") not in ("PASS", "FAIL"):
         return None
-    crit = parsed.get("criticalGaps")
-    imp = parsed.get("importantGaps")
+    crit = parsed["criticalCount"] if "criticalCount" in parsed else parsed.get("criticalGaps")
+    imp = parsed["importantCount"] if "importantCount" in parsed else parsed.get("importantGaps")
     if type(crit) is not int or crit < 0 or type(imp) is not int or imp < 0:
         return None
     if parsed.get("verdict") == "PASS" and (crit != 0 or imp != 0):
         return None
-    return parsed
+    normalized = dict(parsed)
+    normalized["criticalCount"] = crit
+    normalized["importantCount"] = imp
+    normalized["criticalGaps"] = crit
+    normalized["importantGaps"] = imp
+    return normalized
 
 
 def _has_dirty_code_working_tree(workspace: Path) -> bool:
@@ -10781,52 +10217,31 @@ def _resolve_cli_binary(env_var: str, default_name: str) -> str:
     return shutil.which(default_name) or ""
 
 
-def run_external_review(
+def _invoke_external_review_cli(
     workspace: Path,
     kind: str,
-    provider: str = "claude",
-    model: str = "",
-    effort: str = "",
-    targets: Optional[list[str]] = None,
-    auto_stamp: bool = False,
-) -> tuple[dict[str, Any], int]:
-    """Run read-only Spec/Plan or TDD coverage review via ``claude -p`` (primary) or ``agy -p`` (explicit fallback).
-
-    Never silently falls back from ``claude`` to ``agy``; returns exit code 42
-    with structured failure reason and Antigravity fallback options so the
-    orchestrator can ask the user with a 30-second scheduled timeout.
-    """
-    if kind not in REVIEW_PROFILES:
-        return {"status": "error", "reason": f"Unknown review kind '{kind}' (expected spec-plan|tdd)"}, 1
-    if provider not in ("claude", "agy"):
-        return {"status": "error", "reason": f"Unknown review provider '{provider}' (expected claude|agy)"}, 1
-
-    profile = REVIEW_PROFILES[kind]
-    raw_timeout = os.environ.get("HARNESS_REVIEW_TIMEOUT_SEC", str(DEFAULT_REVIEW_TIMEOUT_SEC)).strip()
-    try:
-        timeout_sec = max(1, int(raw_timeout))
-    except ValueError:
-        timeout_sec = DEFAULT_REVIEW_TIMEOUT_SEC
-
-    pre_sha = compute_code_tree_sha(workspace)
-    prompt_text = _build_external_review_prompt(workspace, kind, targets=targets)
-
+    provider: str,
+    use_model: str,
+    use_effort: str,
+    prompt_text: str,
+    profile: dict[str, str],
+    timeout_sec: int,
+) -> tuple[bool, str, str, Optional[dict[str, Any]], int]:
+    """Execute ``claude -p`` or ``agy -p`` in read-only mode; return ``(ok, provider_label, report_text, err_payload, rc)``."""
     fallback_choices = {
         "agyClaudeModel": profile["agyClaudeModel"],
         "agyDefaultModel": profile["agyDefaultModel"],
         "timeoutSeconds": 30,
     }
-
     clean_env = {k: v for k, v in os.environ.items() if k not in REVIEW_SCRUB_ENV_KEYS}
 
     if provider == "claude":
-        use_model = (model or profile["claudeModel"]).strip()
-        use_effort = (effort or profile["claudeEffort"]).strip()
-        if not use_model or use_model.startswith("-") or not use_effort or use_effort.startswith("-"):
-            return {"status": "error", "reason": "Invalid --model or --effort argument (must not start with '-')"}, 1
         claude_bin = _resolve_cli_binary("HARNESS_CLAUDE_BIN", "claude")
         if not claude_bin:
             return (
+                False,
+                "claude-cli",
+                "",
                 {
                     "status": "claude_unavailable",
                     "kind": kind,
@@ -10865,6 +10280,9 @@ def run_external_review(
             )
         except subprocess.TimeoutExpired:
             return (
+                False,
+                "claude-cli",
+                "",
                 {
                     "status": "claude_unavailable",
                     "kind": kind,
@@ -10878,6 +10296,9 @@ def run_external_review(
             )
         except OSError as exc:
             return (
+                False,
+                "claude-cli",
+                "",
                 {
                     "status": "claude_unavailable",
                     "kind": kind,
@@ -10892,6 +10313,9 @@ def run_external_review(
 
         if res.returncode != 0 or not (res.stdout or "").strip():
             return (
+                False,
+                "claude-cli",
+                "",
                 {
                     "status": "claude_unavailable",
                     "kind": kind,
@@ -10904,84 +10328,735 @@ def run_external_review(
                 },
                 REVIEW_CLAUDE_UNAVAILABLE_EXIT,
             )
-        provider_label = "claude-cli"
-        report_text = res.stdout.strip()
+        return True, "claude-cli", res.stdout.strip(), None, 0
+
+    agy_bin = _resolve_cli_binary("HARNESS_AGY_BIN", "agy")
+    if not agy_bin:
+        return (
+            False,
+            "agy-cli",
+            "",
+            {
+                "status": "agy_error",
+                "kind": kind,
+                "provider": "agy",
+                "model": use_model,
+                "reason": "agy CLI binary not found in PATH.",
+            },
+            1,
+        )
+    cmd = [
+        agy_bin,
+        "--model",
+        use_model,
+        "--mode",
+        "plan",
+        "--disable-slash-commands",
+        "--output-format",
+        "text",
+    ]
+    if use_effort:
+        cmd.extend(["--effort", use_effort])
+    cmd.append(f"--print={prompt_text}")
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            cwd=str(workspace),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        return (
+            False,
+            "agy-cli",
+            "",
+            {
+                "status": "agy_error",
+                "kind": kind,
+                "provider": "agy",
+                "model": use_model,
+                "reason": f"agy -p timed out after {timeout_sec}s.",
+            },
+            1,
+        )
+    except OSError as exc:
+        return (
+            False,
+            "agy-cli",
+            "",
+            {
+                "status": "agy_error",
+                "kind": kind,
+                "provider": "agy",
+                "model": use_model,
+                "reason": f"Failed to execute agy CLI: {exc}",
+            },
+            1,
+        )
+
+    if res.returncode != 0 or not (res.stdout or "").strip():
+        return (
+            False,
+            "agy-cli",
+            "",
+            {
+                "status": "agy_error",
+                "kind": kind,
+                "provider": "agy",
+                "model": use_model,
+                "exitCode": res.returncode,
+                "reason": _summarize_cli_failure(res.returncode, res.stderr, res.stdout),
+            },
+            1,
+        )
+    return True, "agy-cli", res.stdout.strip(), None, 0
+
+
+def _record_pre_pr_consecutive_error(
+    state_dir: Path,
+    profile: dict[str, str],
+    base_state: dict[str, Any],
+    err_payload: dict[str, Any],
+    default_rc: int,
+    error_tree_sha: str = "",
+) -> tuple[dict[str, Any], int]:
+    """Increment ``consecutiveErrors`` without burning a round; trip ``exit 43`` once ``>= MAX_PRE_PR_CONSECUTIVE_ERRORS``."""
+    with locked_state_file(state_dir, "pre-pr-review"):
+        cur = read_json_file(state_dir / profile["stateFile"]) or dict(base_state)
+        completed_rounds = cur.get("completedRounds") if type(cur.get("completedRounds")) is int and cur.get("completedRounds") >= 0 else 0
+        prev_errors = cur.get("consecutiveErrors") if type(cur.get("consecutiveErrors")) is int and cur.get("consecutiveErrors") >= 0 else 0
+        rebase_resets = (
+            base_state.get("rebaseResets")
+            if type(base_state.get("rebaseResets")) is int and base_state.get("rebaseResets") >= 0
+            else (cur.get("rebaseResets") if type(cur.get("rebaseResets")) is int and cur.get("rebaseResets") >= 0 else 0)
+        )
+        new_errors = prev_errors + 1
+        tripped = new_errors >= MAX_PRE_PR_CONSECUTIVE_ERRORS
+        underlying_status = str(err_payload.get("status") or "error")
+        cur_state = {
+            "status": "circuit_breaker_tripped" if tripped else underlying_status,
+            "kind": "pre-pr",
+            "mergeBaseOid": str(base_state.get("mergeBaseOid") or cur.get("mergeBaseOid") or ""),
+            "codeTreeSha": str(base_state.get("codeTreeSha") or ""),
+            "lastErrorTreeSha": error_tree_sha or str(cur.get("lastErrorTreeSha") or ""),
+            "completedRounds": completed_rounds,
+            "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+            "consecutiveErrors": new_errors,
+            "rebaseResets": rebase_resets,
+            "circuitBreakerTripped": tripped,
+            "latestVerdict": str(base_state.get("latestVerdict") if "latestVerdict" in base_state else cur.get("latestVerdict") or ""),
+            "plan": str(base_state.get("plan") or ""),
+            "allowedFiles": list(base_state.get("allowedFiles") or []),
+            "rounds": list(base_state.get("rounds") or []),
+            "timestamp": utc_now_iso(),
+        }
+        atomic_write_json(state_dir, profile["stateFile"], cur_state)
+
+    out_payload = dict(err_payload)
+    out_payload["completedRounds"] = completed_rounds
+    out_payload["maxRounds"] = MAX_PRE_PR_REVIEW_ROUNDS
+    out_payload["consecutiveErrors"] = new_errors
+    out_payload["circuitBreakerTripped"] = tripped
+    out_payload["plan"] = cur_state["plan"]
+    out_payload["allowedFiles"] = cur_state["allowedFiles"]
+    if tripped:
+        out_payload["lastErrorStatus"] = underlying_status
+        out_payload["status"] = "circuit_breaker_tripped"
+        out_payload["reason"] = (
+            f"Pre-PR review circuit breaker tripped after {new_errors} consecutive errors "
+            f"(last error: {err_payload.get('reason', underlying_status)})."
+        )
+        return out_payload, REVIEW_CIRCUIT_BREAKER_EXIT
+    return out_payload, default_rc
+
+
+def _run_pre_pr_external_review(
+    workspace: Path,
+    provider: str,
+    use_model: str,
+    use_effort: str,
+    targets: Optional[list[str]],
+    auto_stamp: bool,
+    plan: str,
+    allowed_files: Optional[list[str]],
+    reset_rounds: bool,
+    timeout_sec: int,
+) -> tuple[dict[str, Any], int]:
+    """Execute the unified 2-round Pre-PR review state machine with circuit breaker and diff materialization."""
+    profile = REVIEW_PROFILES["pre-pr"]
+    if reset_rounds:
+        reset_pre_pr_rounds(workspace)
+
+    clean_plan = _normalize_rel_path(plan)
+    clean_allowed = [_normalize_rel_path(f) for f in (allowed_files or []) if _normalize_rel_path(f)]
+
+    state_dir = get_state_dir(workspace)
+    head_oid = get_head_oid(workspace)
+    pre_sha = compute_code_tree_sha(workspace)
+    merge_base_oid = _resolve_pre_pr_merge_base(workspace)
+
+    with locked_state_file(state_dir, "pre-pr-review"):
+        raw_state = read_json_file(state_dir / profile["stateFile"])
+        if not isinstance(raw_state, dict):
+            raw_state = _pre_pr_default_state(merge_base_oid=merge_base_oid)
+
+        completed_rounds = (
+            raw_state.get("completedRounds")
+            if type(raw_state.get("completedRounds")) is int and raw_state.get("completedRounds") >= 0
+            else 0
+        )
+        consecutive_errors = (
+            raw_state.get("consecutiveErrors")
+            if type(raw_state.get("consecutiveErrors")) is int and raw_state.get("consecutiveErrors") >= 0
+            else 0
+        )
+        rebase_resets = (
+            raw_state.get("rebaseResets")
+            if type(raw_state.get("rebaseResets")) is int and raw_state.get("rebaseResets") >= 0
+            else 0
+        )
+        breaker_tripped = raw_state.get("circuitBreakerTripped") is True
+        latest_verdict = str(raw_state.get("latestVerdict") or "")
+        recorded_mb = str(raw_state.get("mergeBaseOid") or "").strip()
+        last_err_sha = str(raw_state.get("lastErrorTreeSha") or "").strip()
+        rounds: list[dict[str, Any]] = [r for r in (raw_state.get("rounds") or []) if isinstance(r, dict)]
+        prev_plan = _normalize_rel_path(str(raw_state.get("plan") or ""))
+        prev_allowed = [
+            _normalize_rel_path(str(x))
+            for x in (raw_state.get("allowedFiles") or [])
+            if isinstance(x, str) and _normalize_rel_path(x)
+        ]
+
+        effective_plan = clean_plan or prev_plan
+        effective_allowed = sorted(set(prev_allowed) | set(clean_allowed))
+
+        lifecycle_reset = False
+        last_pass_sha = str(raw_state.get("codeTreeSha") or (rounds[-1].get("codeTreeSha") if rounds else "") or "")
+        # 1. Post-PASS new commit (or new commit after transient Round-0 CLI errors) resets fresh state.
+        if latest_verdict == "PASS" and last_pass_sha and pre_sha != last_pass_sha:
+            completed_rounds = 0
+            consecutive_errors = 0
+            rebase_resets = 0
+            last_err_sha = ""
+            breaker_tripped = False
+            latest_verdict = ""
+            rounds = []
+            lifecycle_reset = True
+        elif completed_rounds == 0 and not breaker_tripped and consecutive_errors > 0 and last_err_sha and pre_sha != last_err_sha:
+            consecutive_errors = 0
+            last_err_sha = ""
+            lifecycle_reset = True
+        # 2. Genuine upstream rebase / branch recreation onto a NEW mergeBaseOid resets at most once;
+        #    git commit --amend on the same mergeBaseOid does NOT reset and advances to Round 2 Regression Mode.
+        elif (
+            completed_rounds == 1
+            and latest_verdict == "FAIL"
+            and recorded_mb
+            and merge_base_oid
+            and merge_base_oid != recorded_mb
+            and rebase_resets < 1
+        ):
+            completed_rounds = 0
+            consecutive_errors = 0
+            rebase_resets += 1
+            last_err_sha = ""
+            breaker_tripped = False
+            latest_verdict = ""
+            rounds = []
+            lifecycle_reset = True
+
+        # 3. Circuit breaker check (existing trip, max rounds without PASS, or consecutive errors cap).
+        if (
+            breaker_tripped
+            or (completed_rounds >= MAX_PRE_PR_REVIEW_ROUNDS and latest_verdict != "PASS")
+            or consecutive_errors >= MAX_PRE_PR_CONSECUTIVE_ERRORS
+        ):
+            tripped_state = {
+                "status": "circuit_breaker_tripped",
+                "kind": "pre-pr",
+                "mergeBaseOid": merge_base_oid or recorded_mb,
+                "completedRounds": completed_rounds,
+                "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+                "consecutiveErrors": consecutive_errors,
+                "rebaseResets": rebase_resets,
+                "circuitBreakerTripped": True,
+                "latestVerdict": latest_verdict,
+                "plan": effective_plan,
+                "allowedFiles": effective_allowed,
+                "rounds": rounds,
+                "timestamp": utc_now_iso(),
+            }
+            atomic_write_json(state_dir, profile["stateFile"], tripped_state)
+            return (
+                {
+                    "status": "circuit_breaker_tripped",
+                    "kind": "pre-pr",
+                    "completedRounds": completed_rounds,
+                    "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+                    "consecutiveErrors": consecutive_errors,
+                    "rebaseResets": rebase_resets,
+                    "circuitBreakerTripped": True,
+                    "latestVerdict": latest_verdict,
+                    "plan": effective_plan,
+                    "allowedFiles": effective_allowed,
+                    "stamped": False,
+                    "reason": (
+                        f"Pre-PR review circuit breaker tripped (completedRounds={completed_rounds}/{MAX_PRE_PR_REVIEW_ROUNDS}, "
+                        f"consecutiveErrors={consecutive_errors}/{MAX_PRE_PR_CONSECUTIVE_ERRORS}). "
+                        "Present remaining findings to the user instead of retrying automated loops."
+                    ),
+                },
+                REVIEW_CIRCUIT_BREAKER_EXIT,
+            )
+
+        base_state = {
+            "status": "ok",
+            "kind": "pre-pr",
+            "mergeBaseOid": merge_base_oid or recorded_mb,
+            "codeTreeSha": "" if lifecycle_reset else str(raw_state.get("codeTreeSha") or ""),
+            "lastErrorTreeSha": last_err_sha,
+            "completedRounds": completed_rounds,
+            "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+            "consecutiveErrors": consecutive_errors,
+            "rebaseResets": rebase_resets,
+            "circuitBreakerTripped": False,
+            "latestVerdict": latest_verdict,
+            "plan": effective_plan,
+            "allowedFiles": effective_allowed,
+            "rounds": rounds,
+            "timestamp": utc_now_iso(),
+        }
+        if lifecycle_reset or not (state_dir / profile["stateFile"]).is_file():
+            atomic_write_json(state_dir, profile["stateFile"], base_state)
+
+    # 4. Pre-flight guards: UNBORN, dirty working tree, post-PASS same-tree idempotency, unchanged SHA after Round 1.
+    if head_oid == "UNBORN" or pre_sha == "UNBORN":
+        return (
+            {
+                "status": "error",
+                "kind": "pre-pr",
+                "completedRounds": completed_rounds,
+                "consecutiveErrors": consecutive_errors,
+                "circuitBreakerTripped": False,
+                "stamped": False,
+                "reason": "Repository HEAD is UNBORN; commit changes before running pre-pr review.",
+            },
+            1,
+        )
+
+    if _has_dirty_code_working_tree(workspace):
+        return (
+            {
+                "status": "error",
+                "kind": "pre-pr",
+                "dirtyWorkingTree": True,
+                "completedRounds": completed_rounds,
+                "consecutiveErrors": consecutive_errors,
+                "circuitBreakerTripped": False,
+                "stamped": False,
+                "reason": "Working tree has uncommitted code/test changes; commit or stash changes before running pre-pr review.",
+            },
+            1,
+        )
+
+    if latest_verdict == "PASS" and last_pass_sha and pre_sha == last_pass_sha:
+        last_round = rounds[-1] if rounds else {}
+        cached_provider = str(last_round.get("provider") or ("claude-cli" if provider == "claude" else "agy-cli"))
+        cached_model = str(last_round.get("model") or use_model)
+        cached_effort = str(last_round.get("effort") or use_effort)
+        cached_round_num = int(last_round.get("round") or max(1, completed_rounds))
+        branch_all_diff = _collect_branch_diff_files(workspace, include_deleted=True)
+        norm_targets = {_normalize_rel_path(t) for t in (targets or []) if _normalize_rel_path(t)}
+        covers_branch = (not norm_targets) or all(cf in norm_targets for cf in branch_all_diff)
+        existing_stamp_ok, _, _ = _validate_pr_review_stamp_data(
+            state_dir / "pr-review-pass.json", pre_sha, "Error"
+        )
+        stamped = existing_stamp_ok
+        if auto_stamp and covers_branch and not existing_stamp_ok:
+            ok_s, _, _ = pr_review_stamp_register(
+                workspace,
+                verdict="PASS",
+                critical=0,
+                important=0,
+                provider=cached_provider,
+                model=cached_model,
+                effort=cached_effort,
+                plan=effective_plan,
+                allowed_files=effective_allowed,
+                round_num=cached_round_num,
+            )
+            stamped = ok_s
+        return (
+            {
+                "status": "ok",
+                "kind": "pre-pr",
+                "cached": True,
+                "mode": str(last_round.get("mode") or ("full" if cached_round_num == 1 else "regression")),
+                "round": cached_round_num,
+                "completedRounds": completed_rounds,
+                "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+                "consecutiveErrors": 0,
+                "rebaseResets": rebase_resets,
+                "circuitBreakerTripped": False,
+                "provider": cached_provider,
+                "model": cached_model,
+                "effort": cached_effort,
+                "headOid": head_oid,
+                "codeTreeSha": pre_sha,
+                "verdict": "PASS",
+                "criticalCount": 0,
+                "importantCount": 0,
+                "criticalGaps": 0,
+                "importantGaps": 0,
+                "summary": str(last_round.get("summary") or "Cached PASS for unchanged codeTreeSha."),
+                "reportPath": str(last_round.get("reportPath") or (state_dir / profile["reportFile"])),
+                "plan": effective_plan,
+                "allowedFiles": effective_allowed,
+                "stamped": stamped,
+                "staleDuringReview": False,
+                "dirtyWorkingTree": False,
+                "timestamp": utc_now_iso(),
+            },
+            0,
+        )
+
+    if completed_rounds == 1 and rounds and pre_sha == str(rounds[0].get("codeTreeSha") or ""):
+        return (
+            {
+                "status": "error",
+                "kind": "pre-pr",
+                "codeTreeSha": pre_sha,
+                "completedRounds": completed_rounds,
+                "consecutiveErrors": consecutive_errors,
+                "circuitBreakerTripped": False,
+                "stamped": False,
+                "reason": (
+                    f"codeTreeSha ({pre_sha}) is unchanged since Round 1 ({rounds[0].get('verdict', 'FAIL')}); "
+                    "commit batch fixes before invoking Round 2."
+                ),
+            },
+            1,
+        )
+
+    next_round = completed_rounds + 1
+    mode = "full" if next_round == 1 else "regression"
+
+    # 5. Materialize diff patches before invoking read-only CLI reviewers (fail-closed on git diff failure).
+    full_diff_range = f"{merge_base_oid}..HEAD" if merge_base_oid else "4b825dc642cb6eb9a060e54bf8d69288fbee4904..HEAD"
+    with locked_state_file(state_dir, "pre-pr-review"):
+        diff_patch_path, diff_err = _materialize_pre_pr_diff_patch(workspace, full_diff_range, state_dir, "pre-pr-diff.patch")
+        if diff_patch_path is None:
+            return (
+                {
+                    "status": "error",
+                    "kind": "pre-pr",
+                    "completedRounds": completed_rounds,
+                    "consecutiveErrors": consecutive_errors,
+                    "circuitBreakerTripped": False,
+                    "stamped": False,
+                    "reason": f"Failed to materialize branch diff patch: {diff_err}",
+                },
+                1,
+            )
+        round1_report_path: Optional[Path] = None
+        fix_diff_patch_path: Optional[Path] = None
+        if next_round == 2 and rounds:
+            r1_head = str(rounds[0].get("headOid") or "").strip()
+            r1_tree_exists = (
+                bool(r1_head)
+                and bool(HEX_OID_RE.fullmatch(r1_head))
+                and _run_git(workspace, ["rev-parse", "--verify", "--quiet", f"{r1_head}^{{tree}}"]).returncode == 0
+            )
+            fix_range = f"{r1_head}..HEAD" if r1_tree_exists else full_diff_range
+            fix_diff_patch_path, fix_err = _materialize_pre_pr_diff_patch(
+                workspace, fix_range, state_dir, "pre-pr-fix-diff.patch"
+            )
+            if fix_diff_patch_path is None:
+                return (
+                    {
+                        "status": "error",
+                        "kind": "pre-pr",
+                        "completedRounds": completed_rounds,
+                        "consecutiveErrors": consecutive_errors,
+                        "circuitBreakerTripped": False,
+                        "stamped": False,
+                        "reason": f"Failed to materialize Round 2 fix diff patch: {fix_err}",
+                    },
+                    1,
+                )
+            round1_report_path = Path(str(rounds[0].get("reportPath") or (state_dir / "pre-pr-review-round-1.md")))
+
+    prompt_text = _build_pre_pr_review_prompt(
+        workspace=workspace,
+        round_num=next_round,
+        targets=targets,
+        plan=effective_plan,
+        allowed_files=effective_allowed,
+        diff_patch_path=diff_patch_path,
+        round1_report_path=round1_report_path,
+        fix_diff_patch_path=fix_diff_patch_path,
+    )
+
+    ok_cli, provider_label, report_text, err_payload, cli_rc = _invoke_external_review_cli(
+        workspace=workspace,
+        kind="pre-pr",
+        provider=provider,
+        use_model=use_model,
+        use_effort=use_effort,
+        prompt_text=prompt_text,
+        profile=profile,
+        timeout_sec=timeout_sec,
+    )
+    if not ok_cli:
+        assert err_payload is not None
+        return _record_pre_pr_consecutive_error(state_dir, profile, base_state, err_payload, cli_rc, error_tree_sha=pre_sha)
+
+    round_report_name = f"pre-pr-review-round-{next_round}.md"
+    with locked_state_file(state_dir, "pre-pr-review"):
+        round_report_path = _atomic_write_text(state_dir, round_report_name, report_text)
+        _atomic_write_text(state_dir, profile["reportFile"], report_text)
+
+    post_sha = compute_code_tree_sha(workspace)
+    stale_during_review = pre_sha != post_sha
+    dirty_working_tree = _has_dirty_code_working_tree(workspace)
+    parsed_verdict = _extract_verdict_json(report_text)
+
+    if parsed_verdict is None:
+        invalid_payload = {
+            "status": "invalid_verdict_output",
+            "kind": "pre-pr",
+            "mode": mode,
+            "round": next_round,
+            "provider": provider_label,
+            "model": use_model,
+            "effort": use_effort,
+            "codeTreeSha": pre_sha,
+            "verdict": "UNKNOWN",
+            "criticalCount": -1,
+            "importantCount": -1,
+            "criticalGaps": -1,
+            "importantGaps": -1,
+            "summary": "",
+            "reportPath": str(round_report_path),
+            "diffPatchPath": str(diff_patch_path),
+            "stamped": False,
+            "staleDuringReview": stale_during_review,
+            "dirtyWorkingTree": dirty_working_tree,
+            "reason": "Reviewer output omitted or contained malformed final VERDICT_JSON line.",
+            "timestamp": utc_now_iso(),
+        }
+        return _record_pre_pr_consecutive_error(state_dir, profile, base_state, invalid_payload, 1, error_tree_sha=pre_sha)
+
+    if stale_during_review or dirty_working_tree:
+        return (
+            {
+                "status": "error",
+                "kind": "pre-pr",
+                "mode": mode,
+                "round": next_round,
+                "completedRounds": completed_rounds,
+                "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+                "consecutiveErrors": consecutive_errors,
+                "circuitBreakerTripped": False,
+                "provider": provider_label,
+                "model": use_model,
+                "effort": use_effort,
+                "codeTreeSha": pre_sha,
+                "verdict": str(parsed_verdict["verdict"]),
+                "criticalCount": int(parsed_verdict["criticalCount"]),
+                "importantCount": int(parsed_verdict["importantCount"]),
+                "criticalGaps": int(parsed_verdict["criticalCount"]),
+                "importantGaps": int(parsed_verdict["importantCount"]),
+                "summary": str(parsed_verdict.get("summary") or ""),
+                "reportPath": str(round_report_path),
+                "diffPatchPath": str(diff_patch_path),
+                "stamped": False,
+                "staleDuringReview": stale_during_review,
+                "dirtyWorkingTree": dirty_working_tree,
+                "reason": "Repository changed or became dirty during review; round not recorded.",
+                "timestamp": utc_now_iso(),
+            },
+            1,
+        )
+
+    verdict_val = str(parsed_verdict["verdict"])
+    crit_count = int(parsed_verdict["criticalCount"])
+    imp_count = int(parsed_verdict["importantCount"])
+    summary_val = str(parsed_verdict.get("summary") or "")
+
+    round_entry = {
+        "round": next_round,
+        "mode": mode,
+        "headOid": head_oid,
+        "codeTreeSha": pre_sha,
+        "provider": provider_label,
+        "model": use_model,
+        "effort": use_effort,
+        "verdict": verdict_val,
+        "criticalCount": crit_count,
+        "importantCount": imp_count,
+        "summary": summary_val,
+        "reportPath": str(round_report_path),
+        "timestamp": utc_now_iso(),
+    }
+    updated_rounds = [*rounds, round_entry]
+    tripped_after_round = next_round >= MAX_PRE_PR_REVIEW_ROUNDS and verdict_val == "FAIL"
+    top_status = "circuit_breaker_tripped" if tripped_after_round else "ok"
+    exit_code = REVIEW_CIRCUIT_BREAKER_EXIT if tripped_after_round else 0
+
+    branch_all_diff = _collect_branch_diff_files(workspace, include_deleted=True)
+    norm_targets = {_normalize_rel_path(t) for t in (targets or []) if _normalize_rel_path(t)}
+    covers_branch = (not norm_targets) or all(cf in norm_targets for cf in branch_all_diff)
+    stamped = False
+    if auto_stamp and covers_branch and verdict_val == "PASS" and crit_count == 0 and imp_count == 0:
+        ok_stamp, _, _ = pr_review_stamp_register(
+            workspace,
+            verdict="PASS",
+            critical=0,
+            important=0,
+            provider=provider_label,
+            model=use_model,
+            effort=use_effort,
+            plan=effective_plan,
+            allowed_files=effective_allowed,
+            round_num=next_round,
+        )
+        stamped = ok_stamp
+
+    state_payload = {
+        "status": top_status,
+        "kind": "pre-pr",
+        "mergeBaseOid": merge_base_oid or str(base_state.get("mergeBaseOid") or ""),
+        "codeTreeSha": pre_sha,
+        "lastErrorTreeSha": "",
+        "completedRounds": next_round,
+        "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+        "consecutiveErrors": 0,
+        "rebaseResets": rebase_resets,
+        "circuitBreakerTripped": tripped_after_round,
+        "latestVerdict": verdict_val,
+        "plan": effective_plan,
+        "allowedFiles": effective_allowed,
+        "rounds": updated_rounds,
+        "timestamp": utc_now_iso(),
+    }
+    with locked_state_file(state_dir, "pre-pr-review"):
+        atomic_write_json(state_dir, profile["stateFile"], state_payload)
+
+    meta: dict[str, Any] = {
+        "status": top_status,
+        "kind": "pre-pr",
+        "mode": mode,
+        "round": next_round,
+        "completedRounds": next_round,
+        "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+        "consecutiveErrors": 0,
+        "circuitBreakerTripped": tripped_after_round,
+        "provider": provider_label,
+        "model": use_model,
+        "effort": use_effort,
+        "headOid": head_oid,
+        "codeTreeSha": pre_sha,
+        "mergeBaseOid": state_payload["mergeBaseOid"],
+        "verdict": verdict_val,
+        "criticalCount": crit_count,
+        "importantCount": imp_count,
+        "criticalGaps": crit_count,
+        "importantGaps": imp_count,
+        "summary": summary_val,
+        "plan": effective_plan,
+        "allowedFiles": effective_allowed,
+        "diffPatchPath": str(diff_patch_path),
+        "reportPath": str(round_report_path),
+        "stamped": stamped,
+        "staleDuringReview": False,
+        "dirtyWorkingTree": False,
+        "timestamp": state_payload["timestamp"],
+    }
+    if fix_diff_patch_path is not None:
+        meta["fixDiffPatchPath"] = str(fix_diff_patch_path)
+    if tripped_after_round:
+        meta["reason"] = (
+            f"Pre-PR Round 2 returned FAIL (criticalCount={crit_count}, importantCount={imp_count}); "
+            "circuit breaker tripped. Present remaining findings to the user."
+        )
+    return meta, exit_code
+
+
+def run_external_review(
+    workspace: Path,
+    kind: str,
+    provider: str = "claude",
+    model: str = "",
+    effort: str = "",
+    targets: Optional[list[str]] = None,
+    auto_stamp: bool = False,
+    plan: str = "",
+    allowed_files: Optional[list[str]] = None,
+    reset_rounds: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Run read-only Spec/Plan, unified Pre-PR, or TDD review via ``claude -p`` (primary) or ``agy -p`` (fallback).
+
+    Never silently falls back from ``claude`` to ``agy``; returns exit code 42
+    with structured failure reason and Antigravity fallback options so the
+    orchestrator can ask the user with a 30-second scheduled timeout.
+    """
+    if kind not in REVIEW_PROFILES:
+        return {"status": "error", "reason": f"Unknown review kind '{kind}' (expected spec-plan|pre-pr|tdd)"}, 1
+    if provider not in ("claude", "agy"):
+        return {"status": "error", "reason": f"Unknown review provider '{provider}' (expected claude|agy)"}, 1
+
+    profile = REVIEW_PROFILES[kind]
+    raw_timeout = os.environ.get("HARNESS_REVIEW_TIMEOUT_SEC", str(DEFAULT_REVIEW_TIMEOUT_SEC)).strip()
+    try:
+        timeout_sec = max(1, int(raw_timeout))
+    except ValueError:
+        timeout_sec = DEFAULT_REVIEW_TIMEOUT_SEC
+
+    if provider == "claude":
+        use_model = (model or profile["claudeModel"]).strip()
+        use_effort = (effort or profile["claudeEffort"]).strip()
+        if not use_model or use_model.startswith("-") or not use_effort or use_effort.startswith("-"):
+            return {"status": "error", "reason": "Invalid --model or --effort argument (must not start with '-')"}, 1
     else:
         use_model = (model or profile["agyDefaultModel"]).strip()
         use_effort = (effort or "").strip()
         if not use_model or use_model.startswith("-") or use_effort.startswith("-"):
             return {"status": "error", "reason": "Invalid --model or --effort argument (must not start with '-')"}, 1
-        agy_bin = _resolve_cli_binary("HARNESS_AGY_BIN", "agy")
-        if not agy_bin:
-            return (
-                {
-                    "status": "agy_error",
-                    "kind": kind,
-                    "provider": "agy",
-                    "model": use_model,
-                    "reason": "agy CLI binary not found in PATH.",
-                },
-                1,
-            )
-        cmd = [
-            agy_bin,
-            "--model",
-            use_model,
-            "--mode",
-            "plan",
-            "--disable-slash-commands",
-            "--output-format",
-            "text",
-        ]
-        if use_effort:
-            cmd.extend(["--effort", use_effort])
-        cmd.append(f"--print={prompt_text}")
-        try:
-            res = subprocess.run(
-                cmd,
-                cwd=str(workspace),
-                env=clean_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-            )
-        except subprocess.TimeoutExpired:
-            return (
-                {
-                    "status": "agy_error",
-                    "kind": kind,
-                    "provider": "agy",
-                    "model": use_model,
-                    "reason": f"agy -p timed out after {timeout_sec}s.",
-                },
-                1,
-            )
-        except OSError as exc:
-            return (
-                {
-                    "status": "agy_error",
-                    "kind": kind,
-                    "provider": "agy",
-                    "model": use_model,
-                    "reason": f"Failed to execute agy CLI: {exc}",
-                },
-                1,
-            )
 
-        if res.returncode != 0 or not (res.stdout or "").strip():
-            return (
-                {
-                    "status": "agy_error",
-                    "kind": kind,
-                    "provider": "agy",
-                    "model": use_model,
-                    "exitCode": res.returncode,
-                    "reason": _summarize_cli_failure(res.returncode, res.stderr, res.stdout),
-                },
-                1,
-            )
-        provider_label = "agy-cli"
-        report_text = res.stdout.strip()
+    if kind == "pre-pr":
+        return _run_pre_pr_external_review(
+            workspace=workspace,
+            provider=provider,
+            use_model=use_model,
+            use_effort=use_effort,
+            targets=targets,
+            auto_stamp=auto_stamp,
+            plan=plan,
+            allowed_files=allowed_files,
+            reset_rounds=reset_rounds,
+            timeout_sec=timeout_sec,
+        )
+
+    pre_sha = compute_code_tree_sha(workspace)
+    prompt_text = _build_external_review_prompt(workspace, kind, targets=targets)
+
+    ok_cli, provider_label, report_text, err_payload, cli_rc = _invoke_external_review_cli(
+        workspace=workspace,
+        kind=kind,
+        provider=provider,
+        use_model=use_model,
+        use_effort=use_effort,
+        prompt_text=prompt_text,
+        profile=profile,
+        timeout_sec=timeout_sec,
+    )
+    if not ok_cli:
+        assert err_payload is not None
+        return err_payload, cli_rc
 
     state_dir = get_state_dir(workspace)
     with locked_state_file(state_dir, f"{kind}-review"):
@@ -11859,13 +11934,6 @@ def run_doctor_checks(
         add_check("install_mode", "workspace", "INFO", ".harness-ignore active (harness disabled for this workspace)")
     elif (workspace / ".agents" / "plugins").is_dir() or (workspace / ".agents" / "plugins.json").is_file():
         add_check("install_mode", "workspace", "OK", "Project-level plugin installed")
-        add_check(
-            "swarm_install_advisory",
-            "workspace",
-            "INFO",
-            "Project-level plugin install detected; Swarm share/branch workspaces need global install (~/.gemini/config/plugins/alps-agy-harness) or submodule init (--recurse-submodules) so worker copies inherit hooks",
-            "Fix: Install alps-agy-harness globally in ~/.gemini/config/plugins/alps-agy-harness or run git submodule update --init --recursive in Swarm share/branch copies",
-        )
     elif (cfg_dir / "plugins" / "alps-agy-harness").is_dir():
         add_check("install_mode", "workspace", "OK", "Global plugin active")
     else:
@@ -12290,7 +12358,6 @@ def build_session_start_payload(
         "  - Parent-aware Gemini 4 / Orchestrator subagent & workflow routing is enforced by pre-subagent-guard.sh (keeps Neon/Carbon/Opus audits on inherit; escalates Orchestrator/Hydrogen/Sonnet/frontier_low audits to frontier pro).",
         "  - Wrap high-output shell commands with scripts/run-quiet.sh.",
         "  - All documentation must conclude with a ## Teknik Terimler Sözlüğü or ## Technical Glossary section.",
-        "  - Swarm Worker Mode: When dispatched as a Swarm worker, stay strictly within your coordinator brief and branch (skip re-running jev_classify, Spec, Walkthrough, or gh pr create; report docs/parking-lot.md or docs/canon/* suggestions to @coordinator).",
     ]
 
     if is_deprecated_parent_model(parent_model):
@@ -12344,18 +12411,21 @@ def build_session_start_payload(
         )
 
     if isinstance(tree_state, dict) and tree_state.get("headOid") == live_head:
-        stale_stamps: list[str] = []
-        if tree_state.get("canonStampStatus") == "stale":
-            stale_stamps.append("canon-pass")
-        if tree_state.get("securityStampStatus") == "stale":
-            stale_stamps.append("security-pass")
-        if tree_state.get("tddStampStatus") == "stale" and requires_tdd_stamp(workspace)[0]:
-            stale_stamps.append("tdd-pass")
-        if tree_state.get("uiStampStatus") == "stale" and requires_ui_stamp(workspace)[0]:
-            stale_stamps.append("ui-pass")
-        if stale_stamps:
+        active_track = str(tree_state.get("track") or "")
+        if active_track != "quick_fix":
+            stale_stamps: list[str] = []
+            if tree_state.get("prReviewStampStatus") == "stale":
+                stale_stamps.append("pr-review-pass")
+            if tree_state.get("uiStampStatus") == "stale" and requires_ui_stamp(workspace)[0]:
+                stale_stamps.append("ui-pass")
+            if stale_stamps:
+                lines.append(
+                    f"[DAEMON STAMP NOTICE] Stale PR stamp(s) for current HEAD ({', '.join(stale_stamps)}). Re-run pre-pr-readiness audits before gh pr create."
+                )
+        if tree_state.get("prePrCircuitBreakerTripped"):
             lines.append(
-                f"[DAEMON STAMP NOTICE] Stale PR stamp(s) for current HEAD ({', '.join(stale_stamps)}). Re-run pre-pr-readiness audits before gh pr create."
+                "[PRE-PR CIRCUIT BREAKER] Pre-PR review circuit breaker is tripped (2 rounds or 3 consecutive errors reached). "
+                "Stop automatic loops, present remaining findings to the user, and await explicit approval before override or reset."
             )
         if tree_state.get("prAuditPending"):
             cur_conv = str(hook_input.get("conversationId") or "").strip()
@@ -12387,22 +12457,9 @@ def build_session_start_payload(
         except Exception:
             pass
 
-    if is_active_swarm_coordinator(workspace, hook_input):
+    if _has_explicit_swarm_slash_command(str(hook_input.get("lastUserInput") or "")):
         lines.append(
-            "[SWARM COORDINATOR MODE] Active Swarm Coordinator-Only guard is enabled: "
-            "delegate all file edits, builds/tests, git mutations, Walkthroughs, and PR gates to Swarm workers "
-            "(planner, implementer, verifier, integrator)."
-        )
-
-    q_state = get_swarm_quota_state(workspace)
-    if str(q_state.get("status") or "") in ("waiting", "resuming"):
-        q_members = ", ".join(str(m) for m in (q_state.get("pausedMembers") or []) if str(m).strip()) or "none"
-        lines.append(
-            f"[SWARM QUOTA WAIT ACTIVE] Window: {q_state.get('window') or 'unknown'}, "
-            f"resumeAt: {q_state.get('resumeAt') or 'unknown'}, pausedMembers: {q_members}. "
-            "Pure-Wait Quota Policy: do NOT kill workers or switch models unless the user asked; "
-            "check swarm(action='models') and either resume paused workers (stamp-gate.sh swarm-quota resume + @mention) "
-            "or re-arm schedule(DurationSeconds=...)."
+            f"[SWARM UNSUPPORTED] {SWARM_UNSUPPORTED_REASON} Standart Faz 2 (jev_classify) iş akışı üzerinden ilerleyin."
         )
 
     return {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(lines)}}]}
@@ -12436,8 +12493,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     """CLI entrypoint shared by fallback hook scripts and utilities."""
     import argparse
 
-    parser = argparse.ArgumentParser(description="Alps AGY Harness shared deterministic core CLI.")
-    sub = parser.add_subparsers(dest="subcommand", required=True)
+    parser = argparse.ArgumentParser(
+        description="Alps AGY Harness shared deterministic core CLI.",
+        allow_abbrev=False,
+    )
+    sub = parser.add_subparsers(
+        dest="subcommand",
+        required=True,
+        parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False),
+    )
 
     p_seg = sub.add_parser("parse-segments")
     p_seg.add_argument("--cmd", default="")
@@ -12496,7 +12560,32 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_rev.add_argument("--model", default="")
     p_rev.add_argument("--effort", default="")
     p_rev.add_argument("--target", action="append", default=[])
+    p_rev.add_argument("--plan", default="")
+    p_rev.add_argument("--allow-file", action="append", default=[], dest="allow_files")
+    p_rev.add_argument("--reset-rounds", action="store_true")
     p_rev.add_argument("--auto-stamp", action="store_true")
+
+    p_track = sub.add_parser("track-register")
+    p_track.add_argument("--workspace", default=".")
+    p_track.add_argument("--class", required=True, dest="track_class")
+    p_track.add_argument("--confidence", default=None)
+
+    p_pr_rev = sub.add_parser("pr-review-stamp")
+    p_pr_rev.add_argument("--workspace", default=".")
+    p_pr_rev.add_argument("--verdict", required=True)
+    p_pr_rev.add_argument("--critical", type=int, required=True)
+    p_pr_rev.add_argument("--important", type=int, required=True)
+    p_pr_rev.add_argument("--provider", required=True)
+    p_pr_rev.add_argument("--model", required=True)
+    p_pr_rev.add_argument("--effort", default="")
+    p_pr_rev.add_argument("--plan", default="")
+    p_pr_rev.add_argument("--allow-file", action="append", default=[], dest="allow_files")
+    p_pr_rev.add_argument("--round", type=int, default=1, dest="round_num")
+    p_pr_rev.add_argument("--circuit-breaker-override", action="store_true")
+    p_pr_rev.add_argument("--reason", default="", dest="override_reason")
+
+    p_pr_reset = sub.add_parser("pr-review-reset")
+    p_pr_reset.add_argument("--workspace", default=".")
 
     p_vpr = sub.add_parser("verify-pr-stamps")
     p_vpr.add_argument("--workspace", default=".")
@@ -12524,24 +12613,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_ios = sub.add_parser("parse-ios-crash")
     p_ios.add_argument("--diag-dir", required=True)
     p_ios.add_argument("--bundle-id", default="")
-
-    p_sw_coord = sub.add_parser("swarm-coordinator")
-    p_sw_coord.add_argument("--workspace", default=".")
-    p_sw_coord.add_argument("--action", required=True, choices=["on", "off", "status"])
-    p_sw_coord.add_argument("--conversation-id", default="")
-    p_sw_coord.add_argument("--title", default="")
-
-    p_sw_quota = sub.add_parser("swarm-quota")
-    p_sw_quota.add_argument("--workspace", default=".")
-    p_sw_quota.add_argument("--action", required=True, choices=["pause", "resume", "status", "clear", "attempt-resume"])
-    p_sw_quota.add_argument("--conversation-id", default="")
-    p_sw_quota.add_argument("--resume-at", default="")
-    p_sw_quota.add_argument("--wait-seconds", type=float, default=None)
-    p_sw_quota.add_argument("--buffer-seconds", type=int, default=DEFAULT_SWARM_QUOTA_BUFFER_SEC)
-    p_sw_quota.add_argument("--window", default="")
-    p_sw_quota.add_argument("--model", default="")
-    p_sw_quota.add_argument("--reason", default="")
-    p_sw_quota.add_argument("--member", action="append", default=[])
 
     args = parser.parse_args(argv)
 
@@ -12654,9 +12725,58 @@ def main(argv: Optional[list[str]] = None) -> int:
             effort=args.effort,
             targets=args.target or None,
             auto_stamp=args.auto_stamp,
+            plan=args.plan,
+            allowed_files=args.allow_files or None,
+            reset_rounds=args.reset_rounds,
         )
         print(json.dumps(res, ensure_ascii=False))
         return rc
+
+    if args.subcommand == "track-register":
+        conf_val: Optional[float] = None
+        if args.confidence is not None and str(args.confidence).strip() != "":
+            try:
+                conf_val = float(str(args.confidence).strip())
+            except ValueError:
+                print(
+                    f"Error: track --confidence must be a finite number in [0.0, 1.0] (got '{args.confidence}')",
+                    file=sys.stderr,
+                )
+                return 1
+        ok, err, rc = track_register(
+            Path(args.workspace),
+            track_class=args.track_class,
+            confidence=conf_val,
+        )
+        if not ok:
+            print(err, file=sys.stderr)
+            return rc
+        return 0
+
+    if args.subcommand == "pr-review-stamp":
+        ok, err, rc = pr_review_stamp_register(
+            Path(args.workspace),
+            verdict=args.verdict,
+            critical=args.critical,
+            important=args.important,
+            provider=args.provider,
+            model=args.model,
+            effort=args.effort,
+            plan=args.plan,
+            allowed_files=args.allow_files or None,
+            round_num=args.round_num,
+            circuit_breaker_override=args.circuit_breaker_override,
+            override_reason=args.override_reason,
+        )
+        if not ok:
+            print(err, file=sys.stderr)
+            return rc
+        return 0
+
+    if args.subcommand == "pr-review-reset":
+        reset_res = reset_pre_pr_rounds(Path(args.workspace))
+        print(json.dumps(reset_res, ensure_ascii=False))
+        return 0
 
     if args.subcommand == "verify-pr-stamps":
         ok, err = verify_pr_stamps(Path(args.workspace))
@@ -12705,65 +12825,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = parse_ios_crash_report(Path(args.diag_dir), bundle_id=args.bundle_id, allow_unmatched_fallback=True)
         for line in res.get("lines", []):
             print(line)
-        return 0
-
-    if args.subcommand == "swarm-coordinator":
-        ws = Path(args.workspace)
-        if args.action == "on":
-            res = register_swarm_coordinator(
-                ws,
-                conversation_id=args.conversation_id,
-                active=True,
-                title=args.title,
-                source="cli",
-            )
-            print(json.dumps(res, ensure_ascii=False))
-            return 0
-        if args.action == "off":
-            res = register_swarm_coordinator(
-                ws,
-                conversation_id=args.conversation_id,
-                active=False,
-                source="cli",
-                explicitly_disabled=True,
-            )
-            print(json.dumps(res, ensure_ascii=False))
-            return 0
-        res = get_swarm_coordinator_status(ws, conversation_id=args.conversation_id)
-        print(json.dumps(res, ensure_ascii=False))
-        return 0
-
-    if args.subcommand == "swarm-quota":
-        ws = Path(args.workspace)
-        if args.action == "pause":
-            try:
-                res = record_swarm_quota_pause(
-                    ws,
-                    conversation_id=args.conversation_id,
-                    model=args.model,
-                    reason=args.reason,
-                    resume_at=args.resume_at,
-                    wait_seconds=args.wait_seconds,
-                    buffer_seconds=args.buffer_seconds,
-                    window=args.window,
-                    paused_members=args.member or None,
-                    source="cli",
-                )
-            except ValueError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
-                return 1
-            print(json.dumps(res, ensure_ascii=False))
-            return 0
-        if args.action == "resume":
-            print(json.dumps(resume_swarm_quota_wait(ws), ensure_ascii=False))
-            return 0
-        if args.action == "clear":
-            print(json.dumps(clear_swarm_quota_wait(ws), ensure_ascii=False))
-            return 0
-        if args.action == "attempt-resume":
-            print(json.dumps(attempt_swarm_quota_resume(ws), ensure_ascii=False))
-            return 0
-        print(json.dumps(get_swarm_quota_state(ws), ensure_ascii=False))
         return 0
 
     return 1

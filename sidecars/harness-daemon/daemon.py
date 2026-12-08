@@ -182,7 +182,6 @@ class HarnessDaemonState:
         self._caches: dict[str, dict[str, Any]] = {}
         self._dirty_workspaces: set[str] = set()
         self._graphify_queue: dict[str, dict[str, Any]] = {}
-        self._quota_resume_inflight: set[str] = set()
         self._watcher_cycles: int = 0
 
         self.poll_interval_sec = max(0.05, float(os.environ.get("HARNESS_DAEMON_POLL_INTERVAL_SEC", "1.5")))
@@ -208,8 +207,7 @@ class HarnessDaemonState:
                 continue
             ws_path = Path(ws_str)
             last_seen = float(meta.get("lastSeenAt", 0))
-            has_quota_wait = ws_path.is_dir() and harness_core.has_active_swarm_quota_wait(ws_path)
-            if ((now - last_seen) > self.workspace_ttl_sec and not has_quota_wait) or not ws_path.is_dir() or harness_core.is_harness_ignored(ws_path):
+            if (now - last_seen) > self.workspace_ttl_sec or not ws_path.is_dir() or harness_core.is_harness_ignored(ws_path):
                 continue
             self._workspaces[ws_str] = {
                 "registeredAt": float(meta.get("registeredAt", last_seen or now)),
@@ -301,42 +299,6 @@ class HarnessDaemonState:
         """Return total completed ``watcher_loop`` iterations."""
         with self._lock:
             return self._watcher_cycles
-
-    def active_quota_wait_count(self) -> int:
-        """Return count of registered workspaces with an active Swarm quota wait."""
-        with self._lock:
-            ws_keys = list(self._workspaces.keys())
-        return sum(1 for k in ws_keys if harness_core.has_active_swarm_quota_wait(Path(k)))
-
-    def notify_swarm_quota_wait(self, ws_path: Path) -> dict[str, Any]:
-        """Mark workspace active for Swarm quota watchdog and wake the watcher loop."""
-        reg_ws, ignored = self.register_workspace(str(ws_path), warm_now=False)
-        if ignored or reg_ws is None:
-            return {}
-        self.mark_dirty(reg_ws)
-        return harness_core.get_swarm_quota_state(reg_ws)
-
-    def _run_swarm_quota_resume(self, ws_key: str) -> None:
-        """Invoke ``agy --conversation`` via ``harness_core.attempt_swarm_quota_resume`` in background."""
-        resumed = False
-        should_wake = True
-        try:
-            ensure_startup_path_enriched()
-            res = harness_core.attempt_swarm_quota_resume(Path(ws_key))
-            status = str(res.get("status") or "unknown")
-            resumed = status == "resumed"
-            should_wake = status != "resuming"
-            self.logger.log("INFO", f"Swarm quota resume probe for {ws_key}: status={status} attempt={res.get('attemptCount', 0)}")
-        except Exception as exc:
-            self.logger.log("WARN", f"Swarm quota resume error for {ws_key}: {exc}")
-        finally:
-            with self._lock:
-                self._quota_resume_inflight.discard(ws_key)
-                if resumed and ws_key in self._workspaces:
-                    self._workspaces[ws_key]["lastSeenAt"] = time.time()
-                    self._persist_registry_locked()
-            if should_wake:
-                self.wake_event.set()
 
     def get_caches(self, ws_path: Path, allow_disk_hydration: bool = True) -> dict[str, Any]:
         """Return shallow copy of in-memory caches for ``ws_path``, optionally hydrating missing keys."""
@@ -456,13 +418,14 @@ class HarnessDaemonState:
                     pass
 
         slug = harness_core.get_branch_slug(ws_path)
-        state_mtimes: dict[str, int] = {}
+        state_mtimes: dict[str, tuple[int, int]] = {}
         state_dir = ws_path / ".harness" / "state" / slug
-        for fn in ("canon-pass.json", "security-pass.json", "tdd-pass.json", "ui-pass.json", "pr-audit-pending.json"):
+        for fn in harness_core.PROTECTED_HARNESS_STATE_FILES:
             p = state_dir / fn
             if p.is_file():
                 try:
-                    state_mtimes[fn] = p.stat().st_mtime_ns
+                    st = p.stat()
+                    state_mtimes[fn] = (st.st_mtime_ns, st.st_ino)
                 except OSError:
                     pass
 
@@ -569,8 +532,14 @@ class HarnessDaemonState:
         # 1. Tree state & HEAD change detection
         tree_file_missing = not (cache_dir / "tree-state.json").is_file()
         prev_tree = cache_entry.get("treeState")
-        missing_sec_sha = not isinstance(prev_tree, dict) or not prev_tree.get("securityTreeSha")
-        if tree_file_missing or missing_sec_sha or sig["git"] != prev_sig.get("git") or sig["state"] != prev_sig.get("state"):
+        missing_tree_fields = (
+            not isinstance(prev_tree, dict)
+            or not prev_tree.get("securityTreeSha")
+            or "prReviewStampStatus" not in prev_tree
+            or "track" not in prev_tree
+            or "prePrCircuitBreakerTripped" not in prev_tree
+        )
+        if tree_file_missing or missing_tree_fields or sig["git"] != prev_sig.get("git") or sig["state"] != prev_sig.get("state"):
             new_tree = harness_core.compute_tree_and_stamp_state(ws_path, existing_cache=prev_tree)
             harness_core.atomic_write_json(cache_dir, "tree-state.json", new_tree)
             with self._lock:
@@ -713,9 +682,8 @@ class HarnessDaemonState:
                 for ws_key in list(self._workspaces.keys()):
                     ws_path = Path(ws_key)
                     meta = self._workspaces[ws_key]
-                    has_quota_wait = ws_path.is_dir() and harness_core.has_active_swarm_quota_wait(ws_path)
                     if (
-                        ((now - float(meta.get("lastSeenAt", 0))) > self.workspace_ttl_sec and not has_quota_wait)
+                        (now - float(meta.get("lastSeenAt", 0))) > self.workspace_ttl_sec
                         or not ws_path.is_dir()
                         or harness_core.is_harness_ignored(ws_path)
                     ):
@@ -736,46 +704,7 @@ class HarnessDaemonState:
                         job["running"] = True
                         due_graphify.append((ws_key, str(job.get("reason", "queued"))))
 
-                due_quota_resumes: list[str] = []
-                soonest_probe_delta: Optional[float] = None
-                stale_threshold = harness_core._stale_resuming_threshold_sec()
-                for ws_key in to_refresh:
-                    if ws_key in self._quota_resume_inflight:
-                        continue
-                    try:
-                        q_state = harness_core.get_swarm_quota_state(Path(ws_key))
-                        q_status = str(q_state.get("status") or "")
-                        if q_status == "waiting":
-                            next_probe = harness_core._safe_float(q_state.get("nextProbeEpoch"), 0.0)
-                            if next_probe <= now:
-                                self._quota_resume_inflight.add(ws_key)
-                                due_quota_resumes.append(ws_key)
-                            else:
-                                delta = next_probe - now
-                                if soonest_probe_delta is None or delta < soonest_probe_delta:
-                                    soonest_probe_delta = delta
-                        elif q_status == "resuming":
-                            started_ep = harness_core._safe_float(q_state.get("resumingStartedAtEpoch"), 0.0)
-                            if started_ep <= 0 or (now - started_ep) >= stale_threshold:
-                                self._quota_resume_inflight.add(ws_key)
-                                due_quota_resumes.append(ws_key)
-                            else:
-                                delta = max(0.05, stale_threshold - (now - started_ep))
-                                if soonest_probe_delta is None or delta < soonest_probe_delta:
-                                    soonest_probe_delta = delta
-                    except Exception as exc:
-                        self.logger.log("WARN", f"Malformed quota state for {ws_key}: {exc}")
-
                 dirty_snapshot = set(self._dirty_workspaces)
-
-            for ws_key in due_quota_resumes:
-                qt = threading.Thread(
-                    target=self._run_swarm_quota_resume,
-                    args=(ws_key,),
-                    name=f"quota-{os.path.basename(ws_key)}",
-                    daemon=True,
-                )
-                qt.start()
 
             for ws_key, reason in due_graphify:
                 t = threading.Thread(
@@ -798,12 +727,7 @@ class HarnessDaemonState:
 
             with self._lock:
                 self._watcher_cycles += 1
-            wait_timeout = (
-                self.poll_interval_sec
-                if soonest_probe_delta is None
-                else min(self.poll_interval_sec, max(0.05, soonest_probe_delta))
-            )
-            self.wake_event.wait(timeout=wait_timeout)
+            self.wake_event.wait(timeout=self.poll_interval_sec)
             self.wake_event.clear()
 
 
@@ -892,7 +816,6 @@ class DaemonRequestHandler(http.server.BaseHTTPRequestHandler):
                     "uptimeSec": round(time.time() - state.started_at, 2),
                     "activeWorkspaces": state.active_workspace_count(),
                     "queueDepth": state.queue_depth(),
-                    "quotaWaits": state.active_quota_wait_count(),
                     "watcherCycles": state.watcher_cycle_count(),
                 },
             )
@@ -1037,31 +960,8 @@ class DaemonRequestHandler(http.server.BaseHTTPRequestHandler):
             if ignored:
                 self._send_json(200, {})
                 return
-            resp = harness_core.evaluate_stop_gate(
-                ws_path,
-                body,
-                on_swarm_quota_wait=lambda wt: state.notify_swarm_quota_wait(wt),
-            )
+            resp = harness_core.evaluate_stop_gate(ws_path, body)
             self._send_json(200, resp)
-            return
-
-        if self.path == "/event/swarm-quota-wait":
-            ws_path, ignored = state.register_workspace(raw_ws, warm_now=False)
-            if ws_path is None:
-                self._send_json(400, {"error": "invalid_workspace"})
-                return
-            if ignored:
-                self._send_json(200, {"armed": False, "ignored": True})
-                return
-            q_state = state.notify_swarm_quota_wait(ws_path)
-            self._send_json(
-                202,
-                {
-                    "armed": str(q_state.get("status") or "") in ("waiting", "resuming"),
-                    "status": q_state.get("status") or "",
-                    "nextProbeEpoch": q_state.get("nextProbeEpoch"),
-                },
-            )
             return
 
         if self.path == "/event/graphify":

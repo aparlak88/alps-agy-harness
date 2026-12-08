@@ -83,9 +83,8 @@ test_code_tree_sha_ignores_walkthrough_and_parking_lot_but_changes_on_src_and_le
     return 1
   fi
 
-  # Stamp canon and security PASS
-  "$STAMP_GATE" canon --verdict PASS --plan "docs/plans/plan.md" --allow-file "src/app.ts" --workspace "$repo"
-  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+  # Stamp pr-review PASS
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --plan "docs/plans/plan.md" --allow-file "src/app.ts" --workspace "$repo"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
   # Commit walkthrough -> tree-sha stays identical and verify-pr-stamps stays valid
@@ -121,8 +120,7 @@ test_code_tree_sha_ignores_walkthrough_and_parking_lot_but_changes_on_src_and_le
   assert_contains "$err_out" "codeTreeSha" "Failure stderr should mention stale codeTreeSha"
 
   # Re-stamp, then modify docs/canon/lessons.md -> tree-sha changes and verify-pr-stamps fails
-  "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
-  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --workspace "$repo"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
   mkdir -p "$repo/docs/canon"
@@ -579,82 +577,92 @@ test_verify_pr_stamps_missing_and_fail_verdicts() {
   git -C "$repo" add main.ts
   git -C "$repo" commit -m "init" --quiet
 
-  # Missing both stamps -> fail
+  # Missing pr-review-pass.json -> fail
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must fail when stamps are missing" >&2
+    echo "verify-pr-stamps must fail when pr-review-pass.json is missing" >&2
     return 1
   fi
 
-  # Only canon PASS -> still missing security -> fail
+  # Legacy canon/security/tdd stamps alone must NOT satisfy verify-pr-stamps
   "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
-  if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must fail when security-pass.json is missing" >&2
-    return 1
-  fi
-
-  # Security FAIL -> fail
-  "$STAMP_GATE" security --verdict FAIL --critical 0 --important 1 --workspace "$repo"
-  if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must fail when security verdict is FAIL" >&2
-    return 1
-  fi
-
-  # Security PASS, Canon FAIL -> fail
   "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
-  "$STAMP_GATE" canon --verdict FAIL --workspace "$repo"
+  "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --workspace "$repo"
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must fail when canon verdict is FAIL" >&2
+    echo "verify-pr-stamps must fail when pr-review-pass.json is missing even if legacy stamps exist" >&2
     return 1
   fi
 
-  # Both PASS -> pass
-  "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
-  "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+  # pr-review FAIL -> fail
+  "$STAMP_GATE" pr-review --verdict FAIL --critical 0 --important 1 --provider claude-cli --model opus --workspace "$repo"
+  if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
+    echo "verify-pr-stamps must fail when pr-review-pass.json verdict is FAIL" >&2
+    return 1
+  fi
 
-  # TDD-C1: Forged security-pass.json variations MUST all be rejected by verify-pr-stamps
+  # Remove legacy stamps and stamp pr-review PASS -> pass
   local state_dir forged_err
   state_dir=$(harness_state_dir "$repo")
-  local valid_sec valid_code_sha
-  valid_sec=$(cat "$state_dir/security-pass.json")
-  valid_code_sha=$("$STAMP_GATE" tree-sha --workspace "$repo")
+  rm -f "$state_dir/canon-pass.json" "$state_dir/security-pass.json" "$state_dir/tdd-pass.json"
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
+  "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
-  # (a) PASS with criticalCount: 1
-  jq -c '.criticalCount = 1' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  # Forged pr-review-pass.json variations MUST all be rejected by verify-pr-stamps
+  local valid_pr
+  valid_pr=$(cat "$state_dir/pr-review-pass.json")
+
+  # (a) FAIL with 0/0 counts
+  jq -c '.verdict = "FAIL" | .criticalCount = 0 | .importantCount = 0' <<<"$valid_pr" > "$state_dir/pr-review-pass.json"
+  if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+    echo "verify-pr-stamps must reject FAIL 0/0 pr-review-pass.json" >&2; return 1
+  fi
+  assert_contains "$forged_err" "pr-review-pass.json verdict"
+
+  # (b) PASS with criticalCount: 1
+  jq -c '.criticalCount = 1' <<<"$valid_pr" > "$state_dir/pr-review-pass.json"
   if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
     echo "verify-pr-stamps must reject forged PASS with criticalCount=1" >&2; return 1
   fi
   assert_contains "$forged_err" "non-zero criticalCount or importantCount" "Expected count error for forged criticalCount=1"
 
-  # (b) PASS with boolean importantCount: true
-  jq -c '.importantCount = true' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  # (c) PASS with boolean importantCount: true
+  jq -c '.importantCount = true' <<<"$valid_pr" > "$state_dir/pr-review-pass.json"
   if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
     echo "verify-pr-stamps must reject forged PASS with boolean importantCount" >&2; return 1
   fi
   assert_contains "$forged_err" "non-zero criticalCount or importantCount" "Expected count error for boolean importantCount"
 
-  # (c) PASS with string criticalCount: "0"
-  jq -c '.criticalCount = "0"' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  # (d) PASS with string criticalCount: "0"
+  jq -c '.criticalCount = "0"' <<<"$valid_pr" > "$state_dir/pr-review-pass.json"
   if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
     echo "verify-pr-stamps must reject forged PASS with string criticalCount" >&2; return 1
   fi
   assert_contains "$forged_err" "non-zero criticalCount or importantCount" "Expected count error for string criticalCount"
 
-  # (d) Legacy stamp containing only codeTreeSha without securityTreeSha
-  jq -c --arg csha "$valid_code_sha" 'del(.securityTreeSha) | .codeTreeSha = $csha' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  # (e) Missing codeTreeSha
+  jq -c 'del(.codeTreeSha)' <<<"$valid_pr" > "$state_dir/pr-review-pass.json"
   if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
-    echo "verify-pr-stamps must reject legacy security-pass.json lacking securityTreeSha" >&2; return 1
+    echo "verify-pr-stamps must reject pr-review-pass.json lacking codeTreeSha" >&2; return 1
   fi
-  assert_contains "$forged_err" "security-pass.json securityTreeSha" "Expected securityTreeSha mismatch for legacy stamp"
+  assert_contains "$forged_err" "pr-review-pass.json codeTreeSha"
 
-  # (e) Wrong securityTreeSha even with matching codeTreeSha
-  jq -c --arg csha "$valid_code_sha" '.securityTreeSha = "0000000000000000000000000000000000000000" | .codeTreeSha = $csha' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  # (f) Wrong codeTreeSha
+  jq -c '.codeTreeSha = "0000000000000000000000000000000000000000"' <<<"$valid_pr" > "$state_dir/pr-review-pass.json"
   if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
-    echo "verify-pr-stamps must reject mismatched securityTreeSha" >&2; return 1
+    echo "verify-pr-stamps must reject mismatched codeTreeSha" >&2; return 1
   fi
-  assert_contains "$forged_err" "security-pass.json securityTreeSha" "Expected securityTreeSha mismatch error"
+  assert_contains "$forged_err" "pr-review-pass.json codeTreeSha"
 
-  # Restore valid stamp -> verify passes again
-  printf '%s\n' "$valid_sec" > "$state_dir/security-pass.json"
+  # (g) quick_fix track exempts missing/stale pr-review-pass.json in verify-pr-stamps, whereas small_change does not
+  "$STAMP_GATE" track --class small_change --workspace "$repo"
+  if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
+    echo "small_change track must still reject stale pr-review-pass.json" >&2; return 1
+  fi
+  "$STAMP_GATE" quick-fix --workspace "$repo"
+  "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+
+  # Restore valid stamp on non-quick_fix track -> verify passes again
+  "$STAMP_GATE" track --class small_change --workspace "$repo"
+  printf '%s\n' "$valid_pr" > "$state_dir/pr-review-pass.json"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 }
 
@@ -939,9 +947,7 @@ test_ui_stamp_web_detect_enforcement_and_native_p0_p1_validation() {
   echo "export class Order {}" > "$repo/src/Order.cs"
   git -C "$repo" add src/Order.cs
   git -C "$repo" commit -m "feat: backend order" --quiet
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Order.cs"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Order.cs"
 
   cat << 'EOF' > "$mock_bin"
 #!/usr/bin/env bash
@@ -957,9 +963,7 @@ EOF
   echo "<section class='hero'><h1>Hello</h1></section>" > "$repo/src/app/Hero.html"
   git -C "$repo" add src/app/Hero.html
   git -C "$repo" commit -m "feat: add Hero.html" --quiet
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Order.cs" --allow-file "src/app/Hero.html"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Order.cs" --allow-file "src/app/Hero.html"
 
   # Without Impeccable installed -> verify-pr-stamps passes without ui-pass.json
   HARNESS_CONFIG_DIR="$mock_cfg" env -u HARNESS_IMPECCABLE_BIN -u HARNESS_IMPECCABLE_SKILL_DIR \
@@ -1038,9 +1042,7 @@ EOF
   echo "<section class='hero'><h1>Updated</h1></section>" > "$repo/src/app/Hero.html"
   git -C "$repo" add src/app/Hero.html
   git -C "$repo" commit -m "feat: update Hero.html" --quiet
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Order.cs" --allow-file "src/app/Hero.html"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Order.cs" --allow-file "src/app/Hero.html"
 
   local stale_err
   if stale_err=$(HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" \
@@ -1049,6 +1051,12 @@ EOF
     return 1
   fi
   assert_contains "$stale_err" "ui-pass.json codeTreeSha"
+
+  # 6b. quick_fix track exempts missing/stale ui-pass.json even when Web UI changed and Impeccable is installed
+  "$STAMP_GATE" quick-fix --workspace "$repo"
+  HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" \
+    "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+  "$STAMP_GATE" track --class small_change --workspace "$repo"
 
   # 7. Native SwiftUI change with SKILL.md only (no web files) requires ui-pass.json and passes without binary detector
   local native_repo native_skill_dir
@@ -1063,9 +1071,7 @@ EOF
   echo "struct PaywallView {}" > "$native_repo/Sources/Features/PaywallView.swift"
   git -C "$native_repo" add Sources/Features/PaywallView.swift
   git -C "$native_repo" commit -m "feat: add PaywallView" --quiet
-  "$STAMP_GATE" canon --workspace "$native_repo" --verdict PASS --allow-file "Sources/Features/PaywallView.swift"
-  "$STAMP_GATE" security --workspace "$native_repo" --verdict PASS --critical 0 --important 0
-  "$STAMP_GATE" tdd --workspace "$native_repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$native_repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "Sources/Features/PaywallView.swift"
 
   if HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_SKILL_DIR="$native_skill_dir" \
       "$STAMP_GATE" verify-pr-stamps --workspace "$native_repo" >/dev/null 2>&1; then
@@ -1271,28 +1277,24 @@ EOF
   fi
   [ ! -f "$state_dir/tdd-pass.json" ] || { echo "Rejected tdd PASS must not write tdd-pass.json" >&2; return 1; }
 
-  # 7. verify-pr-stamps requires fresh tdd-pass.json on code changes; modifying code invalidates it
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Math.ts" --allow-file "tests/Math.test.ts"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
+  # 7. verify-pr-stamps requires fresh pr-review-pass.json (not tdd-pass.json); modifying code invalidates it
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must fail when tdd-pass.json is missing on code branch" >&2
+    echo "verify-pr-stamps must fail when pr-review-pass.json is missing on code branch" >&2
     return 1
   fi
 
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Math.ts" --allow-file "tests/Math.test.ts"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
   echo "export const double = (n: number) => n + n;" > "$repo/src/Math.ts"
   git -C "$repo" add src/Math.ts
   git -C "$repo" commit -m "refactor: double implementation" --quiet
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Math.ts" --allow-file "tests/Math.test.ts"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
-  local stale_tdd_err
-  if stale_tdd_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
-    echo "verify-pr-stamps must reject stale tdd-pass.json after code commit" >&2
+  local stale_pr_err
+  if stale_pr_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+    echo "verify-pr-stamps must reject stale pr-review-pass.json after code commit" >&2
     return 1
   fi
-  assert_contains "$stale_tdd_err" "tdd-pass.json codeTreeSha"
+  assert_contains "$stale_pr_err" "pr-review-pass.json codeTreeSha"
 
   # 8. C1 & I1: --auto-stamp refuses FAIL (even 0/0), PASS with critical/important gaps, boolean gaps, missing/malformed VERDICT_JSON, and mid-review commits
   for bad_output in \
@@ -1353,8 +1355,6 @@ EOF
     echo "review with leading '-' model must fail" >&2
     return 1
   fi
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Math.ts" --allow-file "tests/Math.test.ts"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
   "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --file "src/Math.ts" --file "tests/Math.test.ts"
   assert_json_field "$state_dir/tdd-pass.json" ".criticalGaps" "0"
   assert_json_field "$state_dir/tdd-pass.json" ".importantGaps" "0"
@@ -1363,25 +1363,26 @@ EOF
   assert_json_field "$state_dir/tdd-pass.json" ".auditedFiles[1]" "tests/Math.test.ts"
   assert_json_field "$state_dir/tdd-pass.json" ".codeTreeSha" "$("$STAMP_GATE" tree-sha --workspace "$repo")"
 
-  # 10. C2: verify-pr-stamps rejects FAIL 0/0, PASS with importantGaps=1, PASS with boolean gaps, and corrupt JSON (each unmasked)
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict FAIL --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet
+  # 10. C2: verify-pr-stamps rejects FAIL 0/0, PASS with importantCount=1, PASS with boolean criticalCount, and corrupt JSON in pr-review-pass.json
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict FAIL --critical 0 --important 0 --provider claude-cli --model opus
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must reject FAIL 0/0 tdd-pass.json" >&2
+    echo "verify-pr-stamps must reject FAIL 0/0 pr-review-pass.json" >&2
     return 1
   fi
-  jq -c '.verdict = "PASS" | .criticalGaps = 0 | .importantGaps = 1' "$state_dir/tdd-pass.json" > "$state_dir/tdd-pass.json.tmp" && mv "$state_dir/tdd-pass.json.tmp" "$state_dir/tdd-pass.json"
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus
+  jq -c '.verdict = "PASS" | .criticalCount = 0 | .importantCount = 1' "$state_dir/pr-review-pass.json" > "$state_dir/pr-review-pass.json.tmp" && mv "$state_dir/pr-review-pass.json.tmp" "$state_dir/pr-review-pass.json"
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must reject importantGaps=1 in tdd-pass.json" >&2
+    echo "verify-pr-stamps must reject importantCount=1 in pr-review-pass.json" >&2
     return 1
   fi
-  jq -c '.verdict = "PASS" | .criticalGaps = false | .importantGaps = 0' "$state_dir/tdd-pass.json" > "$state_dir/tdd-pass.json.tmp" && mv "$state_dir/tdd-pass.json.tmp" "$state_dir/tdd-pass.json"
+  jq -c '.verdict = "PASS" | .criticalCount = false | .importantCount = 0' "$state_dir/pr-review-pass.json" > "$state_dir/pr-review-pass.json.tmp" && mv "$state_dir/pr-review-pass.json.tmp" "$state_dir/pr-review-pass.json"
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must reject boolean criticalGaps in tdd-pass.json" >&2
+    echo "verify-pr-stamps must reject boolean criticalCount in pr-review-pass.json" >&2
     return 1
   fi
-  printf '{corrupt-json\n' > "$state_dir/tdd-pass.json"
+  printf '{corrupt-json\n' > "$state_dir/pr-review-pass.json"
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must reject corrupt tdd-pass.json" >&2
+    echo "verify-pr-stamps must reject corrupt pr-review-pass.json" >&2
     return 1
   fi
 
@@ -1470,7 +1471,7 @@ EOF
   assert_eq "1" "$(printf '%s\n' "$dot_chk" | jq '.files | length')" "Only .github/workflows/ci.yml should remain non-exempt"
   assert_json_field "$dot_chk" ".files[0]" ".github/workflows/ci.yml" "Dotfile prefix must be preserved intact"
 
-  local del_repo
+  local del_repo del_tdd_chk
   del_repo=$(make_temp_repo)
   mkdir -p "$del_repo/src"
   echo "export const x = 1;" > "$del_repo/src/Old.ts"
@@ -1479,689 +1480,47 @@ EOF
   git -C "$del_repo" checkout -b "feat/delete-only" --quiet
   git -C "$del_repo" rm -f src/Old.ts --quiet
   git -C "$del_repo" commit -m "refactor: delete Old.ts" --quiet
-  "$STAMP_GATE" canon --workspace "$del_repo" --verdict PASS --allow-file "src/Old.ts"
-  "$STAMP_GATE" security --workspace "$del_repo" --verdict PASS --critical 0 --important 0
+  del_tdd_chk=$(python3 -B -c 'import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; req, files = harness_core.requires_tdd_stamp(Path(sys.argv[2])); print(json.dumps({"req": req, "files": files}))' "$REPO_ROOT/scripts/lib" "$del_repo")
+  assert_json_field "$del_tdd_chk" ".req" "true" "Deletion-only code branch must still require TDD evaluation inside pre-pr review"
+  assert_json_field "$del_tdd_chk" ".files[0]" "src/Old.ts"
   if "$STAMP_GATE" verify-pr-stamps --workspace "$del_repo" >/dev/null 2>&1; then
-    echo "Deletion-only code branch must still require tdd-pass.json" >&2
+    echo "Deletion-only code branch must require pr-review-pass.json in verify-pr-stamps" >&2
     return 1
   fi
+  "$STAMP_GATE" pr-review --workspace "$del_repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --allow-file "src/Old.ts"
+  "$STAMP_GATE" verify-pr-stamps --workspace "$del_repo"
 }
 
-test_stamp_gate_swarm_coordinator_and_swarm_quota_cli() {
+test_stamp_gate_removed_swarm_cli_subcommands() {
   export HARNESS_DISABLE_DAEMON=1
-  local repo coord_file quota_file
+  local repo
   repo=$(make_temp_repo)
-  coord_file="$repo/.harness/state/swarm/swarm-coordinator.json"
-  quota_file="$repo/.harness/state/swarm/swarm-quota-wait.json"
 
-  # 1. swarm-coordinator on / status / off
-  local out_on out_st out_off
-  out_on=$("$STAMP_GATE" swarm-coordinator on --workspace "$repo" --conversation-id "conv-cli" --title "CLI Swarm")
-  assert_json_field "$out_on" ".active" "true"
-  assert_json_field "$out_on" ".title" "CLI Swarm"
-  [ -f "$coord_file" ] || { echo "Missing $coord_file" >&2; return 1; }
+  local rc_coord=0 out_coord=""
+  out_coord=$("$STAMP_GATE" swarm-coordinator status --workspace "$repo" 2>&1) || rc_coord=$?
+  assert_eq "1" "$rc_coord" "stamp-gate.sh swarm-coordinator status must exit 1"
+  assert_contains "$out_coord" "unknown subcommand"
 
-  out_st=$("$STAMP_GATE" swarm-coordinator status --workspace "$repo" --conversation-id "conv-cli")
-  assert_json_field "$out_st" ".active" "true"
-  assert_json_field "$out_st" ".conversationId" "conv-cli"
-  assert_json_field "$("$STAMP_GATE" swarm-coordinator --action status --workspace "$repo" --conversation-id "conv-cli")" ".active" "true"
-  assert_json_field "$("$STAMP_GATE" swarm-coordinator --action=status --workspace "$repo" --conversation-id "conv-cli")" ".active" "true"
+  local rc_quota=0 out_quota=""
+  out_quota=$("$STAMP_GATE" swarm-quota status --workspace "$repo" 2>&1) || rc_quota=$?
+  assert_eq "1" "$rc_quota" "stamp-gate.sh swarm-quota status must exit 1"
+  assert_contains "$out_quota" "unknown subcommand"
 
-  out_off=$("$STAMP_GATE" swarm-coordinator off --workspace "$repo" --conversation-id "conv-cli")
-  assert_json_field "$out_off" ".active" "false"
-  assert_json_field "$out_off" ".explicitlyDisabled" "true"
+  local help_out
+  help_out=$("$STAMP_GATE" --help 2>&1)
+  assert_not_contains "$help_out" "swarm-coordinator" "stamp-gate.sh usage must omit swarm-coordinator"
+  assert_not_contains "$help_out" "swarm-quota" "stamp-gate.sh usage must omit swarm-quota"
 
-  # 2. swarm-quota pause / status / resume / clear / window inference / non-inheritance
-  local out_pause out_qst out_res out_clr out_iso out_infer_5h out_infer_wk
-  out_pause=$("$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-cli" --wait-seconds 18000 --buffer-seconds 60 --window 5h --model "gemini-4-neon-high" --reason "5-hour rolling window exhausted" --member "worker-a" --member "worker-b")
-  assert_json_field "$out_pause" ".status" "waiting"
-  assert_json_field "$out_pause" ".window" "5h"
-  assert_json_field "$out_pause" ".recommendedScheduleSeconds" "18060"
-  assert_json_field "$out_pause" ".chunkedScheduleSeconds" "18060"
-  assert_json_field "$out_pause" '.pausedMembers | join(",")' "worker-a,worker-b"
-  [ -f "$quota_file" ] || { echo "Missing $quota_file" >&2; return 1; }
+  local rc_py_coord=0 rc_py_quota=0
+  python3 -B "$REPO_ROOT/scripts/lib/harness_core.py" swarm-coordinator --workspace "$repo" --action status >/dev/null 2>&1 || rc_py_coord=$?
+  [ "$rc_py_coord" -ne 0 ] || { echo "harness_core.py swarm-coordinator must exit non-zero" >&2; return 1; }
+  python3 -B "$REPO_ROOT/scripts/lib/harness_core.py" swarm-quota --workspace "$repo" --action status >/dev/null 2>&1 || rc_py_quota=$?
+  [ "$rc_py_quota" -ne 0 ] || { echo "harness_core.py swarm-quota must exit non-zero" >&2; return 1; }
 
-  out_qst=$("$STAMP_GATE" swarm-quota status --workspace "$repo")
-  assert_json_field "$out_qst" ".status" "waiting"
-  assert_json_field "$("$STAMP_GATE" swarm-quota --action status --workspace "$repo")" ".status" "waiting"
-  assert_json_field "$("$STAMP_GATE" swarm-quota --action=status --workspace "$repo")" ".status" "waiting"
-
-  # Minor: default buffer_seconds=60 when omitted + all --flag=value CLI forms
-  "$STAMP_GATE" swarm-quota clear --workspace="$repo" >/dev/null
-  local out_defbuf
-  out_defbuf=$("$STAMP_GATE" swarm-quota pause --workspace="$repo" --conversation-id="conv-eq" --wait-seconds=100 --window=5h --model="gemini-4-neon-high" --reason="eq-test" --member="m-eq")
-  assert_json_field "$out_defbuf" ".recommendedScheduleSeconds" "160" "Default buffer_seconds must be 60 when --buffer-seconds omitted"
-  assert_json_field "$out_defbuf" ".conversationId" "conv-eq"
-  assert_json_field "$out_defbuf" ".model" "gemini-4-neon-high"
-  assert_json_field "$out_defbuf" ".reason" "eq-test"
-  assert_json_field "$out_defbuf" '.pausedMembers | join(",")' "m-eq"
-  assert_json_field "$("$STAMP_GATE" swarm-coordinator on --workspace="$repo" --conversation-id="conv-eq" --title="Eq Title")" ".title" "Eq Title"
-  "$STAMP_GATE" swarm-coordinator off --workspace="$repo" --conversation-id="conv-eq" >/dev/null
-  "$STAMP_GATE" swarm-quota clear --workspace="$repo" >/dev/null
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-cli" --wait-seconds 18000 --buffer-seconds 60 --window 5h --model "gemini-4-neon-high" --reason "5-hour rolling window exhausted" --member "worker-a" --member "worker-b" >/dev/null
-
-  # Valid --resume-at + --buffer-seconds 60
-  out_iso=$("$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-cli" --resume-at "2030-05-01T10:00:00Z" --buffer-seconds 60 --window 5h)
-  assert_json_field "$out_iso" ".resumeAt" "2030-05-01T10:01:00Z"
-
-  # Window inference from --wait-seconds when --window omitted (<=6h -> 5h, >6h -> weekly)
-  out_infer_5h=$("$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-cli" --wait-seconds 3600 --buffer-seconds 0)
-  assert_json_field "$out_infer_5h" ".window" "5h"
-  out_infer_wk=$("$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-cli" --wait-seconds 25000 --buffer-seconds 0)
-  assert_json_field "$out_infer_wk" ".window" "weekly"
-  assert_json_field "$out_infer_wk" ".chunkedScheduleSeconds" "21600"
-
-  out_res=$("$STAMP_GATE" swarm-quota resume --workspace "$repo")
-  assert_json_field "$out_res" ".status" "resumed"
-
-  # New pause after resumed must NOT inherit old pausedMembers or old conversationId
-  local out_fresh
-  out_fresh=$("$STAMP_GATE" swarm-quota pause --workspace "$repo" --wait-seconds 10 --buffer-seconds 0 --member "worker-new")
-  assert_json_field "$out_fresh" ".conversationId" "" "Fresh pause after resumed must not inherit old conversationId"
-  assert_json_field "$out_fresh" '.pausedMembers | join(",")' "worker-new" "Fresh pause after resumed must not inherit old pausedMembers"
-
-  out_clr=$("$STAMP_GATE" swarm-quota clear --workspace "$repo")
-  assert_json_field "$out_clr" ".cleared" "true"
-  [ ! -f "$quota_file" ] || { echo "swarm-quota clear must remove $quota_file" >&2; return 1; }
-
-  # 3. Invalid CLI flags, conflicting --action, & missing actions fail closed without mutating state
-  "$STAMP_GATE" swarm-coordinator on --workspace "$repo" --conversation-id "conv-inv" --title "Keep Me" >/dev/null
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-inv" --wait-seconds 500 --buffer-seconds 0 --window 5h >/dev/null
-  local coord_snap quota_snap
-  coord_snap=$(cat "$coord_file")
-  quota_snap=$(cat "$quota_file")
-
-  local bad_args
-  for bad_args in \
-    "swarm-quota pause --resume-at not-a-timestamp" \
-    "swarm-quota pause --wait-seconds -5" \
-    "swarm-quota pause --window monthly" \
-    "swarm-quota pause --buffer-seconds abc" \
-    "swarm-quota" \
-    "swarm-quota pause --unknown-flag" \
-    "swarm-quota status --action clear" \
-    "swarm-quota status --action=clear" \
-    "swarm-coordinator" \
-    "swarm-coordinator bogus" \
-    "swarm-coordinator status --action off" \
-    "swarm-coordinator status --action=off"
-  do
-    # shellcheck disable=SC2086
-    if "$STAMP_GATE" --workspace "$repo" $bad_args >/dev/null 2>&1; then
-      echo "Expected failure for invalid CLI args: $bad_args" >&2
-      return 1
-    fi
-  done
-  assert_eq "$coord_snap" "$(cat "$coord_file")" "Invalid CLI args must not mutate swarm-coordinator.json"
-  assert_eq "$quota_snap" "$(cat "$quota_file")" "Invalid CLI args must not mutate swarm-quota-wait.json"
-  "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-
-  # 4. swarm-quota attempt-resume failure, security, false-positive, and mid-flight re-pause/clear coverage
-  local mock_dir mock_agy env_log
-  mock_dir=$(mktemp -d)
-  echo "$mock_dir" >> "$_HARNESS_TEMP_TRACKER"
-  mock_agy="$mock_dir/mock-agy"
-  env_log="$mock_dir/agy-env.log"
-
-  # (a) Empty conversationId & dash-prefixed conversationId (arg-injection guard + I3 backoff)
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local before_empty out_empty_cid out_empty_cid2 ep_empty first_empty_at
-  before_empty=$(date +%s)
-  out_empty_cid=$(HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="60" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_empty_cid" ".status" "waiting"
-  assert_contains "$(printf '%s' "$out_empty_cid" | jq -r '.lastAttemptError')" "conversationId"
-  ep_empty=$(printf '%s' "$out_empty_cid" | jq -r '.nextProbeEpoch | floor')
-  [ "$ep_empty" -ge $((before_empty + 55)) ] || { echo "Empty cid backoff nextProbeEpoch too small: $ep_empty vs $before_empty" >&2; return 1; }
-  [ -n "$(printf '%s' "$out_empty_cid" | jq -r '.resumeAt')" ] || { echo "Expected resumeAt on empty cid backoff" >&2; return 1; }
-  first_empty_at=$(printf '%s' "$out_empty_cid" | jq -r '.lastAttemptAt')
-  out_empty_cid2=$(HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="60" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_empty_cid2" ".status" "waiting"
-  assert_json_field "$out_empty_cid2" ".nextProbeEpoch" "$(printf '%s' "$out_empty_cid" | jq -r '.nextProbeEpoch')"
-  assert_json_field "$quota_file" ".lastAttemptAt" "$first_empty_at" "Immediate retry after invalid cid must respect backoff without mutating lastAttemptAt"
-
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "-evil-flag" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local before_dash out_dash_cid out_dash_cid2 ep_dash first_dash_at
-  before_dash=$(date +%s)
-  out_dash_cid=$(HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="60" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_dash_cid" ".status" "waiting"
-  assert_contains "$(printf '%s' "$out_dash_cid" | jq -r '.lastAttemptError')" "conversationId"
-  ep_dash=$(printf '%s' "$out_dash_cid" | jq -r '.nextProbeEpoch | floor')
-  [ "$ep_dash" -ge $((before_dash + 55)) ] || { echo "Dash cid backoff nextProbeEpoch too small: $ep_dash vs $before_dash" >&2; return 1; }
-  [ -n "$(printf '%s' "$out_dash_cid" | jq -r '.resumeAt')" ] || { echo "Expected resumeAt on dash cid backoff" >&2; return 1; }
-  first_dash_at=$(printf '%s' "$out_dash_cid" | jq -r '.lastAttemptAt')
-  out_dash_cid2=$(HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="60" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_dash_cid2" ".status" "waiting"
-  assert_json_field "$out_dash_cid2" ".nextProbeEpoch" "$(printf '%s' "$out_dash_cid" | jq -r '.nextProbeEpoch')"
-  assert_json_field "$quota_file" ".lastAttemptAt" "$first_dash_at" "Immediate retry after dash cid must respect backoff without mutating lastAttemptAt"
-
-  # (b) Missing agy binary -> waiting + backoff nextProbeEpoch
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-r" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local before_no_bin out_no_bin ep_no_bin
-  before_no_bin=$(date +%s)
-  out_no_bin=$(PATH="/usr/bin:/bin" HARNESS_AGY_BIN="" HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="60" \
-    "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_no_bin" ".status" "waiting"
-  assert_contains "$(printf '%s' "$out_no_bin" | jq -r '.lastAttemptError')" "not found"
-  ep_no_bin=$(printf '%s' "$out_no_bin" | jq -r '.nextProbeEpoch | floor')
-  [ "$ep_no_bin" -ge $((before_no_bin + 55)) ] || { echo "Missing agy backoff nextProbeEpoch too small: $ep_no_bin vs $before_no_bin" >&2; return 1; }
-
-  # (c) Timeout -> waiting + backoff (~30s, NOT parsed as explicit reset)
-  "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-  cat << 'EOF' > "$mock_agy"
-#!/usr/bin/env bash
-sleep 2
-EOF
-  chmod +x "$mock_agy"
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-r" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local before_to out_to ep_to
-  before_to=$(date +%s)
-  out_to=$(HARNESS_AGY_BIN="$mock_agy" HARNESS_SWARM_RESUME_TIMEOUT_SEC="0.3" HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="30" \
-    "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_to" ".status" "waiting"
-  assert_contains "$(printf '%s' "$out_to" | jq -r '.lastAttemptError')" "timed out"
-  ep_to=$(printf '%s' "$out_to" | jq -r '.nextProbeEpoch | floor')
-  [ "$ep_to" -ge $((before_to + 25)) ] && [ "$ep_to" -le $((before_to + 45)) ] \
-    || { echo "Timeout backoff nextProbeEpoch expected ~30s (got $((ep_to - before_to))s)" >&2; return 1; }
-
-  # (d) exit 0 with quota error in stderr -> MUST fail & backoff; exit 1 with secrets -> redacted
-  cat << 'EOF' > "$mock_agy"
-#!/usr/bin/env bash
-echo "429 RESOURCE_EXHAUSTED: quota exceeded" >&2
-exit 0
-EOF
-  chmod +x "$mock_agy"
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-r" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local out_e0_q
-  out_e0_q=$(HARNESS_AGY_BIN="$mock_agy" HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="30" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_e0_q" ".status" "waiting"
-
-  cat << 'EOF' > "$mock_agy"
-#!/usr/bin/env bash
-echo "Internal error sk-secretkey999 ghp_secretTok123456789 AIzaSyDummyKey123456789 Bearer tok_abc1234567890 Bearer abc+/=12345678" >&2
-exit 1
-EOF
-  chmod +x "$mock_agy"
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-r" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local out_e1_nq redacted_err
-  out_e1_nq=$(HARNESS_AGY_BIN="$mock_agy" HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="30" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_e1_nq" ".status" "waiting"
-  redacted_err=$(printf '%s' "$out_e1_nq" | jq -r '.lastAttemptError')
-  assert_not_contains "$redacted_err" "sk-secretkey999" "Secret in lastAttemptError must be redacted"
-  assert_not_contains "$redacted_err" "ghp_secretTok123456789" "ghp_ token in lastAttemptError must be redacted"
-  assert_not_contains "$redacted_err" "AIzaSyDummyKey123456789" "AIza key in lastAttemptError must be redacted"
-  assert_not_contains "$redacted_err" "tok_abc1234567890" "Bearer token in lastAttemptError must be redacted"
-  assert_not_contains "$redacted_err" "abc+/=12345678" "Base64 Bearer token in lastAttemptError must be redacted"
-
-  # (e) Explicit reset in error + exponential backoff + env scrubbing + prose non-false-positive
-  cat << EOF > "$mock_agy"
-#!/usr/bin/env bash
-printf 'TYPESAFE=%s GITHUB=%s OPENAI=%s GH=%s CLAUDECODE=%s\n' "\${TYPESAFE_API_KEY:-}" "\${GITHUB_TOKEN:-}" "\${OPENAI_API_KEY:-}" "\${GH_TOKEN:-}" "\${CLAUDECODE:-}" > "$env_log"
-echo "The 5-hour usage limit has reset; all workers resumed."
-exit 0
-EOF
-  chmod +x "$mock_agy"
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-r" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local out_prose
-  out_prose=$(TYPESAFE_API_KEY="ts_live_12345678" GITHUB_TOKEN="ghp_1234567890abcdef" OPENAI_API_KEY="sk-openai123456" GH_TOKEN="ghp_testscrub12345" CLAUDECODE="1" \
-    HARNESS_AGY_BIN="$mock_agy" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_prose" ".status" "resumed" "Prose mentioning usage limit without error prefix must succeed"
-  assert_eq "TYPESAFE= GITHUB= OPENAI= GH= CLAUDECODE=" "$(cat "$env_log")" "All sensitive env vars must be scrubbed before invoking agy"
-
-  # (f) CRITICAL: Mid-flight re-pause by coordinator inside agy must NOT be overwritten to resumed on exit 0
-  cat << EOF > "$mock_agy"
-#!/usr/bin/env bash
-"$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-r" --resume-at "2031-01-01T00:00:00Z" --buffer-seconds 0 --window weekly >/dev/null
-echo "Re-paused until 2031-01-01T00:00:00Z"
-exit 0
-EOF
-  chmod +x "$mock_agy"
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-r" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local out_repause
-  out_repause=$(HARNESS_AGY_BIN="$mock_agy" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_repause" ".status" "waiting" "Mid-flight re-pause must stay waiting (not overwritten to resumed)"
-  assert_json_field "$out_repause" ".resumeAt" "2031-01-01T00:00:00Z"
-  assert_json_field "$quota_file" ".status" "waiting"
-
-  # (g) Mid-flight clear by agy keeps file cleared on exit 0
-  cat << EOF > "$mock_agy"
-#!/usr/bin/env bash
-"$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-exit 0
-EOF
-  chmod +x "$mock_agy"
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-r" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local out_mid_clr
-  out_mid_clr=$(HARNESS_AGY_BIN="$mock_agy" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_mid_clr" ".status" "cleared"
-  [ ! -f "$quota_file" ] || { echo "Mid-flight clear must keep swarm-quota-wait.json deleted" >&2; return 1; }
-
-  # (h) C2: Early attempt-resume before nextProbeEpoch does NOT invoke agy and stays waiting
-  local invoked_flag="$mock_dir/agy.invoked"
-  cat << EOF > "$mock_agy"
-#!/usr/bin/env bash
-touch "$invoked_flag"
-exit 0
-EOF
-  chmod +x "$mock_agy"
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-r" --wait-seconds 600 --buffer-seconds 0 >/dev/null
-  local out_early
-  out_early=$(HARNESS_AGY_BIN="$mock_agy" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_early" ".status" "waiting"
-  [ ! -f "$invoked_flag" ] || { echo "attempt-resume before nextProbeEpoch must not invoke agy" >&2; return 1; }
-
-  # (i) I5: Re-pausing during active wait preserves conversationId, model, pausedMembers, pausedAt, attemptCount
-  jq '.model = "gemini-4-neon-high" | .pausedMembers = ["worker-a"] | .attemptCount = 2 | .pausedAt = "2026-01-01T00:00:00Z"' \
-    "$quota_file" > "$quota_file.tmp" && mv "$quota_file.tmp" "$quota_file"
-  local out_active_repause
-  out_active_repause=$("$STAMP_GATE" swarm-quota pause --workspace "$repo" --wait-seconds 300 --buffer-seconds 0 --member "worker-b")
-  assert_json_field "$out_active_repause" ".conversationId" "conv-r" "Active-wait re-pause must keep conversationId"
-  assert_json_field "$out_active_repause" ".model" "gemini-4-neon-high" "Active-wait re-pause must keep model"
-  assert_json_field "$out_active_repause" '.pausedMembers | join(",")' "worker-a,worker-b" "Active-wait re-pause must merge pausedMembers"
-  assert_json_field "$out_active_repause" ".pausedAt" "2026-01-01T00:00:00Z" "Active-wait re-pause must keep pausedAt"
-  assert_json_field "$out_active_repause" ".attemptCount" "2" "Active-wait re-pause must keep attemptCount"
-
-  # (j) I6: Exit 0 with quota error on stdout must fail & stay waiting
-  cat << 'EOF' > "$mock_agy"
-#!/usr/bin/env bash
-echo "Error: 429 RESOURCE_EXHAUSTED quota exceeded"
-exit 0
-EOF
-  chmod +x "$mock_agy"
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-r" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local out_stdout_q
-  out_stdout_q=$(HARNESS_AGY_BIN="$mock_agy" HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="30" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_stdout_q" ".status" "waiting" "Stdout quota error on exit 0 must keep waiting"
-
-  # (k) C3: Explicit reset in stderr & capped exponential backoff computation (clear prior wait first)
-  "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-  cat << 'EOF' > "$mock_agy"
-#!/usr/bin/env bash
-echo "429 RESOURCE_EXHAUSTED: resets in 120s" >&2
-exit 1
-EOF
-  chmod +x "$mock_agy"
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-r" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local before_ep out_exp_rst next_ep_rst
-  before_ep=$(date +%s)
-  out_exp_rst=$(HARNESS_AGY_BIN="$mock_agy" HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="10" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_exp_rst" ".status" "waiting"
-  assert_json_field "$out_exp_rst" ".attemptCount" "1"
-  next_ep_rst=$(printf '%s' "$out_exp_rst" | jq -r '.nextProbeEpoch | floor')
-  [ "$next_ep_rst" -ge $((before_ep + 100)) ] || { echo "Expected explicit reset nextProbeEpoch >= $((before_ep + 100)), got $next_ep_rst" >&2; return 1; }
-
-  "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-  cat << 'EOF' > "$mock_agy"
-#!/usr/bin/env bash
-echo "503 Service overloaded" >&2
-exit 1
-EOF
-  chmod +x "$mock_agy"
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-r" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local b1 b2 b3 o1 o2 o3 d1 d2 d3
-  b1=$(date +%s)
-  o1=$(HARNESS_AGY_BIN="$mock_agy" HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="2" HARNESS_SWARM_QUOTA_MAX_BACKOFF_SEC="5" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  d1=$(printf '%s' "$o1" | jq -r --argjson b "$b1" '(.nextProbeEpoch - $b) | round')
-  [ "$d1" -ge 1 ] && [ "$d1" -le 4 ] || { echo "Backoff attempt 1 expected ~2s, got ${d1}s" >&2; return 1; }
-
-  jq '.nextProbeEpoch = 1' "$quota_file" > "$quota_file.tmp" && mv "$quota_file.tmp" "$quota_file"
-  b2=$(date +%s)
-  o2=$(HARNESS_AGY_BIN="$mock_agy" HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="2" HARNESS_SWARM_QUOTA_MAX_BACKOFF_SEC="5" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  d2=$(printf '%s' "$o2" | jq -r --argjson b "$b2" '(.nextProbeEpoch - $b) | round')
-  [ "$d2" -ge 3 ] && [ "$d2" -le 6 ] || { echo "Backoff attempt 2 expected ~4s, got ${d2}s" >&2; return 1; }
-
-  jq '.nextProbeEpoch = 1' "$quota_file" > "$quota_file.tmp" && mv "$quota_file.tmp" "$quota_file"
-  b3=$(date +%s)
-  o3=$(HARNESS_AGY_BIN="$mock_agy" HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="2" HARNESS_SWARM_QUOTA_MAX_BACKOFF_SEC="5" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  d3=$(printf '%s' "$o3" | jq -r --argjson b "$b3" '(.nextProbeEpoch - $b) | round')
-  [ "$d3" -ge 4 ] && [ "$d3" -le 7 ] || { echo "Backoff attempt 3 expected capped ~5s (not 8s), got ${d3}s" >&2; return 1; }
-
-  # (l) I7: Direct attempt-resume against fresh 'resuming' state must skip agy & preserve token
-  rm -f "$invoked_flag"
-  cat << EOF > "$mock_agy"
-#!/usr/bin/env bash
-touch "$invoked_flag"
-exit 0
-EOF
-  chmod +x "$mock_agy"
-  local now_fresh
-  now_fresh=$(date +%s)
-  jq --argjson n "$now_fresh" '.status = "resuming" | .resumingStartedAtEpoch = $n | .resumingToken = "fresh-tok"' \
-    "$quota_file" > "$quota_file.tmp" && mv "$quota_file.tmp" "$quota_file"
-  local out_fresh_res
-  out_fresh_res=$(HARNESS_AGY_BIN="$mock_agy" HARNESS_SWARM_STALE_RESUMING_SEC="60" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_fresh_res" ".status" "resuming"
-  assert_json_field "$out_fresh_res" ".resumingToken" "fresh-tok"
-  [ ! -f "$invoked_flag" ] || { echo "Fresh resuming state must skip duplicate agy invocation" >&2; return 1; }
-
-  # Zero resumingStartedAtEpoch is treated as stale and recovers cleanly
-  jq '.status = "resuming" | .resumingStartedAtEpoch = 0 | .resumingToken = "zero-tok"' \
-    "$quota_file" > "$quota_file.tmp" && mv "$quota_file.tmp" "$quota_file"
-  local out_zero_rec
-  out_zero_rec=$(HARNESS_AGY_BIN="$mock_agy" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_zero_rec" ".status" "resumed" "Zero resumingStartedAtEpoch must be recovered as stale"
-
-  # Token mismatch during agy flight must preserve overriding resuming state
-  cat << EOF > "$mock_agy"
-#!/usr/bin/env bash
-jq '.resumingToken = "other-worker-tok"' "$quota_file" > "$quota_file.tmp" && mv "$quota_file.tmp" "$quota_file"
-exit 0
-EOF
-  chmod +x "$mock_agy"
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-r" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  local out_tok_mis
-  out_tok_mis=$(HARNESS_AGY_BIN="$mock_agy" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_tok_mis" ".status" "resuming"
-  assert_json_field "$out_tok_mis" ".resumingToken" "other-worker-tok"
-
-  # (m) I9, I4 & Minor: Duration parsing, ISO offsets, window boundaries, and isolated quota error patterns
   PYTHONPATH="$REPO_ROOT/scripts/lib" python3 - << 'PYEOF'
 import harness_core
-now = 1700000000.0
-ep, ex = harness_core.parse_quota_reset_epoch("try again in 45m", now_epoch=now, buffer_sec=0)
-assert ex and ep == now + 2700.0, (ep, ex)
-ep, ex = harness_core.parse_quota_reset_epoch("retry after 90s", now_epoch=now, buffer_sec=0)
-assert ex and ep == now + 90.0, (ep, ex)
-ep, ex = harness_core.parse_quota_reset_epoch("2 saat 30 dakika sonra", now_epoch=now, buffer_sec=0)
-assert ex and ep == now + 9000.0, (ep, ex)
-ep, ex = harness_core.parse_quota_reset_epoch("1 gün 30 saniye", now_epoch=now, buffer_sec=0)
-assert ex and ep == now + 86430.0, (ep, ex)
-ep, ex = harness_core.parse_quota_reset_epoch("1h30m", now_epoch=now, buffer_sec=0)
-assert ex and ep == now + 5400.0, (ep, ex)
-ep, ex = harness_core.parse_quota_reset_epoch("3d4h", now_epoch=now, buffer_sec=0)
-assert ex and ep == now + 273600.0, (ep, ex)
-ep, ex = harness_core.parse_quota_reset_epoch("resets in 2 hours", now_epoch=now, buffer_sec=0)
-assert ex and ep == now + 7200.0, (ep, ex)
-ep, ex = harness_core.parse_quota_reset_epoch("resets in 15 minutes", now_epoch=now, buffer_sec=0)
-assert ex and ep == now + 900.0, (ep, ex)
-ep, ex = harness_core.parse_quota_reset_epoch("resets in 45 seconds", now_epoch=now, buffer_sec=0)
-assert ex and ep == now + 45.0, (ep, ex)
-ep, ex = harness_core.parse_quota_reset_epoch("3 hrs 20 mins 10 secs", now_epoch=now, buffer_sec=0)
-assert ex and ep == now + 12010.0, (ep, ex)
-ep, ex = harness_core.parse_quota_reset_epoch("timeout 10s, resets in 5 minutes", now_epoch=now, buffer_sec=0)
-assert ex and ep == now + 300.0, (ep, ex)
-ep, ex = harness_core.parse_quota_reset_epoch("agy --conversation timed out after 120.0s", now_epoch=now, buffer_sec=0)
-assert not ex, (ep, ex)
-ep, ex = harness_core.parse_quota_reset_epoch("5h quota exceeded", now_epoch=now, buffer_sec=0)
-assert not ex, (ep, ex)
-import time as _redos_time
-t0_redos = _redos_time.monotonic()
-harness_core.parse_quota_reset_epoch("1h  " * 40 + "quota", now_epoch=now, buffer_sec=0)
-redos_elapsed = _redos_time.monotonic() - t0_redos
-assert redos_elapsed < 0.2, f"parse_quota_reset_epoch ReDoS regression: took {redos_elapsed:.3f}s"
 assert harness_core.SECRET_REDACT_RE.search("sk_live_abcdefgh123456") is not None
 assert harness_core.SECRET_REDACT_RE.search("github_pat_abcdef123456") is not None
-assert harness_core._stale_resuming_threshold_sec(120.0) == 150.0
-
-ep_z, ex_z = harness_core.parse_quota_reset_epoch("2030-11-27T04:00:00Z", now_epoch=now, buffer_sec=0)
-ep_off, ex_off = harness_core.parse_quota_reset_epoch("2030-11-27T07:00:00+03:00", now_epoch=now, buffer_sec=0)
-ep_naive, ex_naive = harness_core.parse_quota_reset_epoch("2030-11-27T04:00:00", now_epoch=now, buffer_sec=0)
-assert ex_z and ex_off and ex_naive and abs(ep_z - ep_off) < 0.001 and abs(ep_z - ep_naive) < 0.001, (ep_z, ep_off, ep_naive)
-
-assert harness_core.classify_quota_window("", wait_seconds=21600) == "5h"
-assert harness_core.classify_quota_window("", wait_seconds=21601) == "weekly"
-assert harness_core.classify_quota_window("haftalık kota window") == "weekly"
-assert harness_core.classify_quota_window("resets in 7d") == "weekly"
-assert harness_core.classify_quota_window("5 saat limit window") == "5h"
-
-for pos in (
-    "out of quota",
-    "insufficient quota",
-    "rate limit hit",
-    "too many requests",
-    "capacity exhausted",
-    "usage limit reached",
-    "HTTP 429 returned",
-    "weekly quota exceeded",
-    "5-hour limit reached",
-):
-    assert harness_core.is_quota_exhausted_error(pos), f"Expected quota match for: {pos}"
-
-for neg in ("connection refused", "syntax error", "4290 items processed", "rate of change"):
-    assert not harness_core.is_quota_exhausted_error(neg), f"Unexpected quota match for: {neg}"
-PYEOF
-
-  # (n) I1: Conversation ID fallback from HARNESS_CONVERSATION_ID & ANTIGRAVITY_CONVERSATION_ID, and CLI override
-  HARNESS_CONVERSATION_ID="conv-env-h" "$STAMP_GATE" swarm-coordinator on --workspace "$repo" --title "Env H" >/dev/null
-  assert_json_field "$coord_file" '.coordinators["conv-env-h"].active' "true" "HARNESS_CONVERSATION_ID fallback must register coordinator"
-  ANTIGRAVITY_CONVERSATION_ID="conv-env-a" "$STAMP_GATE" swarm-coordinator on --workspace "$repo" --title "Env A" >/dev/null
-  assert_json_field "$coord_file" '.coordinators["conv-env-a"].active' "true" "ANTIGRAVITY_CONVERSATION_ID fallback must register coordinator"
-
-  "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-  ANTIGRAVITY_CONVERSATION_ID="conv-env-q" "$STAMP_GATE" swarm-quota pause --workspace "$repo" --wait-seconds 60 --buffer-seconds 0 >/dev/null
-  assert_json_field "$quota_file" ".conversationId" "conv-env-q" "ANTIGRAVITY_CONVERSATION_ID fallback must populate swarm-quota pause"
-
-  "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-  ANTIGRAVITY_CONVERSATION_ID="conv-env-q" "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-explicit" --wait-seconds 60 --buffer-seconds 0 >/dev/null
-  assert_json_field "$quota_file" ".conversationId" "conv-explicit" "Explicit --conversation-id must override env fallback"
-
-  # (o) Minor: Non-executable HARNESS_AGY_BIN triggers OSError branch safely
-  if _should_skip_nonexec_mode_for_root; then
-    :
-  else
-    local nonexec_bin="$mock_dir/not-exec-agy"
-    printf '#!/usr/bin/env bash\necho nope\n' > "$nonexec_bin"
-    chmod 0644 "$nonexec_bin"
-    "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-    "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-os" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-    local out_oserr
-    out_oserr=$(HARNESS_AGY_BIN="$nonexec_bin" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-    assert_json_field "$out_oserr" ".status" "waiting"
-    assert_contains "$(printf '%s' "$out_oserr" | jq -r '.lastAttemptError')" "Failed to execute agy CLI"
-  fi
-
-  # (l2) I4: Already-resumed state with past nextProbeEpoch must NOT re-launch agy
-  rm -f "$invoked_flag"
-  jq '.status = "resumed" | .nextProbeEpoch = 1' "$quota_file" > "$quota_file.tmp" && mv "$quota_file.tmp" "$quota_file"
-  local out_already_res
-  out_already_res=$(HARNESS_AGY_BIN="$mock_agy" "$STAMP_GATE" swarm-quota attempt-resume --workspace "$repo")
-  assert_json_field "$out_already_res" ".status" "resumed"
-  [ ! -f "$invoked_flag" ] || { echo "Already-resumed wait must not re-invoke agy even when nextProbeEpoch is in the past" >&2; return 1; }
-
-  # (p) I5/I8: Release-file barrier concurrency test for attempt_swarm_quota_resume and lock-overlap test for register_swarm_coordinator
-  local conc_count="$mock_dir/conc.count"
-  local conc_cwd_log="$mock_dir/conc.cwd"
-  local conc_started="$mock_dir/conc.started"
-  local conc_release="$mock_dir/conc.release"
-  cat << EOF > "$mock_agy"
-#!/usr/bin/env bash
-echo "\$(pwd -P) | \$*" >> "$conc_cwd_log"
-echo x >> "$conc_count"
-touch "$conc_started"
-tries=0
-while [ ! -f "$conc_release" ] && [ "\$tries" -lt 200 ]; do
-  sleep 0.02
-  tries=\$((tries + 1))
-done
-exit 0
-EOF
-  chmod +x "$mock_agy"
-  "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-conc" --model "gemini-4-neon-high" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-
-  HARNESS_AGY_BIN="$mock_agy" CONC_REPO="$repo" CONC_COUNT="$conc_count" CONC_CWD="$conc_cwd_log" \
-    CONC_STARTED="$conc_started" CONC_RELEASE="$conc_release" PYTHONPATH="$REPO_ROOT/scripts/lib" python3 - << 'PYEOF'
-import fcntl, os, threading, time
-from pathlib import Path
-import harness_core
-
-ws = Path(os.environ["CONC_REPO"])
-started_p = Path(os.environ["CONC_STARTED"])
-release_p = Path(os.environ["CONC_RELEASE"])
-
-# I7 / I3: Deterministic lock-exclusion proof using flock-entry + critical-section Events
-t1_in_lock = threading.Event()
-t1_release = threading.Event()
-t2_trying = threading.Event()
-t2_entered = threading.Event()
-orig_read = harness_core.read_json_file
-orig_flock = fcntl.flock
-t1_tid = None
-
-def gated_quota_flock(fd, op):
-    if t1_tid is not None and threading.get_ident() != t1_tid and (op & fcntl.LOCK_EX):
-        t2_trying.set()
-    return orig_flock(fd, op)
-
-def gated_quota_read(path: Path):
-    data = orig_read(path)
-    if path.name == "swarm-quota-wait.json":
-        cur_tid = threading.get_ident()
-        if t1_tid is not None and cur_tid == t1_tid and not t1_in_lock.is_set():
-            t1_in_lock.set()
-            assert t1_release.wait(timeout=5), "Timed out releasing quota lock gate"
-        elif t1_tid is not None and cur_tid != t1_tid:
-            t2_entered.set()
-    return data
-
-res_lock_gate = []
-def lock_holder_resume():
-    global t1_tid
-    t1_tid = threading.get_ident()
-    res_lock_gate.append(harness_core.attempt_swarm_quota_resume(ws))
-
-release_p.write_text("go")
-fcntl.flock = gated_quota_flock
-harness_core.read_json_file = gated_quota_read
-try:
-    th1 = threading.Thread(target=lock_holder_resume)
-    th1.start()
-    assert t1_in_lock.wait(timeout=5), "Thread 1 did not enter quota lock critical section"
-    th2 = threading.Thread(target=lambda: res_lock_gate.append(harness_core.attempt_swarm_quota_resume(ws)))
-    th2.start()
-    assert t2_trying.wait(timeout=5), "Thread 2 never reached fcntl.flock acquisition"
-    assert not t2_entered.wait(timeout=0.1), "Thread 2 entered quota read while Thread 1 held flock!"
-    t1_release.set()
-    th1.join(timeout=5)
-    th2.join(timeout=5)
-    assert not th1.is_alive() and not th2.is_alive()
-    assert t2_entered.is_set(), "Thread 2 did not enter quota read after lock release"
-finally:
-    harness_core.read_json_file = orig_read
-    fcntl.flock = orig_flock
-
-Path(os.environ["CONC_COUNT"]).write_text("")
-Path(os.environ["CONC_CWD"]).write_text("")
-started_p.unlink(missing_ok=True)
-release_p.unlink(missing_ok=True)
-harness_core.clear_swarm_quota_wait(ws)
-harness_core.record_swarm_quota_pause(ws, conversation_id="conv-conc", model="gemini-4-neon-high", wait_seconds=0, buffer_seconds=0)
-
-barrier = threading.Barrier(4)
-results = []
-res_lock = threading.Lock()
-def worker_resume():
-    barrier.wait(timeout=5)
-    out = harness_core.attempt_swarm_quota_resume(ws)
-    with res_lock:
-        results.append(out)
-
-threads = [threading.Thread(target=worker_resume) for _ in range(4)]
-for t in threads:
-    t.start()
-
-# Wait until winner is inside mock_agy AND all 3 peers have already returned ("resuming")
-deadline = time.monotonic() + 4.0
-while time.monotonic() < deadline:
-    with res_lock:
-        done_n = len(results)
-    if started_p.exists() and done_n >= 3:
-        break
-    time.sleep(0.01)
-
-assert started_p.exists(), "Winner thread never reached mock agy"
-with res_lock:
-    assert len(results) == 3 and all(r.get("status") == "resuming" for r in results), results
-
-release_p.write_text("go")
-for t in threads:
-    t.join(timeout=5)
-    assert not t.is_alive(), "Concurrent resume thread timed out"
-
-final_state = harness_core.get_swarm_quota_state(ws)
-assert final_state.get("status") == "resumed", final_state
-assert final_state.get("resumedAt"), final_state
-lines = Path(os.environ["CONC_COUNT"]).read_text().splitlines()
-assert len(lines) == 1, f"Expected exactly 1 concurrent agy launch, got {len(lines)}: {lines}"
-cwd_line = Path(os.environ["CONC_CWD"]).read_text()
-assert str(ws.resolve()) in cwd_line and "--conversation conv-conc" in cwd_line and "--print=[SWARM_QUOTA_AUTO_RESUME]" in cwd_line and "gemini-4-neon-high" in cwd_line, cwd_line
-
-# I7 / I3: Event-gated lock-exclusion test for register_swarm_coordinator with flock-entry barrier (plus 6-thread completion)
-c1_in = threading.Event()
-c1_rel = threading.Event()
-c2_trying = threading.Event()
-c2_in = threading.Event()
-c1_tid = None
-
-def gated_coord_flock(fd, op):
-    if c1_tid is not None and threading.get_ident() != c1_tid and (op & fcntl.LOCK_EX):
-        c2_trying.set()
-    return orig_flock(fd, op)
-
-def gated_coord_read(path: Path):
-    data = orig_read(path)
-    if path.name == "swarm-coordinator.json":
-        cur_tid = threading.get_ident()
-        if c1_tid is not None and cur_tid == c1_tid and not c1_in.is_set():
-            c1_in.set()
-            assert c1_rel.wait(timeout=5), "Timed out releasing coordinator lock gate"
-        elif c1_tid is not None and cur_tid != c1_tid:
-            c2_in.set()
-    return data
-
-def reg_holder():
-    global c1_tid
-    c1_tid = threading.get_ident()
-    harness_core.register_swarm_coordinator(ws, conversation_id="conv-conc-w", active=True, worker_name="w-gate")
-
-fcntl.flock = gated_coord_flock
-harness_core.read_json_file = gated_coord_read
-try:
-    ch1 = threading.Thread(target=reg_holder)
-    ch1.start()
-    assert c1_in.wait(timeout=5), "Coordinator Thread 1 did not enter flock critical section"
-    ch2 = threading.Thread(target=lambda: harness_core.register_swarm_coordinator(ws, conversation_id="conv-conc-w", active=True, worker_name="w-peer"))
-    ch2.start()
-    assert c2_trying.wait(timeout=5), "Coordinator Thread 2 never reached fcntl.flock acquisition"
-    assert not c2_in.wait(timeout=0.1), "Thread 2 entered coordinator read while Thread 1 held flock!"
-    c1_rel.set()
-    ch1.join(timeout=5)
-    ch2.join(timeout=5)
-    assert not ch1.is_alive() and not ch2.is_alive()
-    assert c2_in.is_set(), "Thread 2 did not enter coordinator read after lock release"
-finally:
-    harness_core.read_json_file = orig_read
-    fcntl.flock = orig_flock
-
-w_barrier = threading.Barrier(6)
-def worker_reg(idx: int):
-    w_barrier.wait(timeout=5)
-    harness_core.register_swarm_coordinator(ws, conversation_id="conv-conc-w", active=True, worker_name=f"w-{idx}")
-
-w_threads = [threading.Thread(target=worker_reg, args=(i,)) for i in range(6)]
-for t in w_threads:
-    t.start()
-for t in w_threads:
-    t.join(timeout=5)
-    assert not t.is_alive(), "Concurrent coordinator registration thread timed out"
-
-coord_status = harness_core.get_swarm_coordinator_status(ws, conversation_id="conv-conc-w")
-workers = set(coord_status.get("workers", []))
-assert {"w-gate", "w-peer", *(f"w-{i}" for i in range(6))}.issubset(workers), coord_status
-
-# Reason truncation (<= 500 chars), negative wait_seconds validation, and _safe_float non-finite guard
-assert harness_core._safe_float("nan", 7.5) == 7.5
-assert harness_core._safe_float("inf", 7.5) == 7.5
-assert harness_core._safe_float("-inf", 7.5) == 7.5
-import tempfile
-with tempfile.TemporaryDirectory() as tmp_q:
-    tmp_ws = Path(tmp_q)
-    rec = harness_core.record_swarm_quota_pause(tmp_ws, wait_seconds=10, buffer_seconds=0, reason="x" * 600)
-    assert len(rec["reason"]) <= 500, len(rec["reason"])
-    try:
-        harness_core.record_swarm_quota_pause(tmp_ws, wait_seconds=-1)
-        raise AssertionError("Expected ValueError for wait_seconds=-1")
-    except ValueError:
-        pass
 PYEOF
 }
 
@@ -2175,7 +1534,7 @@ test_security_tree_sha_ignores_tests_and_docs_but_invalidates_on_runtime_surface
   parent_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-secsha.XXXXXX")
   echo "$parent_dir" >> "$_HARNESS_TEMP_TRACKER"
   bare_remote="$parent_dir/remote.git"
-  git init --bare --quiet "$bare_remote"
+  git init --bare --quiet -b main "$bare_remote"
 
   repo=$(make_temp_repo)
   git -C "$repo" remote add origin "$bare_remote"
@@ -2219,9 +1578,8 @@ EOF
   git -C "$repo" add scripts sidecars rules agents hooks src
   git -C "$repo" commit -m "feat: add runtime surfaces" --quiet
 
-  "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
   "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
-  "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
 
   local state_dir sec_sha_initial code_sha_initial
   state_dir=$(harness_state_dir "$repo")
@@ -2229,6 +1587,7 @@ EOF
   code_sha_initial=$("$STAMP_GATE" tree-sha --workspace "$repo")
   assert_eq "$sec_sha_initial" "$(harness_security_tree_sha "$repo")" "CLI security-tree-sha must match common.sh helper"
   assert_json_field "$state_dir/security-pass.json" ".securityTreeSha" "$sec_sha_initial" "security-pass.json must bind securityTreeSha"
+  assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "true"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
   # 3. Modify/add ONLY excluded paths -> codeTreeSha changes, securityTreeSha stays identical!
@@ -2248,21 +1607,22 @@ EOF
     echo "tests/* and docs/superpowers/* edits MUST still alter codeTreeSha" >&2
     return 1
   fi
+  assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "true"
 
-  # Before re-stamping canon/tdd, verify-pr-stamps fails ONLY due to canon codeTreeSha
-  local stale_canon_err=""
-  if stale_canon_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
-    echo "verify-pr-stamps must fail when canon codeTreeSha is stale" >&2
+  # Before re-stamping pr-review, verify-pr-stamps fails due to pr-review-pass.json codeTreeSha
+  local stale_pr_err=""
+  if stale_pr_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+    echo "verify-pr-stamps must fail when pr-review-pass.json codeTreeSha is stale" >&2
     return 1
   fi
-  assert_contains "$stale_canon_err" "canon-pass.json codeTreeSha" "Expected stale canon-pass.json error after test/doc commit"
+  assert_contains "$stale_pr_err" "pr-review-pass.json codeTreeSha" "Expected stale pr-review-pass.json error after test/doc commit"
 
-  # Re-stamp ONLY canon & tdd (leaving security-pass.json untouched) -> verify-pr-stamps PASSES!
-  "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
-  "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
+  # Re-stamp ONLY pr-review (leaving security-pass.json untouched) -> verify-pr-stamps and security-scope both stay valid!
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+  assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "true"
 
-  # 4. Modifying runtime/enforcement files MUST invalidate securityTreeSha and block verify-pr-stamps
+  # 4. Modifying runtime/enforcement files MUST invalidate securityTreeSha (security-scope) and codeTreeSha (verify-pr-stamps)
   local surf
   for surf in "scripts/guard.sh" "sidecars/daemon.py" "rules/AGENTS.md" "agents/security-reviewer.md" "hooks/hooks.json"; do
     printf '# change\n' >> "$repo/$surf"
@@ -2272,15 +1632,16 @@ EOF
       echo "Changing runtime surface $surf must change securityTreeSha" >&2
       return 1
     fi
-    "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
-    "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
-    local sec_err=""
-    if sec_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
-      echo "verify-pr-stamps must fail when runtime surface $surf changed without re-stamping security" >&2
+    assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "false"
+    local pr_err=""
+    if pr_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+      echo "verify-pr-stamps must fail when runtime surface $surf changed without re-stamping pr-review" >&2
       return 1
     fi
-    assert_contains "$sec_err" "security-pass.json securityTreeSha" "Failure must report stale security-pass.json securityTreeSha after touching $surf"
+    assert_contains "$pr_err" "pr-review-pass.json codeTreeSha"
     "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+    "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
+    assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "true"
     "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
     sec_sha_initial=$("$STAMP_GATE" security-tree-sha --workspace "$repo")
   done
@@ -2309,13 +1670,14 @@ EOF
       echo "Near-miss path $nm_file MUST change securityTreeSha" >&2
       return 1
     fi
-    "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
-    "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
+    assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "false"
     if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-      echo "verify-pr-stamps must fail after modifying near-miss $nm_file without re-stamping security" >&2
+      echo "verify-pr-stamps must fail after modifying near-miss $nm_file without re-stamping pr-review" >&2
       return 1
     fi
     "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+    "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
+    assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "true"
     "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
     sec_sha_initial="$cur_sec_py"
   done
@@ -2349,7 +1711,7 @@ test_security_incremental_audit_scope_and_rebase_fallback() {
   echo "$parent_dir" >> "$_HARNESS_TEMP_TRACKER"
   bare_remote="$parent_dir/remote.git"
   clone_dir="$parent_dir/main-clone"
-  git init --bare --quiet "$bare_remote"
+  git init --bare --quiet -b main "$bare_remote"
 
   repo=$(make_temp_repo)
   git -C "$repo" remote add origin "$bare_remote"
@@ -2598,6 +1960,640 @@ EOF
   echo "o" > "$orphan_repo/o.txt"
   git -C "$orphan_repo" add o.txt && git -C "$orphan_repo" commit -m "orphan" --quiet
   assert_json_field "$("$STAMP_GATE" security-scope --workspace "$orphan_repo")" ".reason" "merge_base_unavailable"
+}
+
+test_track_and_quick_fix_stamp_registration() {
+  [ -x "$COMMON_SH" ] || { echo "common.sh missing or not executable" >&2; return 1; }
+  [ -x "$STAMP_GATE" ] || { echo "stamp-gate.sh missing or not executable" >&2; return 1; }
+  # shellcheck source=/dev/null
+  source "$COMMON_SH"
+
+  local unborn_repo
+  unborn_repo=$(make_temp_repo)
+  git -C "$unborn_repo" checkout -b "feat/unborn-qf" --quiet 2>/dev/null || git -C "$unborn_repo" symbolic-ref HEAD refs/heads/feat/unborn-qf
+  "$STAMP_GATE" quick-fix --confidence 0.91 --workspace "$unborn_repo"
+  local unborn_state
+  unborn_state=$(harness_state_dir "$unborn_repo")
+  assert_json_field "$unborn_state/track.json" ".track" "quick_fix"
+  assert_json_field "$unborn_state/track.json" ".recordedHeadOid" "UNBORN"
+  local unborn_track
+  unborn_track=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.get_branch_track(Path(sys.argv[2])))' "$REPO_ROOT/scripts/lib" "$unborn_repo")
+  assert_eq "quick_fix" "$unborn_track" "UNBORN recordedHeadOid must resolve valid track"
+
+  local repo
+  repo=$(make_temp_repo)
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" checkout -b "feat/track-test" --quiet
+
+  echo "v1" > "$repo/app.py"
+  git -C "$repo" add app.py
+  git -C "$repo" commit -m "feat: c1" --quiet
+  local c1_oid state_dir
+  c1_oid=$(git -C "$repo" rev-parse HEAD)
+  state_dir=$(harness_state_dir "$repo")
+
+  # 1. quick-fix shortcut with confidence
+  "$STAMP_GATE" quick-fix --confidence 0.95 --workspace "$repo"
+  [ -f "$state_dir/track.json" ] || { echo "Expected track.json after quick-fix" >&2; return 1; }
+  assert_json_field "$state_dir/track.json" ".track" "quick_fix"
+  assert_json_field "$state_dir/track.json" ".confidence" "0.95"
+  assert_json_field "$state_dir/track.json" ".branch" "feat/track-test"
+  assert_json_field "$state_dir/track.json" ".recordedHeadOid" "$c1_oid"
+
+  # Ancestor commit keeps track valid
+  echo "v2" > "$repo/app.py"
+  git -C "$repo" add app.py
+  git -C "$repo" commit -m "feat: c2" --quiet
+  local c2_oid track_val
+  c2_oid=$(git -C "$repo" rev-parse HEAD)
+  track_val=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.get_branch_track(Path(sys.argv[2])))' "$REPO_ROOT/scripts/lib" "$repo")
+  assert_eq "quick_fix" "$track_val" "Descendant commit must preserve ancestor track.json"
+
+  # 2. track --class small_change without confidence
+  "$STAMP_GATE" track --class small_change --workspace "$repo"
+  assert_json_field "$state_dir/track.json" ".track" "small_change"
+  assert_json_field "$state_dir/track.json" ".confidence" "null"
+  assert_json_field "$state_dir/track.json" ".recordedHeadOid" "$c2_oid"
+  track_val=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.get_branch_track(Path(sys.argv[2])))' "$REPO_ROOT/scripts/lib" "$repo")
+  assert_eq "small_change" "$track_val"
+
+  # 3. Invalid --class bogus and invalid confidence values must exit 1 and preserve valid track.json
+  local snap_track rc_bad=0
+  snap_track=$(cat "$state_dir/track.json")
+  "$STAMP_GATE" track --class bogus --workspace "$repo" >/dev/null 2>&1 || rc_bad=$?
+  assert_eq "1" "$rc_bad" "Invalid track --class bogus must exit 1"
+  rc_bad=0
+  "$STAMP_GATE" quick-fix --confidence 1.5 --workspace "$repo" >/dev/null 2>&1 || rc_bad=$?
+  assert_eq "1" "$rc_bad" "Out-of-range confidence > 1.0 must exit 1"
+  rc_bad=0
+  "$STAMP_GATE" quick-fix --confidence -0.1 --workspace "$repo" >/dev/null 2>&1 || rc_bad=$?
+  assert_eq "1" "$rc_bad" "Negative confidence must exit 1"
+  rc_bad=0
+  "$STAMP_GATE" quick-fix --confidence abc --workspace "$repo" >/dev/null 2>&1 || rc_bad=$?
+  assert_eq "1" "$rc_bad" "Non-numeric confidence must exit 1"
+  assert_eq "$snap_track" "$(cat "$state_dir/track.json")" "Failed track calls must preserve existing track.json"
+
+  # 4. Reused branch slug with non-ancestor recordedHeadOid must cause get_branch_track to ignore stale track.json
+  git -C "$repo" checkout main --quiet
+  git -C "$repo" branch -D "feat/track-test" --quiet
+  git -C "$repo" checkout -b "feat/track-test" --quiet
+  echo "fresh" > "$repo/fresh.py"
+  git -C "$repo" add fresh.py
+  git -C "$repo" commit -m "feat: fresh branch same name" --quiet
+  track_val=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(repr(harness_core.get_branch_track(Path(sys.argv[2]))))' "$REPO_ROOT/scripts/lib" "$repo")
+  assert_eq "''" "$track_val" "Non-ancestor recordedHeadOid on reused branch slug must be ignored"
+}
+
+test_pr_review_stamp_validation_and_override() {
+  [ -x "$COMMON_SH" ] || { echo "common.sh missing or not executable" >&2; return 1; }
+  [ -x "$STAMP_GATE" ] || { echo "stamp-gate.sh missing or not executable" >&2; return 1; }
+  # shellcheck source=/dev/null
+  source "$COMMON_SH"
+
+  # 1. UNBORN PASS must fail closed
+  local unborn_repo rc_unborn=0
+  unborn_repo=$(make_temp_repo)
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$unborn_repo" >/dev/null 2>&1 || rc_unborn=$?
+  assert_eq "1" "$rc_unborn" "pr-review PASS on UNBORN repo must exit 1"
+  [ ! -f "$(harness_state_dir "$unborn_repo")/pr-review-pass.json" ] || { echo "UNBORN PASS must not write pr-review-pass.json" >&2; return 1; }
+
+  local repo state_dir
+  repo=$(make_temp_repo)
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" checkout -b "feat/pr-stamp" --quiet
+
+  mkdir -p "$repo/src" "$repo/docs"
+  echo "def a(): return 1" > "$repo/src/a.py"
+  echo "# Plan" > "$repo/docs/p.md"
+  git -C "$repo" add src/a.py docs/p.md
+  git -C "$repo" commit -m "feat: add a" --quiet
+
+  state_dir=$(harness_state_dir "$repo")
+  local head_oid tree_sha
+  head_oid=$(git -C "$repo" rev-parse HEAD)
+  tree_sha=$("$STAMP_GATE" tree-sha --workspace "$repo")
+
+  # 2. Reject PASS with non-zero critical or important
+  local rc_imp=0 rc_crit=0
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 1 --provider claude-cli --model opus --workspace "$repo" >/dev/null 2>&1 || rc_imp=$?
+  assert_eq "1" "$rc_imp" "pr-review PASS with important=1 must fail closed"
+  "$STAMP_GATE" pr-review --verdict PASS --critical 1 --important 0 --provider claude-cli --model opus --workspace "$repo" >/dev/null 2>&1 || rc_crit=$?
+  assert_eq "1" "$rc_crit" "pr-review PASS with critical=1 must fail closed"
+  [ ! -f "$state_dir/pr-review-pass.json" ] || { echo "Rejected PASS must not write pr-review-pass.json" >&2; return 1; }
+
+  # 3. Reject manual PASS without --circuit-breaker-override and non-empty --reason
+  local rc_man=0
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider manual --model human --workspace "$repo" >/dev/null 2>&1 || rc_man=$?
+  assert_eq "1" "$rc_man" "manual PASS without --circuit-breaker-override must fail closed"
+  rc_man=0
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider manual --model human --circuit-breaker-override --workspace "$repo" >/dev/null 2>&1 || rc_man=$?
+  assert_eq "1" "$rc_man" "manual PASS without --reason must fail closed"
+  rc_man=0
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider manual --model human --reason "approved" --workspace "$repo" >/dev/null 2>&1 || rc_man=$?
+  assert_eq "1" "$rc_man" "manual PASS with --reason but without --circuit-breaker-override must fail closed"
+  [ ! -f "$state_dir/pr-review-pass.json" ] || { echo "Rejected manual PASS must not write pr-review-pass.json" >&2; return 1; }
+
+  # 4. Valid claude-cli PASS writes pr-review-pass.json bound to codeTreeSha
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --plan docs/p.md --allow-file ./src/a.py --workspace "$repo"
+  [ -f "$state_dir/pr-review-pass.json" ] || { echo "Expected pr-review-pass.json" >&2; return 1; }
+  assert_json_field "$state_dir/pr-review-pass.json" ".gate" "pr-review"
+  assert_json_field "$state_dir/pr-review-pass.json" ".verdict" "PASS"
+  assert_json_field "$state_dir/pr-review-pass.json" ".criticalCount" "0"
+  assert_json_field "$state_dir/pr-review-pass.json" ".importantCount" "0"
+  assert_json_field "$state_dir/pr-review-pass.json" ".provider" "claude-cli"
+  assert_json_field "$state_dir/pr-review-pass.json" ".model" "opus"
+  assert_json_field "$state_dir/pr-review-pass.json" ".effort" "high"
+  assert_json_field "$state_dir/pr-review-pass.json" ".branch" "feat/pr-stamp"
+  assert_json_field "$state_dir/pr-review-pass.json" ".headOid" "$head_oid"
+  assert_json_field "$state_dir/pr-review-pass.json" ".codeTreeSha" "$tree_sha"
+  assert_json_field "$state_dir/pr-review-pass.json" ".plan" "docs/p.md"
+  assert_json_field "$state_dir/pr-review-pass.json" ".allowedFiles[0]" "src/a.py"
+  assert_json_field "$state_dir/pr-review-pass.json" ".circuitBreakerOverride" "false"
+  assert_json_field "$state_dir/pr-review-pass.json" ".overrideReason" ""
+
+  # 5. Tripped breaker rejects PASS without --circuit-breaker-override even for claude-cli; manual PASS with --circuit-breaker-override --reason "approved" clears breaker
+  cat << 'EOF' > "$state_dir/pre-pr-review.json"
+{
+  "status": "circuit_breaker_tripped",
+  "kind": "pre-pr",
+  "completedRounds": 2,
+  "maxRounds": 2,
+  "consecutiveErrors": 3,
+  "circuitBreakerTripped": true,
+  "latestVerdict": "FAIL",
+  "plan": "docs/p.md",
+  "allowedFiles": ["src/a.py"],
+  "rounds": []
+}
+EOF
+  local rc_tripped_cli=0
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo" >/dev/null 2>&1 || rc_tripped_cli=$?
+  assert_eq "1" "$rc_tripped_cli" "Tripped circuit breaker must reject claude-cli PASS without --circuit-breaker-override"
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider manual --model human --plan docs/p.md --allow-file src/a.py --circuit-breaker-override --reason "approved" --workspace "$repo"
+  assert_json_field "$state_dir/pr-review-pass.json" ".provider" "manual"
+  assert_json_field "$state_dir/pr-review-pass.json" ".circuitBreakerOverride" "true"
+  assert_json_field "$state_dir/pr-review-pass.json" ".overrideReason" "approved"
+  assert_json_field "$state_dir/pr-review-pass.json" ".codeTreeSha" "$tree_sha"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".latestVerdict" "PASS"
+  assert_json_field "$state_dir/pre-pr-review.json" ".codeTreeSha" "$tree_sha"
+}
+
+test_unified_pre_pr_two_round_circuit_breaker_and_non_burning_errors() {
+  [ -x "$COMMON_SH" ] || { echo "common.sh missing or not executable" >&2; return 1; }
+  [ -x "$STAMP_GATE" ] || { echo "stamp-gate.sh missing or not executable" >&2; return 1; }
+  # shellcheck source=/dev/null
+  source "$COMMON_SH"
+
+  local repo mock_dir mock_claude mock_agy prompt_log cli_marker state_dir
+  repo=$(make_temp_repo)
+  mock_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-prepr-mocks.XXXXXX")
+  echo "$mock_dir" >> "$_HARNESS_TEMP_TRACKER"
+  mock_claude="$mock_dir/mock-claude"
+  mock_agy="$mock_dir/mock-agy"
+  prompt_log="$mock_dir/prompt.log"
+  cli_marker="$mock_dir/cli-invoked.marker"
+
+  cat <<'EOF' > "$repo/README.md"
+# Repo
+
+## Teknik Terimler Sözlüğü
+
+| Terim | Açıklama |
+| :--- | :--- |
+| **Test** | Deneme |
+EOF
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init main" --quiet
+  git -C "$repo" checkout -b "feat/pre-pr-engine" --quiet
+
+  mkdir -p "$repo/src" "$repo/tests" "$repo/docs"
+  echo "def calc(x): return x + 1" > "$repo/src/a.py"
+  echo "assert True" > "$repo/tests/test_a.py"
+  echo "# Plan" > "$repo/docs/p.md"
+  git -C "$repo" add src/a.py tests/test_a.py docs/p.md
+  git -C "$repo" commit -m "feat: initial implementation" --quiet
+  state_dir=$(harness_state_dir "$repo")
+
+  # 1. Non-burning errors: exit 42 (missing claude) -> malformed output (exit 1) -> 3rd consecutive error trips exit 43
+  local out_e1 rc_e1=0 out_e2 rc_e2=0 out_e3 rc_e3=0
+  set +e
+  out_e1=$(PATH="/usr/bin:/bin" HARNESS_CLAUDE_BIN="" "$STAMP_GATE" review --kind pre-pr --plan docs/p.md --allow-file src/a.py --workspace "$repo" 2>/dev/null)
+  rc_e1=$?
+  set -e
+  assert_eq "42" "$rc_e1" "1st claude_unavailable must exit 42 for 30s fallback"
+  assert_json_field "$out_e1" ".status" "claude_unavailable"
+  assert_json_field "$out_e1" ".fallbackChoices.agyClaudeModel" "claude-opus-5-5-high"
+  assert_json_field "$out_e1" ".fallbackChoices.agyDefaultModel" "gemini-4-carbon-high"
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "1"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+cat >/dev/null
+echo "Malformed review output without verdict line"
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  set +e
+  out_e2=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --plan docs/p.md --allow-file src/a.py --workspace "$repo" 2>/dev/null)
+  rc_e2=$?
+  set -e
+  assert_eq "1" "$rc_e2" "Malformed output without VERDICT_JSON must exit 1"
+  assert_json_field "$out_e2" ".status" "invalid_verdict_output"
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "2"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+
+  # 3rd consecutive error (e.g. agy_error or claude_unavailable) must trip circuit breaker (exit 43)
+  cat << EOF > "$mock_agy"
+#!/usr/bin/env bash
+echo "agy failed" >&2
+exit 1
+EOF
+  chmod +x "$mock_agy"
+  set +e
+  out_e3=$(HARNESS_AGY_BIN="$mock_agy" "$STAMP_GATE" review --kind pre-pr --provider agy --workspace "$repo" 2>/dev/null)
+  rc_e3=$?
+  set -e
+  assert_eq "43" "$rc_e3" "3rd consecutive error must trip circuit breaker with exit 43"
+  assert_json_field "$out_e3" ".status" "circuit_breaker_tripped"
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "3"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "true"
+
+  # Reset rounds via pr-review --reset-rounds
+  "$STAMP_GATE" pr-review --reset-rounds --workspace "$repo" >/dev/null
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+
+  # 2. Dirty working tree exits 1 without invoking CLI, does not auto-stamp, and does not increment completedRounds
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+touch "$cli_marker"
+cat >/dev/null
+echo 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"ok"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  echo "# dirty uncommitted change" >> "$repo/src/a.py"
+  rm -f "$cli_marker"
+  local out_dirty rc_dirty=0
+  set +e
+  out_dirty=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$repo" 2>/dev/null)
+  rc_dirty=$?
+  set -e
+  assert_eq "1" "$rc_dirty" "Dirty working tree must exit 1"
+  assert_json_field "$out_dirty" ".dirtyWorkingTree" "true"
+  assert_json_field "$out_dirty" ".stamped" "false"
+  [ ! -e "$cli_marker" ] || { echo "Dirty working tree must NOT invoke CLI" >&2; return 1; }
+  [ ! -f "$state_dir/pr-review-pass.json" ] || { echo "Dirty working tree must not write pr-review-pass.json" >&2; return 1; }
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "0"
+  git -C "$repo" checkout -- src/a.py
+
+  # 3. Clean Round 1 FAIL materializes pre-pr-diff.patch before running CLI, exits 0, writes pre-pr-review-round-1.md
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+touch "$cli_marker"
+[ -f "$state_dir/pre-pr-diff.patch" ] || { echo "pre-pr-diff.patch missing before CLI invocation" >&2; exit 9; }
+cat > "$prompt_log"
+echo "Round 1 detailed findings."
+echo 'VERDICT_JSON: {"verdict":"FAIL","criticalCount":0,"importantCount":2,"summary":"r1 issues"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  local sha_1 out_r1 rc_r1=0
+  sha_1=$(git -C "$repo" rev-parse HEAD)
+  out_r1=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --plan docs/p.md --allow-file src/a.py --auto-stamp --workspace "$repo") || rc_r1=$?
+  assert_eq "0" "$rc_r1" "Clean Round 1 FAIL must exit 0 (Round 2 still available)"
+  assert_json_field "$out_r1" ".status" "ok"
+  assert_json_field "$out_r1" ".round" "1"
+  assert_json_field "$out_r1" ".mode" "full"
+  assert_json_field "$out_r1" ".verdict" "FAIL"
+  assert_json_field "$out_r1" ".criticalCount" "0"
+  assert_json_field "$out_r1" ".importantCount" "2"
+  assert_json_field "$out_r1" ".stamped" "false"
+  [ -f "$state_dir/pre-pr-diff.patch" ] || { echo "Expected pre-pr-diff.patch" >&2; return 1; }
+  assert_contains "$(cat "$state_dir/pre-pr-diff.patch")" "src/a.py"
+  [ -f "$state_dir/pre-pr-review-round-1.md" ] || { echo "Expected pre-pr-review-round-1.md" >&2; return 1; }
+  assert_contains "$(cat "$prompt_log")" "pre-pr-diff.patch"
+  assert_contains "$(cat "$prompt_log")" "docs/p.md"
+  assert_contains "$(cat "$prompt_log")" "src/a.py"
+  assert_contains "$(cat "$prompt_log")" "REMEDIATION:"
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "1"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+  assert_json_field "$state_dir/pre-pr-review.json" ".latestVerdict" "FAIL"
+  assert_json_field "$state_dir/pre-pr-review.json" ".plan" "docs/p.md"
+  assert_json_field "$state_dir/pre-pr-review.json" ".allowedFiles[0]" "src/a.py"
+  assert_json_field "$state_dir/pre-pr-review.json" ".rounds[0].headOid" "$sha_1"
+  [ ! -f "$state_dir/pr-review-pass.json" ] || { echo "Round 1 FAIL must not stamp pr-review-pass.json" >&2; return 1; }
+
+  # 4. Re-running --kind pre-pr on exact same codeTreeSha exits 1 without invoking CLI and keeps completedRounds == 1
+  rm -f "$cli_marker"
+  local rc_same=0
+  set +e
+  HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$repo" >/dev/null 2>&1
+  rc_same=$?
+  set -e
+  assert_eq "1" "$rc_same" "Re-running pre-pr on unchanged codeTreeSha after Round 1 must exit 1"
+  [ ! -e "$cli_marker" ] || { echo "Unchanged codeTreeSha guard must not invoke CLI" >&2; return 1; }
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "1"
+
+  # 5. Commit fix (SHA_2) with --allow-file tests/new_test.py -> Round 2 Regression Mode -> union allowedFiles -> FAIL trips exit 43
+  echo "def calc(x): return x + 2" > "$repo/src/a.py"
+  echo "assert True" > "$repo/tests/new_test.py"
+  git -C "$repo" add src/a.py tests/new_test.py
+  git -C "$repo" commit -m "fix: batch fix for round 1" --quiet
+
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+touch "$cli_marker"
+[ -f "$state_dir/pre-pr-fix-diff.patch" ] || { echo "pre-pr-fix-diff.patch missing before Round 2 CLI" >&2; exit 9; }
+cat > "$prompt_log"
+echo "Round 2 regression check."
+echo 'VERDICT_JSON: {"verdict":"FAIL","criticalCount":0,"importantCount":1,"summary":"r2 remaining issue"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  local out_r2 rc_r2=0
+  set +e
+  out_r2=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --allow-file tests/new_test.py --auto-stamp --workspace "$repo" 2>/dev/null)
+  rc_r2=$?
+  set -e
+  assert_eq "43" "$rc_r2" "Round 2 FAIL must trip circuit breaker with exit 43"
+  assert_json_field "$out_r2" ".status" "circuit_breaker_tripped"
+  assert_json_field "$out_r2" ".round" "2"
+  assert_json_field "$out_r2" ".mode" "regression"
+  assert_json_field "$out_r2" ".circuitBreakerTripped" "true"
+  assert_json_field "$out_r2" ".completedRounds" "2"
+  [ -f "$state_dir/pre-pr-fix-diff.patch" ] || { echo "Expected pre-pr-fix-diff.patch" >&2; return 1; }
+  assert_contains "$(cat "$state_dir/pre-pr-fix-diff.patch")" "tests/new_test.py"
+  [ -f "$state_dir/pre-pr-review-round-2.md" ] || { echo "Expected pre-pr-review-round-2.md" >&2; return 1; }
+  assert_contains "$(cat "$prompt_log")" "pre-pr-review-round-1.md"
+  assert_contains "$(cat "$prompt_log")" "pre-pr-fix-diff.patch"
+  assert_json_field "$state_dir/pre-pr-review.json" ".plan" "docs/p.md"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "true"
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "2"
+  jq -e '.allowedFiles == ["src/a.py", "tests/new_test.py"]' "$state_dir/pre-pr-review.json" >/dev/null || {
+    echo "Expected unioned allowedFiles [src/a.py, tests/new_test.py], got: $(jq -c '.allowedFiles' "$state_dir/pre-pr-review.json")" >&2
+    return 1
+  }
+
+  # 6. Attempting Round 3 immediately exits 43 without invoking HARNESS_CLAUDE_BIN
+  rm -f "$cli_marker"
+  local out_r3 rc_r3=0
+  set +e
+  out_r3=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$repo" 2>/dev/null)
+  rc_r3=$?
+  set -e
+  assert_eq "43" "$rc_r3" "Round 3 attempt after tripped breaker must exit 43"
+  assert_json_field "$out_r3" ".status" "circuit_breaker_tripped"
+  [ ! -e "$cli_marker" ] || { echo "Tripped circuit breaker must NOT invoke HARNESS_CLAUDE_BIN" >&2; return 1; }
+
+  # 7. --reset-rounds + (a) Round 1 PASS -> new commit (SHA_3) starts fresh Round 1 cycle; (b) non-ancestor amend resets to fresh Round 1
+  "$STAMP_GATE" pr-review --reset-rounds --workspace "$repo" >/dev/null
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+cat > "$prompt_log"
+echo 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"clean"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  local out_pass1
+  out_pass1=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --plan docs/p.md --allow-file src/a.py --auto-stamp --workspace "$repo")
+  assert_json_field "$out_pass1" ".stamped" "true"
+  assert_json_field "$out_pass1" ".completedRounds" "1"
+  assert_json_field "$state_dir/pr-review-pass.json" ".codeTreeSha" "$("$STAMP_GATE" tree-sha --workspace "$repo")"
+
+  # 7(a) New commit (SHA_3) after PASS starts a fresh Round 1 cycle (FAIL returns 0 with round=1 mode=full, not Round 2 exit 43)
+  echo "def calc(x): return x + 3" > "$repo/src/a.py"
+  git -C "$repo" add src/a.py
+  git -C "$repo" commit -m "feat: sha3 post-pass commit" --quiet
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+cat > "$prompt_log"
+echo 'VERDICT_JSON: {"verdict":"FAIL","criticalCount":0,"importantCount":1,"summary":"fresh cycle r1 fail"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  local out_sha3 rc_sha3=0
+  out_sha3=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$repo") || rc_sha3=$?
+  assert_eq "0" "$rc_sha3" "Post-PASS new commit must start fresh Round 1 cycle (not Round 2)"
+  assert_json_field "$out_sha3" ".round" "1"
+  assert_json_field "$out_sha3" ".mode" "full"
+  assert_json_field "$out_sha3" ".completedRounds" "1"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+
+  # 7(b) git commit --amend on same mergeBaseOid does NOT reset breaker; it advances to Round 2 Regression Mode
+  echo "def calc(x): return x + 4" > "$repo/src/a.py"
+  git -C "$repo" add src/a.py
+  git -C "$repo" commit --amend -m "feat: amended sha3" --quiet
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+touch "$cli_marker"
+cat > "$prompt_log"
+echo 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"r2 pass after amend"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  local out_amend
+  out_amend=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$repo")
+  assert_json_field "$out_amend" ".round" "2"
+  assert_json_field "$out_amend" ".mode" "regression"
+  assert_json_field "$out_amend" ".completedRounds" "2"
+  assert_json_field "$out_amend" ".stamped" "true"
+  assert_json_field "$state_dir/pr-review-pass.json" ".codeTreeSha" "$("$STAMP_GATE" tree-sha --workspace "$repo")"
+
+  # Re-running review --kind pre-pr on identical codeTreeSha after Round 2 PASS returns cached PASS (exit 0), not exit 43
+  rm -f "$cli_marker"
+  local out_r2_cached rc_r2_cached=0
+  out_r2_cached=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$repo") || rc_r2_cached=$?
+  assert_eq "0" "$rc_r2_cached" "Re-run after Round 2 PASS on unchanged tree must exit 0 (not trip exit 43)"
+  assert_json_field "$out_r2_cached" ".cached" "true"
+  assert_json_field "$out_r2_cached" ".circuitBreakerTripped" "false"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+  [ ! -e "$cli_marker" ] || { echo "Cached Round 2 PASS must NOT invoke CLI" >&2; return 1; }
+
+  # 7(c) Genuine upstream rebase (mergeBaseOid changes) resets once (rebaseResets == 1) to Round 1 Full Mode
+  echo "def calc(x): return x + 5" > "$repo/src/a.py"
+  git -C "$repo" add src/a.py
+  git -C "$repo" commit -m "feat: sha5 before rebase" --quiet
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+cat > "$prompt_log"
+echo 'VERDICT_JSON: {"verdict":"FAIL","criticalCount":0,"importantCount":1,"summary":"r1 fail pre-rebase"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$repo" >/dev/null
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "1"
+
+  git -C "$repo" checkout main --quiet
+  echo "upstream" > "$repo/UPSTREAM.txt"
+  git -C "$repo" add UPSTREAM.txt
+  git -C "$repo" commit -m "chore: advance main" --quiet
+  git -C "$repo" checkout feat/pre-pr-engine --quiet
+  git -C "$repo" rebase main --quiet
+
+  local out_rebase1
+  out_rebase1=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$repo")
+  assert_json_field "$out_rebase1" ".round" "1"
+  assert_json_field "$out_rebase1" ".mode" "full"
+  assert_json_field "$state_dir/pre-pr-review.json" ".rebaseResets" "1"
+
+  # A second mergeBaseOid advance without passing does NOT reset again (rebaseResets capped at 1 -> advances to Round 2)
+  git -C "$repo" checkout main --quiet
+  echo "upstream2" > "$repo/UPSTREAM.txt"
+  git -C "$repo" add UPSTREAM.txt
+  git -C "$repo" commit -m "chore: advance main again" --quiet
+  git -C "$repo" checkout feat/pre-pr-engine --quiet
+  git -C "$repo" rebase main --quiet
+
+  local out_rebase2 rc_rebase2=0
+  set +e
+  out_rebase2=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$repo" 2>/dev/null)
+  rc_rebase2=$?
+  set -e
+  assert_eq "43" "$rc_rebase2" "Second rebase without PASS must advance to Round 2 and trip exit 43 on FAIL"
+  assert_json_field "$out_rebase2" ".round" "2"
+  assert_json_field "$out_rebase2" ".mode" "regression"
+
+  # 7(d) Diff materialization failure fails closed (exit 1, stamped=false) without invoking CLI
+  "$STAMP_GATE" pr-review --reset-rounds --workspace "$repo" >/dev/null
+  local fake_git_dir real_git out_bad_diff rc_bad_diff=0
+  fake_git_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-fake-git.XXXXXX")
+  echo "$fake_git_dir" >> "$_HARNESS_TEMP_TRACKER"
+  real_git=$(command -v git)
+  cat << EOF > "$fake_git_dir/git"
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [ "\$arg" = "--name-status" ]; then
+    exit 128
+  fi
+done
+exec "$real_git" "\$@"
+EOF
+  chmod +x "$fake_git_dir/git"
+  rm -f "$cli_marker"
+  set +e
+  out_bad_diff=$(PATH="$fake_git_dir:$PATH" HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$repo" 2>/dev/null)
+  rc_bad_diff=$?
+  set -e
+  assert_eq "1" "$rc_bad_diff" "Diff materialization failure must exit 1 fail-closed"
+  assert_json_field "$out_bad_diff" ".stamped" "false"
+  [ ! -e "$cli_marker" ] || { echo "Diff materialization failure must NOT invoke CLI" >&2; return 1; }
+
+  # 8. --reset-rounds flag on review --kind pre-pr + --provider agy fallback + docs-only N/A TDD + _extract_verdict_json normalization
+  cat << EOF > "$mock_agy"
+#!/usr/bin/env bash
+printf '%s\n' "\$*" > "$prompt_log"
+echo 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"agy fallback pass"}'
+exit 0
+EOF
+  chmod +x "$mock_agy"
+  local out_agy_prepr
+  out_agy_prepr=$(HARNESS_AGY_BIN="$mock_agy" "$STAMP_GATE" review --kind pre-pr --provider agy --reset-rounds --auto-stamp --workspace "$repo")
+  assert_json_field "$out_agy_prepr" ".status" "ok"
+  assert_json_field "$out_agy_prepr" ".provider" "agy-cli"
+  assert_json_field "$out_agy_prepr" ".model" "gemini-4-carbon-high"
+  assert_json_field "$out_agy_prepr" ".round" "1"
+  assert_json_field "$out_agy_prepr" ".stamped" "true"
+  assert_json_field "$state_dir/pr-review-pass.json" ".provider" "agy-cli"
+
+  # Docs-only branch uses N/A for TDD section in pre-pr prompt
+  local docs_repo docs_prompt_log
+  docs_repo=$(make_temp_repo)
+  docs_prompt_log="$mock_dir/docs-prompt.log"
+  echo "# Init" > "$docs_repo/README.md"
+  git -C "$docs_repo" add README.md
+  git -C "$docs_repo" commit -m "init" --quiet
+  git -C "$docs_repo" checkout -b "docs/readme-only" --quiet
+  printf '\nUpdate\n' >> "$docs_repo/README.md"
+  git -C "$docs_repo" add README.md
+  git -C "$docs_repo" commit -m "docs: update readme" --quiet
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+cat > "$docs_prompt_log"
+echo 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"docs ok"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  local out_docs
+  out_docs=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$docs_repo")
+  assert_json_field "$out_docs" ".stamped" "true"
+  assert_contains "$(cat "$docs_prompt_log")" "N/A"
+  assert_contains "$(cat "$docs_prompt_log")" "EXCLUDE Walkthrough"
+
+  # 9. Round 2 FAIL (exit 43) -> manual --circuit-breaker-override PASS -> new commit SHA_3 runs fresh Round 1 (not exit 43)
+  local ov_repo ov_state
+  ov_repo=$(make_temp_repo)
+  echo "# Repo" > "$ov_repo/README.md"
+  git -C "$ov_repo" add README.md
+  git -C "$ov_repo" commit -m "init" --quiet
+  git -C "$ov_repo" checkout -b "feat/override-cycle" --quiet
+  mkdir -p "$ov_repo/src"
+  echo "v = 1" > "$ov_repo/src/x.py"
+  git -C "$ov_repo" add src/x.py
+  git -C "$ov_repo" commit -m "feat: r1" --quiet
+  ov_state=$(harness_state_dir "$ov_repo")
+
+  cat << 'EOF' > "$mock_claude"
+#!/usr/bin/env bash
+cat >/dev/null
+echo 'VERDICT_JSON: {"verdict":"FAIL","criticalCount":0,"importantCount":1,"summary":"fail"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --plan docs/p.md --allow-file src/x.py --workspace "$ov_repo" >/dev/null
+  echo "v = 2" > "$ov_repo/src/x.py"
+  git -C "$ov_repo" add src/x.py
+  git -C "$ov_repo" commit -m "fix: r2" --quiet
+  local rc_ov_r2=0
+  set +e
+  HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$ov_repo" >/dev/null 2>&1
+  rc_ov_r2=$?
+  set -e
+  assert_eq "43" "$rc_ov_r2" "Round 2 FAIL before override must exit 43"
+
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider manual --model human --plan docs/p.md --allow-file src/x.py --circuit-breaker-override --reason "approved" --workspace "$ov_repo"
+  assert_json_field "$ov_state/pre-pr-review.json" ".circuitBreakerTripped" "false"
+  assert_json_field "$ov_state/pre-pr-review.json" ".latestVerdict" "PASS"
+
+  echo "v = 3" > "$ov_repo/src/x.py"
+  git -C "$ov_repo" add src/x.py
+  git -C "$ov_repo" commit -m "feat: sha3 after manual override" --quiet
+  local out_after_ov rc_after_ov=0
+  out_after_ov=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$ov_repo") || rc_after_ov=$?
+  assert_eq "0" "$rc_after_ov" "New commit after manual override PASS must start fresh Round 1 instead of exiting 43"
+  assert_json_field "$out_after_ov" ".round" "1"
+  assert_json_field "$out_after_ov" ".mode" "full"
+  assert_json_field "$out_after_ov" ".completedRounds" "1"
+  assert_json_field "$ov_state/pre-pr-review.json" ".circuitBreakerTripped" "false"
+
+  # _extract_verdict_json accepts criticalCount/importantCount and criticalGaps/importantGaps and normalizes both
+  python3 -B - "$REPO_ROOT/scripts/lib" << 'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import harness_core
+
+v1 = harness_core._extract_verdict_json('VERDICT_JSON: {"verdict":"FAIL","criticalCount":1,"importantCount":2,"summary":"c"}')
+assert v1 is not None and v1["criticalCount"] == 1 and v1["criticalGaps"] == 1 and v1["importantCount"] == 2 and v1["importantGaps"] == 2
+v2 = harness_core._extract_verdict_json('VERDICT_JSON: {"verdict":"FAIL","criticalGaps":0,"importantGaps":3,"summary":"g"}')
+assert v2 is not None and v2["criticalCount"] == 0 and v2["criticalGaps"] == 0 and v2["importantCount"] == 3 and v2["importantGaps"] == 3
+assert harness_core._extract_verdict_json('VERDICT_JSON: {"verdict":"PASS","criticalCount":1,"importantCount":0,"summary":"bad"}') is None
+PYEOF
 }
 
 run_tests "$@"
