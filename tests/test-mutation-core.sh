@@ -159,7 +159,7 @@ test_run_source_extensions_and_test_exclusions() {
 import sys
 sys.path.insert(0, sys.argv[1])
 import run
-for ok in ("src/calc.py", "pkg/calc.go", "src/lib.rs", "src/latest.ts", "src/contest.py", "src/inspec.ts", "app.rb"):
+for ok in ("src/calc.py", "pkg/calc.go", "src/lib.rs", "src/latest.ts", "src/contest.py", "src/inspec.ts", "app.rb", "src/mod.cjs"):
     assert run.is_source(ok), f"expected source: {ok}"
 for bad in (
     "src/test_calc.py", "src/calc_test.py", "pkg/calc_test.go", "tests/integration.rs",
@@ -505,10 +505,27 @@ test_profile_extensions_filter_and_non_ascii_and_llm_diff_error() {
   assert_eq 0 "$rc" "llm-report must be allowed when changed files do not match installed tool extensions"
   assert_json_field "$out" .status pass
 
-  # Non-ASCII filename + mixed .ts/.sh: only .ts is passed to tool
+  # Mixed .ts + .sh: must fail closed (never silently ignore deploy.sh)
   echo 'export const x = 1;' > "$r/src/ödeme.ts"
   git -C "$r" add "src/ödeme.ts" && git -C "$r" commit -qm "add utf8 ts"
   printf '{"profile":"ts-stryker","check":"true","run":"printf %%s {changed_files} > %s/args.txt && cp %s %s/rep.json","report":"rep.json"}\n' "$r" "$FIX/stryker.json" "$r" > "$r/.harness/mutation.json"
+  rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main --threshold 70)" || rc=$?
+  assert_eq 2 "$rc" "mixed-language branch without --llm-fallback must fail closed (exit 2)"
+  assert_json_field "$out" .status error
+  assert_json_field "$out" '.uncoveredFiles[0]' deploy.sh
+  rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main --threshold 70 --llm-fallback)" || rc=$?
+  assert_eq 0 "$rc" "mixed-language branch with --llm-fallback must return needs_llm"
+  assert_json_field "$out" .status needs_llm
+  assert_json_field "$out" '.uncoveredFiles[0]' deploy.sh
+  rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main --llm-report "$FIX/llm-report.json" --threshold 70)" || rc=$?
+  assert_eq 0 "$rc" "--llm-report must be allowed when mixed-language branch has uncovered files"
+  assert_json_field "$out" .status pass
+
+  # Pure .ts change with non-ASCII filename: runs TS tool on src/ödeme.ts and passes
+  git -C "$r" checkout main -- deploy.sh && git -C "$r" commit -qm "revert deploy.sh"
   rc=0
   out="$(python3 "$MUT/run.py" --workspace "$r" --base main --threshold 70)" || rc=$?
   assert_eq 0 "$rc"
@@ -516,12 +533,55 @@ test_profile_extensions_filter_and_non_ascii_and_llm_diff_error() {
   local args_txt; args_txt="$(cat "$r/args.txt")"
   assert_contains "$args_txt" "src/ödeme.ts" "non-ASCII path must survive core.quotePath=false"
   assert_not_contains "$args_txt" "deploy.sh" "non-matching .sh file must not be passed to TS tool"
+  [ ! -f "$r/rep.json" ] || { echo "tool report artifact must be cleaned up after parsing" >&2; return 1; }
 
   # --llm-report fails closed on git diff error
   rc=0
   out="$(python3 "$MUT/run.py" --workspace "$r" --base nonexistent-base --llm-report "$FIX/llm-report.json")" || rc=$?
   assert_eq 2 "$rc" "llm-report must fail closed on git diff error"
   assert_json_field "$out" .status error
+}
+
+test_changed_files_scoping_for_pit_and_mutmut() {
+  local py_run
+  py_run="$(jq -r '.run' "$MUT/profiles/python-mutmut.json")"
+  assert_contains "$py_run" "mutmut run && mutmut results" "python-mutmut must chain with &&"
+  assert_json_field "$MUT/profiles/python-mutmut.json" .filterReportToChanged true
+  assert_json_field "$MUT/profiles/kotlin-pit.json" .filterReportToChanged true
+  python3 - "$MUT" <<'P'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import parsers
+
+pit_xml = """<mutations>
+  <mutation status="KILLED"><sourceFile>Old.kt</sourceFile><lineNumber>1</lineNumber><mutator>p.M1</mutator></mutation>
+  <mutation status="KILLED"><sourceFile>Old.kt</sourceFile><lineNumber>2</lineNumber><mutator>p.M1</mutator></mutation>
+  <mutation status="KILLED"><sourceFile>New.kt</sourceFile><lineNumber>3</lineNumber><mutator>p.M1</mutator></mutation>
+  <mutation status="SURVIVED"><sourceFile>New.kt</sourceFile><lineNumber>4</lineNumber><mutator>p.M2</mutator></mutation>
+</mutations>"""
+rp = parsers.parse("pit", pit_xml, changed_files=["src/main/kotlin/New.kt"])
+assert rp["killed"] == 1 and len(rp["survived"]) == 1 and rp["score"] == 50, rp
+
+v3 = (
+    "pkg.old.x_a__mutmut_1: killed\n"
+    "pkg.old.x_a__mutmut_2: killed\n"
+    "pkg.calc.x_b__mutmut_1: killed\n"
+    "pkg.calc.x_b__mutmut_2: survived\n"
+)
+rm3 = parsers.parse("mutmut", v3, changed_files=["pkg/calc.py"])
+assert rm3["killed"] == 1 and len(rm3["survived"]) == 1 and rm3["score"] == 50, rm3
+
+v2 = "Killed\n----\npkg/old.py: 1, 2\npkg/calc.py: 3\nSurvived\n----\npkg/calc.py: 4\n"
+rm2 = parsers.parse("mutmut", v2, changed_files=["pkg/calc.py"])
+assert rm2["killed"] == 1 and len(rm2["survived"]) == 1 and rm2["score"] == 50, rm2
+
+mj = json.dumps({"mutants": [
+    {"file": "pkg/old.py", "line": 1, "status": "killed", "mutator": "M1"},
+    {"file": "pkg/calc.py", "line": 2, "status": "survived", "mutator": "M2"},
+]})
+rmj = parsers.parse("mutmut", mj, changed_files=["pkg/calc.py"])
+assert rmj["killed"] == 0 and len(rmj["survived"]) == 1 and rmj["score"] == 0, rmj
+P
 }
 
 run_tests

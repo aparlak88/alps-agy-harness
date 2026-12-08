@@ -446,16 +446,18 @@ def compute_tree_and_stamp_state(workspace: Path, existing_cache: Optional[dict[
         pr_review_data, code_sha, require_zero_findings=True, sha_field="codeTreeSha"
     )
     ui_status, ui_sha = _evaluate_ui_stamp_status(ui_data, code_sha)
-    mut_data = read_json_file(state_dir / "mutation.json")
+    mut_file = state_dir / MUTATION_STAMP_FILE
+    mut_data = read_json_file(mut_file)
     mut_sha = str(mut_data.get("codeTreeSha") or "") if isinstance(mut_data, dict) else ""
     if not isinstance(mut_data, dict):
         mut_status = "missing"
-    elif mut_data.get("status") not in ("pass", "skipped"):
-        mut_status = "fail"
-    elif mut_data.get("status") == "skipped" and not str(mut_data.get("reason") or "").strip():
-        mut_status = "fail"
     else:
-        mut_status = "fresh" if mut_sha and mut_sha == code_sha else "stale"
+        mut_ok, _ = _validate_mutation_stamp_data(mut_file, code_sha, "mutation")
+        if mut_ok:
+            mut_status = "fresh"
+        else:
+            sha_ok, _ = _validate_mutation_stamp_data(mut_file, mut_sha, "mutation") if mut_sha else (False, "")
+            mut_status = "stale" if sha_ok else "fail"
     active_track = get_branch_track(workspace, state_dir=state_dir) if state_dir.is_dir() else ""
     pre_pr_tripped = (
         pre_pr_data.get("circuitBreakerTripped") is True if isinstance(pre_pr_data, dict) else False

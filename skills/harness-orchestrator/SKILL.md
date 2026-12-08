@@ -156,3 +156,15 @@ Spec/Plan onayı öncesi ve PR öncesi birleşik denetimler birincil olarak yere
 - **1. Tur (`full`):** Canon, Clean Architecture, 7-Yüzey Güvenlik ve (kod değiştiyse) TDD davranışsal kapsamını tek geçişte denetler. `FAIL` dönerse tüm bulguları **tek toplu düzeltme (batch fix)** commit'inde giderin.
 - **2. Tur (`regression`):** Yalnızca 1. tur bulgularının kapanışını ve düzeltme farkındaki regresyonları denetler (`--allow-file` listeleri birleştirilir). Hâlâ `FAIL` dönerse (veya ardışık `>= 3` hata oluşursa) **`exit 43`** döner — otomatik döngüyü derhal durdurup bulguları kullanıcıya sunun.
 - Manuel `pr-review --verdict PASS`, `--reset-rounds`, `--circuit-breaker-override` ve korunmuş durum dosyası silme komutları `pre-command-guard.sh` üzerinde `force_ask` kullanıcı onayına bağlıdır.
+
+## Teknik Terimler Sözlüğü
+
+| Terim | Açıklama |
+|---|---|
+| **Harness / Orkestratör** | Görevleri sınıflandırma, planlama, TDD, doğrulama, mutasyon ve inceleme kapılarından sırayla geçiren kural ve otomasyon katmanı. |
+| **TDD (Test-Driven Development)** | Önce başarısız olan testi yazıp ardından testi geçecek en küçük kodu üretme disiplini. |
+| **Mutasyon Kapısı (Mutation Gate)** | Değişen kaynak dosyalarda yapay hata (mutant) enjekte ederek testlerin hata yakalama gücünü (varsayılan eşik `>= 70%`) ölçen kapı. |
+| **Pre-PR İnceleme** | PR açılmadan önce harici bir sağlayıcıya (Codex/Gemini/Claude CLI) diff gönderip yapısal bulgu (`Critical`/`Important`) toplayan ön inceleme kapısı. |
+| **Devre Kesici (Circuit Breaker)** | Ardışık başarısız inceleme/mutasyon turlarında veya hata tekrarlarında sonsuz döngüyü durduran (`exit 43`) güvenlik kilidi. |
+| **Damga (Stamp) / `codeTreeSha`** | Bir kapının geçildiğini kanıtlayan ve mevcut commit ağacının kod karmasına bağlanan `.harness/state/<dal>/` altındaki JSON dosyası. |
+| **Walkthrough** | Yapılan değişiklikleri, doğrulama çıktılarını ve kalan riskleri belgeleyen kapanış raporu. |

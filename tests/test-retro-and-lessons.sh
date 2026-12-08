@@ -73,6 +73,16 @@ EOF
 )"
   assert_eq "stale" "$out" "tree changed after stamp -> stale"
 
+  # tampered score < threshold must report fail, not fresh
+  stamp_mutation_pass "$r"
+  jq '.status = "pass" | .threshold = 80 | .score = 75' "$r/.harness/state/feat/mutation.json" > "$r/.harness/state/feat/mutation.json.new"
+  mv "$r/.harness/state/feat/mutation.json.new" "$r/.harness/state/feat/mutation.json"
+  out="$(hc_py "$r" <<'EOF'
+print(hc.compute_tree_and_stamp_state(ws)["mutationStampStatus"])
+EOF
+)"
+  assert_eq "fail" "$out" "score < threshold -> fail"
+
   # skipped stamp without reason must report fail, not fresh
   stamp_mutation_pass "$r"
   jq 'del(.reason)' "$r/.harness/state/feat/mutation.json" > "$r/.harness/state/feat/mutation.json.new"
@@ -137,7 +147,7 @@ test_retro_report_sections_and_numbers() {
     '{"gate":"pre-pr","verdict":"error","tool":"gemini","mode":"cli"}' \
     '{"gate":"pre-pr","verdict":"PASS","tool":"gemini","mode":"cli"}' \
     'not json at all'
-  local out; out="$("$STAMP_GATE" retro --workspace "$r" --out "$r/retro.md")"
+  local out; out="$("$STAMP_GATE" retro --workspace "$r" --out "$r/.harness/state/custom-retro.md")"
   assert_contains "$out" "# Harness Retro" "title"
   assert_contains "$out" "Gate FAIL oranları" "fail rates section"
   assert_contains "$out" "mutation" "mutation gate listed"
@@ -149,8 +159,8 @@ test_retro_report_sections_and_numbers() {
   assert_contains "$out" "pre-pr/error (gemini, cli)" "error class label"
   assert_contains "$out" "PROPOSED harness changes" "proposal section"
   assert_contains "$out" "uygulanmaz" "proposals are text only"
-  [ -f "$r/retro.md" ] || { echo "--out file not written" >&2; return 1; }
-  assert_contains "$(cat "$r/retro.md")" "# Harness Retro" "file content"
+  [ -f "$r/.harness/state/custom-retro.md" ] || { echo "--out file not written" >&2; return 1; }
+  assert_contains "$(cat "$r/.harness/state/custom-retro.md")" "# Harness Retro" "file content"
 }
 
 test_retro_last_n_limits_records() {
@@ -159,9 +169,9 @@ test_retro_last_n_limits_records() {
     '{"gate":"mutation","verdict":"fail"}' \
     '{"gate":"mutation","verdict":"pass"}' \
     '{"gate":"mutation","verdict":"pass"}'
-  local out; out="$("$STAMP_GATE" retro --workspace "$r" --last 2 --out "$r/r.md")"
+  local out; out="$("$STAMP_GATE" retro --workspace "$r" --last 2 --out "$r/.harness/state/r.md")"
   assert_contains "$out" "Kayıt sayısı: 2" "only last 2 records counted"
-  out="$("$STAMP_GATE" retro --workspace "$r" --out "$r/r.md")"
+  out="$("$STAMP_GATE" retro --workspace "$r" --out "$r/.harness/state/r.md")"
   assert_contains "$out" "Kayıt sayısı: 3" "all records counted by default"
 }
 
@@ -191,19 +201,43 @@ test_retro_rejects_protected_out_paths() {
   "$STAMP_GATE" retro --workspace "$r" --out "$r/.harness/state/feat/mutation-rounds.json" >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || { echo "retro --out into branch state dir must fail" >&2; return 1; }
   assert_json_field "$r/.harness/state/feat/mutation-rounds.json" .circuitBreakerTripped true
-  rc=0
-  "$STAMP_GATE" retro --workspace "$r" --out "$r/.git/HEAD" >/dev/null 2>&1 || rc=$?
-  [ "$rc" -ne 0 ] || { echo "retro --out into .git must fail" >&2; return 1; }
-  rc=0
-  "$STAMP_GATE" retro --workspace "$r" --out "$r/.harness/mutation.json" >/dev/null 2>&1 || rc=$?
-  [ "$rc" -ne 0 ] || { echo "retro --out into .harness/mutation.json must fail" >&2; return 1; }
+
+  local bad
+  for bad in \
+    "$r/.git/HEAD" \
+    "$r/.harness/mutation.json" \
+    "$r/.harness-ignore" \
+    "$r/hooks.json" \
+    "$r/scripts/stamp-gate.sh" \
+    "$r/rules/AGENTS.md" \
+    "/tmp/escape.md" \
+    "$r/.harness/state/not-md.json"; do
+    rc=0
+    "$STAMP_GATE" retro --workspace "$r" --out "$bad" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || { echo "retro --out '$bad' must be rejected" >&2; return 1; }
+  done
   [ ! -e "$r/.harness/mutation.json" ] || { echo ".harness/mutation.json must not be created" >&2; return 1; }
+  [ ! -e "$r/.harness-ignore" ] || { echo ".harness-ignore must not be created" >&2; return 1; }
+  [ ! -e "$r/hooks.json" ] || { echo "hooks.json must not be created" >&2; return 1; }
+  [ ! -e "/tmp/escape.md" ] || { echo "/tmp/escape.md must not be created" >&2; return 1; }
+
+  # Sanitize newlines and backticks in metric strings
+  # shellcheck disable=SC2016
+  inject_metrics "$r" \
+    '{"gate":"mutation\n`inject`","verdict":"error","tool":"bad`tool`\nline","mode":"cli","reason":"bad\r\n`reason`"}' \
+    '{"gate":"mutation\n`inject`","verdict":"error","tool":"bad`tool`\nline","mode":"cli","reason":"bad\r\n`reason`"}' \
+    '{"gate":"mutation","verdict":"fail","survived":[{"file":"src/a`b\nc.ts","line":1,"mutator":"M`1\nX"},{"file":"src/a`b\nc.ts","line":2,"mutator":"M`1\nX"}]}'
+  local out; out="$("$STAMP_GATE" retro --workspace "$r" --out "$r/.harness/state/sanitized.md")"
+  # shellcheck disable=SC2016
+  assert_not_contains "$out" 'bad`tool`' "backticks must be stripped from tool"
+  assert_not_contains "$out" 'M`1' "backticks must be stripped from mutator"
+  assert_contains "$out" "M1X" "sanitized mutator still rendered"
 }
 
 test_retro_never_touches_protection_layers() {
   local r; r="$(make_repo)"
   inject_metrics "$r" "$SURV_A" "$SURV_B"
-  "$STAMP_GATE" retro --workspace "$r" --out "$r/retro.md" >/dev/null
+  "$STAMP_GATE" retro --workspace "$r" --out "$r/.harness/state/custom-retro.md" >/dev/null
   "$STAMP_GATE" lessons-suggest --workspace "$r" >/dev/null
   assert_eq "" "$(git -C "$r" status --porcelain --untracked-files=no)" "retro/lessons must not modify tracked files"
 }
@@ -275,7 +309,7 @@ test_retro_includes_threshold_calibration_and_never_edits_config() {
     '{"gate":"mutation","verdict":"pass","mode":"tool","score":86,"threshold":70}' \
     '{"gate":"mutation","verdict":"pass","mode":"tool","score":90,"threshold":70}' \
     '{"gate":"mutation","verdict":"pass","mode":"tool","score":94,"threshold":70}'
-  local out; out="$("$STAMP_GATE" retro --workspace "$r" --out "$r/retro.md")"
+  local out; out="$("$STAMP_GATE" retro --workspace "$r" --out "$r/.harness/state/custom-retro.md")"
   assert_contains "$out" "## Eşik kalibrasyonu önerisi" "calibration section present"
   assert_contains "$out" "80" "suggested threshold shown"
   [ ! -e "$r/.harness/mutation.json" ] || { echo "retro must never create .harness/mutation.json" >&2; return 1; }
@@ -285,7 +319,7 @@ test_retro_includes_draft_profile_suggestion_for_llm_runs() {
   local r; r="$(make_repo)"
   inject_metrics "$r" \
     '{"gate":"mutation","verdict":"pass","mode":"llm","tool":"llm","score":80,"threshold":70,"changedFiles":["lib/billing.rb"],"survived":[{"file":"lib/billing.rb","line":12,"mutator":"flip-if"}]}'
-  local out; out="$("$STAMP_GATE" retro --workspace "$r" --out "$r/retro.md")"
+  local out; out="$("$STAMP_GATE" retro --workspace "$r" --out "$r/.harness/state/custom-retro.md")"
   assert_contains "$out" "## Taslak mutasyon profili önerisi" "draft profile section present"
   assert_contains "$out" ".harness/mutation.json" "mentions target config path"
   assert_contains "$out" "custom-rb" "suggests custom profile id for unknown extension"

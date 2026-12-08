@@ -84,7 +84,9 @@ def _run_mutation_tool(workspace: Path, base: str, threshold: str, llm_report: s
     cmd = [sys.executable, "-B", str(runner), "--workspace", str(workspace), "--base", base, "--threshold", threshold]
     cmd += ["--llm-report", llm_report] if llm_report else ["--llm-fallback"]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1860)
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "reason": "mutation runner timed out"}, 2
     except OSError as exc:
         return {"status": "error", "reason": f"cannot run mutation runner: {exc}"}, 2
     try:
@@ -133,6 +135,11 @@ def mutation_gate_run(
     if get_branch_track(workspace) == "quick_fix":
         return 0, "", "Mutation gate exempt: quick_fix track (no mutation stamp required)."
 
+    if _has_dirty_code_working_tree(workspace):
+        dirty_reason = "working tree has uncommitted changes; commit before running mutation gate"
+        out = {"status": "error", "mode": "error", "reason": dirty_reason, "stamped": False}
+        return 2, json.dumps(out, indent=2, ensure_ascii=False), f"Error: {dirty_reason}"
+
     with locked_state_file(state_dir, "mutation"):
         st = _mutation_rounds_state(state_dir)
         if st["circuitBreakerTripped"]:
@@ -145,8 +152,16 @@ def mutation_gate_run(
             )
         round_num = st["completedRounds"] + 1
         base = _resolve_base_branch(workspace) or "main"
+        head_before = get_head_oid(workspace)
         res, _ = _run_mutation_tool(workspace, base, threshold, llm_report)
         status = str(res.get("status"))
+        if status in ("pass", "skipped") and (
+            _has_dirty_code_working_tree(workspace) or get_head_oid(workspace) != head_before
+        ):
+            status = "error"
+            res = dict(res)
+            res["status"] = "error"
+            res["reason"] = "working tree became dirty or HEAD moved during mutation run; refusing to stamp"
         tree_sha = compute_code_tree_sha(workspace)
         survived = res.get("survived") if isinstance(res.get("survived"), list) else []
         stamped = False

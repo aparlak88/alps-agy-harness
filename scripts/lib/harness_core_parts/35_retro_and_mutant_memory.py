@@ -9,7 +9,7 @@ MUTANT_MEMORY_MIN_REPEATS = 2
 CALIBRATION_MIN_RUNS = 3
 RETRO_DEFAULT_OUT = Path(".harness") / "state" / "retro-report.md"
 _BUILTIN_PROFILE_EXTS = {
-    ".ts", ".tsx", ".js", ".jsx", ".mjs",
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
     ".cs", ".kt", ".kts", ".java", ".swift",
     ".py", ".go", ".rs",
 }
@@ -34,8 +34,14 @@ def _tdd_hint_for(mutator: str) -> str:
     return "write a failing test that pins the exact behaviour this mutant changes."
 
 
+def _sanitize_retro_text(val: Any) -> str:
+    """Strip CR, LF, and backticks from untrusted metric strings before rendering Markdown."""
+    return re.sub(r"[\r\n`]+", "", str(val or "")).strip()
+
+
 def _module_of(path: str) -> str:
-    parent = str(path).replace("\\", "/").rsplit("/", 1)[0] if "/" in str(path) else "."
+    clean = _sanitize_retro_text(path)
+    parent = clean.replace("\\", "/").rsplit("/", 1)[0] if "/" in clean else "."
     return parent or "."
 
 
@@ -48,10 +54,14 @@ def _survivor_stats(records: list[dict[str, Any]]) -> dict[tuple[str, str], dict
         for s in rec.get("survived") or []:
             if not isinstance(s, dict) or not s.get("file"):
                 continue
-            key = (str(s.get("mutator") or "unknown"), _module_of(str(s["file"])))
+            clean_file = _sanitize_retro_text(s["file"])
+            if not clean_file:
+                continue
+            clean_mut = _sanitize_retro_text(s.get("mutator") or "unknown") or "unknown"
+            key = (clean_mut, _module_of(clean_file))
             ent = stats.setdefault(key, {"count": 0, "files": set()})
             ent["count"] += 1
-            ent["files"].add(str(s["file"]))
+            ent["files"].add(clean_file)
     return stats
 
 
@@ -186,12 +196,15 @@ def _draft_profile_suggestions(records: list[dict[str, Any]]) -> list[dict[str, 
             if isinstance(s, dict) and s.get("file"):
                 paths.append(str(s["file"]))
         for p in paths:
-            base = p.replace("\\", "/").rsplit("/", 1)[-1]
+            clean_p = _sanitize_retro_text(p)
+            if not clean_p:
+                continue
+            base = clean_p.replace("\\", "/").rsplit("/", 1)[-1]
             if "." not in base:
                 continue
             ext = "." + base.rsplit(".", 1)[-1].lower()
             if ext not in _BUILTIN_PROFILE_EXTS:
-                unknown_exts.setdefault(ext, set()).add(p)
+                unknown_exts.setdefault(ext, set()).add(clean_p)
 
     drafts: list[dict[str, Any]] = []
     for ext in sorted(unknown_exts):
@@ -225,30 +238,28 @@ def _draft_profile_suggestions(records: list[dict[str, Any]]) -> list[dict[str, 
 
 
 def validate_retro_out_path(workspace: Path, raw_out: str) -> tuple[Optional[Path], str]:
-    """Validate ``retro --out`` path. Rejects ``.harness/state/<subdir>/``, ``.git/``, and ``.harness/mutation.json``."""
+    """Validate ``retro --out`` path using a strict allowlist: only ``.md`` files directly inside ``.harness/state/``."""
     out_path = Path(raw_out) if raw_out else RETRO_DEFAULT_OUT
     if not out_path.is_absolute():
         out_path = workspace / out_path
+    if out_path.is_symlink():
+        return None, f"Error: retro --out cannot target a symlink '{out_path}'"
     try:
         real_ws = Path(os.path.realpath(str(workspace)))
+        allowed_dir = Path(os.path.realpath(str(real_ws / ".harness" / "state")))
         real_out = Path(os.path.realpath(str(out_path)))
     except OSError as exc:
         return None, f"Error: cannot resolve retro --out path: {exc}"
-    try:
-        rel_parts = [p.lower() for p in real_out.relative_to(real_ws).parts]
-    except ValueError:
-        rel_parts = []
-    if rel_parts:
-        if rel_parts[0] == ".git":
-            return None, f"Error: retro --out cannot target protected git path '{out_path}'"
-        if rel_parts[:2] == [".harness", "mutation.json"]:
-            return None, f"Error: retro --out cannot target protected config '{out_path}'"
-        if rel_parts[:2] == [".harness", "state"]:
-            if len(rel_parts) >= 4:
-                return None, f"Error: retro --out cannot write inside branch state directory '{out_path}'"
-            if len(rel_parts) == 3 and rel_parts[2] in PROTECTED_HARNESS_STATE_FILES:
-                return None, f"Error: retro --out cannot overwrite protected state file '{out_path}'"
-    return out_path, ""
+    if real_out.parent != allowed_dir:
+        return None, (
+            f"Error: retro --out must be a .md file directly inside '{allowed_dir}' (got '{out_path}')"
+        )
+    fname_lower = real_out.name.lower()
+    if not fname_lower.endswith(".md"):
+        return None, f"Error: retro --out must have a .md extension (got '{out_path}')"
+    if fname_lower in PROTECTED_HARNESS_STATE_FILES:
+        return None, f"Error: retro --out cannot overwrite protected state file '{out_path}'"
+    return real_out, ""
 
 
 def retro_report(workspace: Path, last: int = 0) -> str:
@@ -261,8 +272,8 @@ def retro_report(workspace: Path, last: int = 0) -> str:
     breaker = 0
     errors: dict[str, int] = {}
     for rec in records:
-        gate = str(rec.get("gate") or "unknown")
-        verdict = str(rec.get("verdict") or "").lower()
+        gate = _sanitize_retro_text(rec.get("gate") or "unknown") or "unknown"
+        verdict = _sanitize_retro_text(rec.get("verdict") or "").lower()
         g = per_gate.setdefault(gate, {"total": 0, "fail": 0})
         g["total"] += 1
         if verdict == "fail":
@@ -270,11 +281,14 @@ def retro_report(workspace: Path, last: int = 0) -> str:
         if rec.get("circuitBreakerTripped") is True:
             breaker += 1
         if verdict == "error":
-            label = f"{gate}/error ({rec.get('tool') or '?'}, {rec.get('mode') or '?'})"
+            tool_s = _sanitize_retro_text(rec.get("tool") or "?") or "?"
+            mode_s = _sanitize_retro_text(rec.get("mode") or "?") or "?"
+            reason_s = _sanitize_retro_text(rec.get("reason") or "")
+            label = f"{gate}/error ({tool_s}, {mode_s})" + (f" [{reason_s[:80]}]" if reason_s else "")
             errors[label] = errors.get(label, 0) + 1
         if gate == "mutation":
             mut_modes["total"] += 1
-            mode = str(rec.get("mode") or "")
+            mode = _sanitize_retro_text(rec.get("mode") or "")
             if verdict == "skipped" or mode == "skipped":
                 mut_modes["skipped"] += 1
             elif verdict == "needs_llm" or mode == "llm":

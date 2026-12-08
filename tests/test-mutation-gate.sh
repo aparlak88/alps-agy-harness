@@ -133,7 +133,7 @@ test_pass_after_one_fail_stamps_and_resets_rounds() {
   gate "$r" --auto-stamp --threshold 80 >/dev/null || rc=$?
   assert_eq 1 "$rc"
   # Round 2 passes by strengthening tests (100% score), NOT by lowering threshold
-  local strong="$r/strong-stryker.json"
+  local strong="$r/.harness/strong-stryker.json"
   jq '.files["src/a.ts"].mutants |= map(.status = "Killed")' "$FIX/stryker.json" > "$strong"
   write_override "$r" "$strong"
   rc=0
@@ -368,6 +368,26 @@ test_corrupt_rounds_file_fails_closed_with_43() {
   gate "$r" --auto-stamp >/dev/null 2>&1 || rc=$?
   assert_eq 43 "$rc" "corrupt mutation-rounds.json must fail closed with 43"
   [ ! -f "$(stamp_file "$r")" ] || { echo "corrupt rounds file must never stamp" >&2; return 1; }
+}
+
+test_dirty_working_tree_fails_closed_and_never_stamps() {
+  local r; r="$(make_gate_repo)"
+  write_override "$r" "$FIX/stryker.json"
+  # Uncommitted code change must fail closed with exit 2 and never write mutation.json
+  echo 'export const a = 999;' > "$r/src/a.ts"
+  local out rc=0
+  out="$(gate "$r" --auto-stamp 2>/dev/null)" || rc=$?
+  assert_eq 2 "$rc" "dirty working tree must exit 2"
+  assert_json_field "$out" .status error
+  assert_contains "$out" "uncommitted changes"
+  [ ! -f "$(stamp_file "$r")" ] || { echo "dirty tree must never stamp" >&2; return 1; }
+  # Clean working tree succeeds and tool report artifact is cleaned up (tree stays clean)
+  git -C "$r" checkout -- src/a.ts
+  rc=0
+  gate "$r" --auto-stamp >/dev/null || rc=$?
+  assert_eq 0 "$rc" "clean tree passes"
+  [ -f "$(stamp_file "$r")" ] || { echo "clean tree must stamp" >&2; return 1; }
+  [ ! -f "$r/reports/mutation/mutation.json" ] || { echo "tool report artifact must be cleaned up after parsing" >&2; return 1; }
 }
 
 run_tests

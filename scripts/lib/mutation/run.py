@@ -15,7 +15,7 @@ import detect as detect_mod  # noqa: E402
 import parsers  # noqa: E402
 
 SRC_EXT = (
-    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cs", ".kt", ".kts", ".java",
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".cs", ".kt", ".kts", ".java",
     ".swift", ".py", ".go", ".rs",
     ".rb", ".php", ".dart", ".c", ".cc", ".cpp", ".h", ".hpp",
     ".scala", ".ex", ".exs", ".sh", ".bash", ".zsh",
@@ -163,16 +163,23 @@ def main(argv=None):
         if isinstance(prof, dict) and "_error" in prof:
             res.update(status="error", mode="error", reason=prof["_error"])
             return finish(res, args, 2)
-        if prof is not None and filter_profile_files(files, prof):
-            chk = subprocess.run(prof.get("check", "true"), shell=True, cwd=prof["_root"],
-                                 capture_output=True, text=True)
-            if chk.returncode == 0:
-                res.update(
-                    status="error",
-                    reason="real mutation tool is available (%s); --llm-report is only allowed when no tool is installed"
-                    % prof["id"],
-                )
-                return finish(res, args, 2)
+        if prof is not None:
+            tool_files_llm = filter_profile_files(files, prof)
+            uncovered_llm = [f for f in files if f not in tool_files_llm]
+            if tool_files_llm and not uncovered_llm:
+                try:
+                    chk = subprocess.run(prof.get("check", "true"), shell=True, cwd=prof["_root"],
+                                         capture_output=True, text=True, timeout=30)
+                    chk_ok = chk.returncode == 0
+                except subprocess.TimeoutExpired:
+                    chk_ok = False
+                if chk_ok:
+                    res.update(
+                        status="error",
+                        reason="real mutation tool is available (%s); --llm-report is only allowed when no tool is installed"
+                        % prof["id"],
+                    )
+                    return finish(res, args, 2)
         try:
             with open(args.llm_report) as f:
                 parsed = parsers.parse_llm(f.read())
@@ -199,6 +206,7 @@ def main(argv=None):
         )
     reason = None
     tool_files = files
+    uncovered = []
     if prof is None:
         reason = "no mutation profile matched"
     else:
@@ -206,9 +214,35 @@ def main(argv=None):
         if not tool_files:
             reason = "no changed files match profile %s extensions" % prof["id"]
         else:
-            chk = subprocess.run(prof.get("check", "true"), shell=True, cwd=prof["_root"],
-                                 capture_output=True, text=True)
-            if chk.returncode != 0:
+            uncovered = [f for f in files if f not in tool_files]
+            if uncovered:
+                mixed_reason = "mixed-language branch has files uncovered by profile %s: %s" % (
+                    prof["id"], ", ".join(uncovered)
+                )
+                if args.llm_fallback:
+                    res = base_result(args, status="needs_llm", mode="llm", reason=mixed_reason,
+                                      changedFiles=files, uncoveredFiles=uncovered, instructions={
+                                          "task": "Generate 5-10 targeted mutants (e.g. flip conditionals, "
+                                                  "change boundaries, remove calls) in the changed files, "
+                                                  "run the relevant tests against each, then write a report.",
+                                          "changedFiles": files, "mutantCount": "5-10",
+                                          "reportFormat": {"killed": "int", "survived": [
+                                              {"file": "path", "line": 1, "mutator": "name"}]},
+                                          "ingest": "run.py --workspace DIR --llm-report FILE"})
+                    return finish(res, args, 0)
+                return finish(
+                    base_result(args, status="error", mode="error", reason=mixed_reason,
+                                changedFiles=files, uncoveredFiles=uncovered),
+                    args,
+                    2,
+                )
+            try:
+                chk = subprocess.run(prof.get("check", "true"), shell=True, cwd=prof["_root"],
+                                     capture_output=True, text=True, timeout=30)
+                chk_ok = chk.returncode == 0
+            except subprocess.TimeoutExpired:
+                chk_ok = False
+            if not chk_ok:
                 reason = "tool not available for profile %s (check failed); not installing" % prof["id"]
     if reason:
         if args.llm_fallback:
@@ -231,20 +265,27 @@ def main(argv=None):
     cmd = render_command(prof["run"], rel_files)
     res = base_result(args, mode="tool", tool=prof["id"], changedFiles=tool_files)
     try:
-        subprocess.run(cmd, shell=True, cwd=root, capture_output=True, text=True,
-                       timeout=int(prof.get("timeout", 1800)))
-    except subprocess.TimeoutExpired:
-        res.update(status="error", reason="mutation tool timed out")
-        return finish(res, args, 2)
-    report = resolve_report_path(root, report_pattern)
-    if not report:
-        parsed = {"error": "report not produced: %s" % report_pattern, "tool": prof["id"]}
-    else:
         try:
-            with open(report) as f:
-                parsed = parsers.parse(prof["parser"], f.read())
-        except OSError as e:
-            parsed = {"error": "report not produced: %s" % e, "tool": prof["id"]}
+            subprocess.run(cmd, shell=True, cwd=root, capture_output=True, text=True,
+                           timeout=int(prof.get("timeout", 1800)))
+        except subprocess.TimeoutExpired:
+            res.update(status="error", reason="mutation tool timed out")
+            return finish(res, args, 2)
+        report = resolve_report_path(root, report_pattern)
+        if not report:
+            parsed = {"error": "report not produced: %s" % report_pattern, "tool": prof["id"]}
+        else:
+            try:
+                with open(report) as f:
+                    parsed = parsers.parse(
+                        prof["parser"],
+                        f.read(),
+                        changed_files=tool_files if prof.get("filterReportToChanged") else None,
+                    )
+            except OSError as e:
+                parsed = {"error": "report not produced: %s" % e, "tool": prof["id"]}
+    finally:
+        clean_stale_reports(root, report_pattern)
     code = judge(res, parsed, args)
     res["tool"] = prof["id"]
     return finish(res, args, code)

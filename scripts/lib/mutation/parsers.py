@@ -39,7 +39,40 @@ def parse_stryker(text):
         return {"error": "malformed stryker report: %s" % e, "tool": "stryker"}
 
 
-def parse_pit(text):
+def _matches_changed_files(candidate, changed_files):
+    """Return True if *candidate* (path, basename, or dotted module/mutant name) matches any entry in *changed_files*."""
+    if changed_files is None:
+        return True
+    cand = str(candidate or "").replace("\\", "/").strip()
+    if not cand:
+        return False
+    cand_norm = cand.lstrip("./")
+    cand_parts = cand.split(".")
+    cand_mod_parts = cand_parts[:-1] if len(cand_parts) >= 2 else cand_parts
+    cand_mod = ".".join(cand_mod_parts)
+    for cf in changed_files:
+        cf_norm = str(cf).replace("\\", "/").lstrip("./")
+        if not cf_norm:
+            continue
+        cf_base = cf_norm.rsplit("/", 1)[-1]
+        cf_stem = cf_base.rsplit(".", 1)[0]
+        cf_mod = cf_norm.rsplit(".", 1)[0].replace("/", ".")
+        if (
+            cand_norm == cf_norm
+            or cand_norm == cf_base
+            or cand_norm.endswith("/" + cf_norm)
+            or cf_norm.endswith("/" + cand_norm)
+        ):
+            return True
+        if "/" not in cand:
+            if cand == cf_stem or cand == cf_mod or cand_mod == cf_mod:
+                return True
+            if cand_mod_parts and cand_mod_parts[-1] == cf_stem:
+                return True
+    return False
+
+
+def parse_pit(text, changed_files=None):
     try:
         root = ET.fromstring(text)
         if root.tag != "mutations":
@@ -47,13 +80,16 @@ def parse_pit(text):
         killed = timeout = 0
         survived = []
         for m in root.findall("mutation"):
+            src = m.findtext("sourceFile", "")
+            if not _matches_changed_files(src, changed_files):
+                continue
             st = (m.get("status") or "").upper()
             if st == "KILLED":
                 killed += 1
             elif st == "TIMED_OUT":
                 timeout += 1
             elif st in ("SURVIVED", "NO_COVERAGE"):
-                survived.append({"file": m.findtext("sourceFile", ""),
+                survived.append({"file": src,
                                  "line": int(m.findtext("lineNumber", "0")),
                                  "mutator": (m.findtext("mutator", "") or "").split(".")[-1]})
         return _result("pit", killed, survived, timeout)
@@ -114,7 +150,7 @@ def parse_llm(text_or_obj):
         return {"error": "malformed llm report: %s" % e, "tool": "llm"}
 
 
-def _parse_mutmut_text(text):
+def _parse_mutmut_text(text, changed_files=None):
     """Parse plain-text `mutmut results` output (v2 section style or v3 status lines)."""
     killed = timeout = 0
     survived = []
@@ -127,6 +163,8 @@ def _parse_mutmut_text(text):
         m3 = v3_re.match(line)
         if m3:
             name, st = m3.group(1), m3.group(2).lower()
+            if not _matches_changed_files(name, changed_files):
+                continue
             if st == "killed":
                 killed += 1
             elif st == "timeout":
@@ -148,6 +186,9 @@ def _parse_mutmut_text(text):
             continue
         if section in ("survived", "killed", "timeout") and ":" in line:
             fname, ids_part = line.split(":", 1)
+            fname_clean = fname.strip()
+            if not _matches_changed_files(fname_clean, changed_files):
+                continue
             ids = [tok.strip() for tok in ids_part.split(",") if tok.strip()]
             for tok in ids:
                 if section == "killed":
@@ -155,15 +196,15 @@ def _parse_mutmut_text(text):
                 elif section == "timeout":
                     timeout += 1
                 else:
-                    survived.append({"file": fname.strip(), "line": 0, "mutator": "mutmut#%s" % tok})
+                    survived.append({"file": fname_clean, "line": 0, "mutator": "mutmut#%s" % tok})
     return _result("mutmut", killed, survived, timeout)
 
 
-def parse_mutmut(text):
+def parse_mutmut(text, changed_files=None):
     try:
         stripped = text.strip() if isinstance(text, str) else ""
         if stripped and not stripped.startswith("{"):
-            return _parse_mutmut_text(stripped)
+            return _parse_mutmut_text(stripped, changed_files=changed_files)
         data = json.loads(text)
         if not isinstance(data, dict):
             raise ValueError("expected JSON object")
@@ -175,6 +216,9 @@ def parse_mutmut(text):
             for m in data["mutants"]:
                 if not isinstance(m, dict):
                     raise ValueError("mutant entry must be an object")
+                mfile = str(m.get("file") or m.get("filename") or "")
+                if not _matches_changed_files(mfile, changed_files):
+                    continue
                 st = str(m.get("status") or "").lower()
                 if st == "killed":
                     killed += 1
@@ -182,7 +226,7 @@ def parse_mutmut(text):
                     timeout += 1
                 elif st in ("survived", "suspicious"):
                     survived.append({
-                        "file": str(m.get("file") or m.get("filename") or ""),
+                        "file": mfile,
                         "line": int(m.get("line") or m.get("line_number") or 0),
                         "mutator": str(m.get("mutator") or m.get("name") or "unknown"),
                     })
@@ -301,8 +345,10 @@ PARSERS = {
 }
 
 
-def parse(name, text):
+def parse(name, text, changed_files=None):
     fn = PARSERS.get(name)
     if fn is None:
         return {"error": "unknown parser: %s" % name, "tool": name}
+    if changed_files is not None and name in ("pit", "mutmut"):
+        return fn(text, changed_files=changed_files)
     return fn(text)
