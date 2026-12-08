@@ -71,8 +71,8 @@ Audit every changed hunk and its immediate call chain across all seven mandatory
 Before finalizing your report, pass **every** candidate security finding through `jev_score` (`ServerName: "jev"`, `ToolName: "jev_score"`) with concrete ordered `levels`:
 - **`jev_score` Payload Guard:** Never embed large raw bundle files (e.g., `index.html`, compiled JS/CSS bundles, lockfiles) directly inside `state`; pass a concise finding summary, exploit path, and `file:line` context with at least 2 concrete `levels`.
 - `Minor`: Defense-in-depth hardening note with no realistic exploit path under current trust boundaries (non-blocking).
-- `Important`: Exploitable weakness under authenticated/adjacent preconditions, missing authorization/validation boundary, plaintext token in `UserDefaults`/`SharedPreferences`, or overly broad `firestore.rules`/`storage.rules` (blocks PR).
-- `Critical`: Remotely exploitable Authz bypass/IDOR, SQL/command/XSS injection, leaked secret/credential (`TYPESAFE_API_KEY`, private key, API token), or arbitrary cross-tenant read/write (blocks PR).
+- `Important`: Exploitable weakness under authenticated/adjacent preconditions, missing authorization/validation boundary, plaintext token in `UserDefaults`/`SharedPreferences`, or overly broad `firestore.rules`/`storage.rules` (blocking).
+- `Critical`: Remotely exploitable Authz bypass/IDOR, SQL/command/XSS injection, leaked secret/credential (`TYPESAFE_API_KEY`, private key, API token), or arbitrary cross-tenant read/write (blocking).
 
 Real exploitability and blast radius — never generic scanner boilerplate — must drive the calibrated severity.
 
@@ -88,7 +88,7 @@ Locate `stamp-gate.sh` (`./scripts/stamp-gate.sh`, `.agents/plugins/alps-agy-har
   ./scripts/stamp-gate.sh security --verdict PASS --critical 0 --important 0 --workspace "<workspace-root>"
   ```
 - **Blocking Findings Present (`Critical > 0` OR `Important > 0`):**
-  `stamp-gate.sh` forbids `--verdict PASS` whenever `--critical` or `--important` is non-zero. Record `FAIL` with exact calibrated counts (still persisting `securityTreeSha`, `auditedHeadOid`, and `mergeBaseOid` so follow-up re-audits run incrementally unless rebased) so `verify-pr-stamps` and `pre-command-guard.sh` block `gh pr create` until every `Critical` and `Important` finding is remediated:
+  `stamp-gate.sh` forbids `--verdict PASS` whenever `--critical` or `--important` is non-zero. Record `FAIL` with exact calibrated counts in the optional on-demand audit record (still persisting `securityTreeSha`, `auditedHeadOid`, and `mergeBaseOid` so follow-up on-demand re-audits run incrementally unless rebased) until every `Critical` and `Important` finding is remediated *(note: mandatory `verify-pr-stamps` / `gh pr create` gating is enforced separately by `pr-review-pass.json` via `stamp-gate.sh review --kind pre-pr --auto-stamp`)*:
   ```bash
   ./scripts/stamp-gate.sh security --verdict FAIL --critical <critical_count> --important <important_count> --workspace "<workspace-root>"
   ```
