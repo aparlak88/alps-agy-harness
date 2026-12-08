@@ -3,11 +3,11 @@ name: review-pr
 description: "Açık bir PR için çok boyutlu pr-auditor denetimini orkestre eder: 2 cümlelik niyet çapası çıkarır, jev_triage ve spekülatif yorum süzgeciyle 7 boyutta kod incelemesi yapar ve PR denetim bayrağını temizler."
 ---
 
-# Review PR: PR İnceleme ve pr-auditor Orkestrasyonu
+# Review PR: Tek Geçişli PR İnceleme ve pr-auditor Orkestrasyonu
 
-Bu skill, yeni bir PR açıldığında (`stop-gate.sh` kancası tarafından otomatik olarak talep edildiğinde) veya mevcut bir GitHub PR'ını denetlemek için kullanıcı tarafından çağrıldığında devreye girer.
+Bu skill, yeni bir PR açıldığında (`stop-gate.sh` kancası tarafından otomatik olarak talep edildiğinde — `quick_fix` dahil tüm PR'larda) veya mevcut bir GitHub PR'ını denetlemek için kullanıcı tarafından çağrıldığında devreye girer.
 
-`pr-auditor` alt ajanını ana oturum modeline duyarlı en yüksek katmanda (tekil `Neon` / `Carbon` / `Claude Opus 5.5` oturumlarında `inherit`, `Orchestrator` yürütme turu / `Hydrogen` / `Sonnet 5.5` / `frontier_low` / `3.8 Flash` oturumlarında `pro` ve `HIGH`/`XHIGH`/`MAX` efor; `Extra` oturumlarında varsayılan `XHIGH`) yönetir; spekülatif soyutlama gürültüsünü filtreleyerek somut mimari bulguları raporlar.
+`pr-auditor` alt ajanını ana oturum modeline duyarlı en yüksek katmanda (tekil `Neon` / `Carbon` / `Claude Opus 5.5` oturumlarında `inherit`, `Orchestrator` yürütme turu / `Hydrogen` / `Sonnet 5.5` / `frontier_low` / `3.8 Flash` oturumlarında `pro` ve `HIGH`/`XHIGH`/`MAX` efor; `Extra` oturumlarında varsayılan `XHIGH`) **tek geçişli (`single-pass`)** olarak yönetir; spekülatif soyutlama gürültüsünü filtreleyerek somut mimari bulguları raporlar.
 
 ---
 
@@ -52,7 +52,7 @@ Alt ajan aşağıdaki adımları sırayla icra eder:
    4. Hata Yönetimi ve Sessiz Hata (Silent Failure) Analizi.
    5. **DDD & Clean Architecture Sınır Denetimi (Bloklayıcı).**
    6. **Fazlalık, Kapsam Kayması ve Overengineering Cezası (Bloklayıcı).**
-   7. Okunabilirlik, Basitleştirme ve Glossary Uyumu.
+   7. Okunabilirlik, Basitleştirme, Glossary Uyumu ve Walkthrough Kapsamı (ancak dalın `.harness/state/<branch-slug>/track.json` kaydı `quick_fix` ise Boyut 7 Walkthrough kontrolü **`N/A (quick_fix exempt)`** olarak işaretlenir — eksik Walkthrough hatası üretilmez).
 4. **`jev_check` ile Spekülatif Yorum Süzgeci:**
    - Somut bir hata veya katman ihlali kanıtlamayan *"gelecekte genişletilebilirlik için soyutla"* şeklindeki önerileri (`yes_at_or_above < 0.70`) bloklayıcı listeden düşürür.
 5. **`jev_score` Ciddiyet Derecelendirmesi:**
@@ -60,11 +60,13 @@ Alt ajan aşağıdaki adımları sırayla icra eder:
 
 ---
 
-## 4. Denetim Bayrağının Temizlenmesi (`clear-pr-audit`)
+## 4. Tek Geçişli Kapanış ve Denetim Bayrağının Temizlenmesi (`clear-pr-audit`)
 
-- Eğer `Critical` veya `Important` bulgular varsa: Kod üzerinde gerekli düzeltmeleri yapın, testleri çalıştırın ve yeni commit atın.
-- İnceleme tamamlandığında veya bulgular çözüldüğünde:
-  ```bash
-  ./scripts/stamp-gate.sh clear-pr-audit
-  ```
-Bu komut `pr-audit-pending.json` dosyasını siler; böylece `stop-gate.sh` oturumun temiz biçimde sonlandırılmasına izin verir (`{}`).
+Post-PR `pr-auditor` denetimi kesin olarak **tek geçişlidir (`single-pass`)**:
+1. İnceleme tamamlandığında `pr-auditor` (veya caller) `pr-audit-pending.json` bayrağını temizler:
+   ```bash
+   ./scripts/stamp-gate.sh clear-pr-audit
+   ```
+   Bu komut `pr-audit-pending.json` dosyasını silerek `stop-gate.sh` kilidini açar (`{}`).
+2. Eğer `pr-auditor` raporu `PASS` ise oturumu temiz biçimde sonlandırın.
+3. Eğer `CHANGES_REQUESTED` (`Critical` veya `Important` bulgular) varsa: `clear-pr-audit` sonrasında açık PR dalında **en fazla 1 odaklı düzeltme commit'i + `git push`** uygulayın ve yeniden `pre-pr-readiness` veya ikinci bir `pr-auditor` inceleme döngüsüne **kesinlikle girmeyin**; yapılan düzeltmeleri kullanıcıya özetleyip oturumu tamamlayın.

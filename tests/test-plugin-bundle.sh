@@ -82,20 +82,49 @@ test_all_eleven_skills_frontmatter_and_folder_match() {
     return 1
   fi
 
-  # 3b. Specific contract assertions on pre-pr-readiness/SKILL.md and entropy-sweep/SKILL.md
+  # 3b. Specific contract assertions on pre-pr-readiness, harness-orchestrator, review-pr, and entropy-sweep skills
   local pre_pr_file="$REPO_ROOT/skills/pre-pr-readiness/SKILL.md"
+  local orch_file="$REPO_ROOT/skills/harness-orchestrator/SKILL.md"
+  local review_pr_file="$REPO_ROOT/skills/review-pr/SKILL.md"
   local entropy_file="$REPO_ROOT/skills/entropy-sweep/SKILL.md"
-  local pre_pr_content entropy_content
+  local pre_pr_content orch_content review_pr_content entropy_content
   pre_pr_content=$(cat "$pre_pr_file")
+  orch_content=$(cat "$orch_file")
+  review_pr_content=$(cat "$review_pr_file")
   entropy_content=$(cat "$entropy_file")
 
   assert_contains "$pre_pr_content" "docs/parking-lot.md" "pre-pr-readiness must inspect docs/parking-lot.md before PR"
   assert_contains "$pre_pr_content" "git diff" "pre-pr-readiness must compare docs/parking-lot.md against git diff"
   assert_contains "$pre_pr_content" "codeTreeSha" "pre-pr-readiness must explain docs/parking-lot.md exclusion from codeTreeSha"
   assert_contains "$pre_pr_content" "çözülmüş" "pre-pr-readiness must instruct cleaning resolved parking-lot items"
-  assert_contains "$pre_pr_content" "Swarm Entegrasyon Dalı Kuralı" "pre-pr-readiness must document Swarm integration branch rule"
-  assert_contains "$pre_pr_content" "entegrasyon dalında birleştirilir" "pre-pr-readiness must require merging Swarm worker branches into coordinator integration branch first"
-  assert_contains "$pre_pr_content" "integrator" "pre-pr-readiness must assign PR integration to integrator Swarm worker"
+  assert_contains "$pre_pr_content" "track.json" "pre-pr-readiness must document quick_fix track.json exemption"
+  assert_contains "$pre_pr_content" "quick_fix" "pre-pr-readiness must document quick_fix exemption check"
+  assert_contains "$pre_pr_content" "pr-review-pass.json" "pre-pr-readiness must document unified pr-review-pass.json stamp"
+  assert_contains "$pre_pr_content" "review --kind pre-pr --auto-stamp" "pre-pr-readiness must invoke unified stamp-gate.sh review --kind pre-pr --auto-stamp"
+  assert_contains "$pre_pr_content" "exit 43" "pre-pr-readiness must document 2-round circuit breaker exit 43"
+  assert_contains "$pre_pr_content" "verify-pr-stamps" "pre-pr-readiness must verify stamps before gh pr create"
+  assert_not_contains "$pre_pr_content" "Swarm Entegrasyon Dalı Kuralı" "pre-pr-readiness must remove legacy Swarm integration branch rule"
+  assert_not_contains "$pre_pr_content" "integrator" "pre-pr-readiness must remove legacy Swarm integrator references"
+
+  # Post-freeze Walkthrough ordering: unified pre-pr review MUST appear before Walkthrough creation/commit
+  local review_line wt_line
+  review_line=$(grep -nE 'review --kind pre-pr --auto-stamp' "$pre_pr_file" | head -n 1 | cut -d: -f1)
+  wt_line=$(grep -nE 'docs/walkthroughs/YYYY-MM-DD' "$pre_pr_file" | head -n 1 | cut -d: -f1)
+  [ -n "$review_line" ] && [ -n "$wt_line" ] && [ "$review_line" -lt "$wt_line" ] || {
+    echo "pre-pr-readiness must order unified pre-pr review (line ${review_line:-?}) before post-freeze Walkthrough (line ${wt_line:-?})" >&2
+    return 1
+  }
+
+  assert_contains "$orch_content" "Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor." "harness-orchestrator must state Swarm hard-deny message"
+  assert_contains "$orch_content" "stamp-gate.sh quick-fix" "harness-orchestrator must document quick-fix track shortcut"
+  assert_contains "$orch_content" "pr-review-pass.json" "harness-orchestrator must document unified pr-review-pass.json gate"
+  assert_contains "$orch_content" "exit 43" "harness-orchestrator must document 2-round circuit breaker exit 43"
+  assert_not_contains "$orch_content" "Coordinator-Only" "harness-orchestrator must remove Swarm Coordinator-Only orchestration"
+  assert_not_contains "$orch_content" "swarm-quota" "harness-orchestrator must remove swarm-quota recovery instructions"
+
+  assert_contains "$review_pr_content" "quick_fix" "review-pr must document quick_fix Walkthrough exemption"
+  assert_contains "$review_pr_content" "N/A (quick_fix exempt)" "review-pr must document N/A (quick_fix exempt) Dimension 7 rule"
+  assert_contains "$review_pr_content" "single-pass" "review-pr must document single-pass Post-PR rule"
 
   assert_contains "$entropy_content" "docs/parking-lot.md" "entropy-sweep must inspect docs/parking-lot.md"
   assert_contains "$entropy_content" "stale check" "entropy-sweep must perform stale check before jev_score"
@@ -160,6 +189,8 @@ test_templates_and_readme_glossary_and_mermaid_contracts() {
   assert_not_contains "$lessons_content" "RevenueCat" "lessons-template.md must remain vendor-neutral without RevenueCat references"
   assert_contains "$domain_canon_skill_content" "Executable Lesson Guard" "domain-canon/SKILL.md must enforce Executable Lesson Guard"
   assert_contains "$domain_canon_skill_content" "[Runtime-Only]" "domain-canon/SKILL.md must document [Runtime-Only] exemption"
+  assert_contains "$domain_canon_skill_content" "pr-review-pass.json" "domain-canon/SKILL.md must align with unified pr-review-pass.json Pre-PR gate"
+  assert_contains "$domain_canon_skill_content" "on-demand" "domain-canon/SKILL.md must reference canon-auditor as on-demand"
 
   # 4. Walkthrough template checks: >= 2 mermaid diagrams and all 6 mandatory deep engineering sections
   local wt_content
@@ -176,6 +207,10 @@ test_templates_and_readme_glossary_and_mermaid_contracts() {
   assert_contains "$wt_content" "Kritik İş Mantığı, Kenar Durumlar (Edge Cases) ve Hata Yönetimi" "Walkthrough template Section 4 required"
   assert_contains "$wt_content" "Somut Doğrulama Kanıtları" "Walkthrough template Section 5 required"
   assert_contains "$wt_content" "Kapsam Dışı" "Walkthrough template Section 6 required"
+  assert_contains "$wt_content" "pr-review-pass.json" "Walkthrough template verification checklist must reference pr-review-pass.json"
+  assert_contains "$wt_content" "stamp-gate.sh review --kind pre-pr --auto-stamp" "Walkthrough template verification checklist must reference unified CLI"
+  assert_not_contains "$wt_content" "canon-pass.json" "Walkthrough template must not require legacy canon-pass.json"
+  assert_not_contains "$wt_content" "security-pass.json" "Walkthrough template must not require legacy security-pass.json"
 
   # 5. README.md contracts: all 8 mandatory MCPs + optional XcodeBuildMCP + .harness-ignore + zero secrets
   local readme_content
@@ -199,13 +234,17 @@ test_templates_and_readme_glossary_and_mermaid_contracts() {
   assert_contains "$readme_content" ".agents/plugins" "README.md must document Project-based installation path"
   assert_contains "$readme_content" "superpowers" "README.md must document superpowers prerequisite"
   assert_contains "$readme_content" "run-jev-mcp.sh" "README.md must document TYPESAFE wrapper script"
-  assert_contains "$readme_content" "Antigravity Swarm ile Kullanım" "README.md must document Antigravity Swarm usage subsection"
-  assert_contains "$readme_content" 'workspace: "share"' "README.md must document Swarm workspace: \"share\" mode"
-  assert_contains "$readme_content" "Coordinator-Only" "README.md must document Coordinator-Only enforcement"
-  assert_contains "$readme_content" "swarm-quota-wait.json" "README.md must document swarm-quota-wait.json quota recovery"
+  assert_contains "$readme_content" "Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor." "README.md must document exact Swarm hard-deny message"
+  assert_contains "$readme_content" "pr-review-pass.json" "README.md must document unified pr-review-pass.json gate"
+  assert_contains "$readme_content" "exit 43" "README.md must document 2-round exit 43 circuit breaker"
+  assert_contains "$readme_content" "track.json" "README.md must document track.json quick_fix exemption"
+  assert_contains "$readme_content" "quick_fix" "README.md must document quick_fix track exemption"
   assert_contains "$readme_content" "invoke_subagent|swarm" "README.md must document invoke_subagent|swarm hook matcher"
   assert_contains "$readme_content" "detached-wt-*" "README.md must document detached-wt-* stable worktree slug"
-  assert_contains "$readme_content" "Swarm (Antigravity Swarm)" "README.md glossary must include Swarm (Antigravity Swarm)"
+  assert_contains "$readme_content" "Swarm Hard Deny" "README.md glossary must include Swarm Hard Deny"
+  assert_not_contains "$readme_content" "Antigravity Swarm ile Kullanım" "README.md must remove legacy Swarm usage section"
+  assert_not_contains "$readme_content" "Coordinator-Only" "README.md must remove legacy Coordinator-Only docs"
+  assert_not_contains "$readme_content" "swarm-quota-wait.json" "README.md must remove legacy swarm-quota-wait.json docs"
 
   local pre_subagent_row
   pre_subagent_row=$(grep 'pre-subagent-guard.sh' "$readme" || true)
@@ -357,9 +396,59 @@ EOF
   assert_json_field "$repo/.harness/state/feat-billing/subagent-dispatch.json" '.entries["Billing Subagent"].consumed' "true" "Dispatch entry must be marked consumed"
 
   # ---------------------------------------------------------------------------
-  # Step 6: PR Preparation & 5-Point Hard PR Gate
+  # Step 5b: Swarm Hard-Deny Check (pre-subagent-guard)
   # ---------------------------------------------------------------------------
-  # Create walkthrough document from template
+  local p_swarm out_swarm
+  p_swarm=$(jq -nc --arg ws "$repo" '{
+    workspacePaths: [$ws],
+    toolCall: {
+      name: "swarm",
+      args: {
+        action: "add",
+        name: "worker-1",
+        brief: "Implement billing worker"
+      }
+    }
+  }')
+  out_swarm=$(printf '%s' "$p_swarm" | "$PRE_SUBAGENT_GUARD")
+  assert_json_field "$out_swarm" ".decision" "deny" "Swarm calls must be physically denied"
+  assert_json_field "$out_swarm" ".reason" "Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor." "Swarm denial reason must match SWARM_UNSUPPORTED_REASON"
+
+  # ---------------------------------------------------------------------------
+  # Step 6: Unified Pre-PR Review -> Post-Freeze Walkthrough -> 5-Point Hard PR Gate
+  # ---------------------------------------------------------------------------
+  local p_pr_create
+  p_pr_create=$(jq -nc --arg ws "$repo" --arg cmd "gh pr create --fill" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}')
+
+  # PR create before stamps -> blocked
+  local out_pr_blocked
+  out_pr_blocked=$(printf '%s' "$p_pr_create" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_pr_blocked" ".decision" "deny" "gh pr create before stamps must be denied"
+
+  # Unified Pre-PR external review with --auto-stamp -> writes pr-review-pass.json BEFORE Walkthrough
+  local mock_claude_dir mock_claude
+  mock_claude_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-e2e-claude.XXXXXX")
+  echo "$mock_claude_dir" >> "$_HARNESS_TEMP_TRACKER"
+  mock_claude="$mock_claude_dir/claude"
+  cat << 'EOF' > "$mock_claude"
+#!/usr/bin/env bash
+printf '%s\n' 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"Unified pre-pr review passed"}'
+EOF
+  chmod +x "$mock_claude"
+  HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --workspace "$repo" --kind pre-pr --allow-file "src/Billing.ts" --allow-file "docs/superpowers/specs/billing-spec.md" --auto-stamp >/dev/null
+  [ -f "$repo/.harness/state/feat-billing/pr-review-pass.json" ] || { echo "pr-review-pass.json was not written by --auto-stamp" >&2; return 1; }
+  assert_json_field "$repo/.harness/state/feat-billing/pr-review-pass.json" ".verdict" "PASS" "pr-review-pass.json must record PASS"
+
+  local sha_before_wt
+  sha_before_wt=$("$STAMP_GATE" tree-sha --workspace "$repo")
+
+  # PR create before Walkthrough -> still blocked (missing walkthrough)
+  local out_pr_no_wt
+  out_pr_no_wt=$(printf '%s' "$p_pr_create" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_pr_no_wt" ".decision" "deny" "gh pr create before Walkthrough must still be denied"
+
+  # Post-freeze Walkthrough created & committed AFTER code freeze
   mkdir -p "$repo/docs/walkthroughs"
   local wt_doc_content
   wt_doc_content=$(cat << 'EOF'
@@ -394,7 +483,7 @@ sequenceDiagram
 Varsayılan tutar sabit olarak başlatılır; negatif tutar girişleri sonraki iterasyonda Value Object doğrulaması ile engellenecektir.
 
 ## 5. Somut Doğrulama Kanıtları
-`pre-edit-guard.sh`, `pre-command-guard.sh` ve `stamp-gate.sh` kontrolleri uçtan uca senaryo testinde sıfır hata ile doğrulandı.
+`stamp-gate.sh review --kind pre-pr --auto-stamp` ile `pr-review-pass.json` (`PASS`) damgası alındı; `pre-edit-guard.sh` ve `pre-command-guard.sh` uçtan uca doğrulandı.
 
 ## 6. Kapsam Dışı (`docs/parking-lot.md`) ve Operasyonel Notlar
 Taksitli ödemeler V2 otoparkına bırakıldı.
@@ -409,35 +498,18 @@ EOF
 )
   printf '%s\n' "$wt_doc_content" > "$repo/docs/walkthroughs/2026-11-12-billing.md"
   git -C "$repo" add docs/walkthroughs/2026-11-12-billing.md
-  git -C "$repo" commit -m "docs: add billing walkthrough" --quiet
+  git -C "$repo" commit -m "docs: add post-freeze billing walkthrough" --quiet
 
-  local p_pr_create
-  p_pr_create=$(jq -nc --arg ws "$repo" --arg cmd "gh pr create --fill" \
-    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}')
+  # Verify post-freeze Walkthrough commit did NOT mutate codeTreeSha
+  local sha_after_wt
+  sha_after_wt=$("$STAMP_GATE" tree-sha --workspace "$repo")
+  assert_eq "$sha_before_wt" "$sha_after_wt" "Post-freeze Walkthrough commit must leave codeTreeSha unchanged"
 
-  # PR create before stamps -> blocked
-  local out_pr_blocked
-  out_pr_blocked=$(printf '%s' "$p_pr_create" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_pr_blocked" ".decision" "deny" "gh pr create before stamps must be denied"
-
-  # Unified Pre-PR external review with --auto-stamp -> writes pr-review-pass.json
-  local mock_claude_dir mock_claude
-  mock_claude_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-e2e-claude.XXXXXX")
-  echo "$mock_claude_dir" >> "$_HARNESS_TEMP_TRACKER"
-  mock_claude="$mock_claude_dir/claude"
-  cat << 'EOF' > "$mock_claude"
-#!/usr/bin/env bash
-printf '%s\n' 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"Unified pre-pr review passed"}'
-EOF
-  chmod +x "$mock_claude"
-  HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --workspace "$repo" --kind pre-pr --allow-file "src/Billing.ts" --auto-stamp >/dev/null
-  [ -f "$repo/.harness/state/feat-billing/pr-review-pass.json" ] || { echo "pr-review-pass.json was not written by --auto-stamp" >&2; return 1; }
-  assert_json_field "$repo/.harness/state/feat-billing/pr-review-pass.json" ".verdict" "PASS" "pr-review-pass.json must record PASS"
-
-  # PR create after stamps -> allowed
+  # verify-pr-stamps passes and gh pr create is allowed
+  "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
   local out_pr_allowed
   out_pr_allowed=$(printf '%s' "$p_pr_create" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_pr_allowed" ".decision" "allow" "gh pr create with valid stamps must be allowed"
+  assert_json_field "$out_pr_allowed" ".decision" "allow" "gh pr create with valid stamps and post-freeze Walkthrough must be allowed"
 
   # ---------------------------------------------------------------------------
   # Step 7: PostToolUse Hook sets pr-audit-pending.json
@@ -454,7 +526,7 @@ EOF
   assert_json_field "$pending_file" ".stopRetries" "0" "Initial stopRetries must be 0"
 
   # ---------------------------------------------------------------------------
-  # Step 8: Stop Gate blocks premature stop requesting pr-auditor
+  # Step 8: Stop Gate blocks premature stop requesting pr-auditor, then pr-auditor dispatch runs
   # ---------------------------------------------------------------------------
   local p_stop
   p_stop=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], terminationReason: "NO_TOOL_CALL"}')
@@ -463,6 +535,26 @@ EOF
   assert_json_field "$out_stop" ".decision" "continue" "Stop gate must block premature exit with continue"
   assert_contains "$(printf '%s' "$out_stop" | jq -r '.reason')" "pr-auditor" "Stop gate reason must request pr-auditor"
   assert_json_field "$pending_file" ".stopRetries" "1" "stopRetries must be incremented to 1"
+
+  # Dispatch pr-auditor subagent
+  "$STAMP_GATE" dispatch --workspace "$repo" --role "PR Auditor" --type "pr-auditor" --tier "critical_architecture_or_audit"
+  local p_pr_auditor out_pr_auditor
+  p_pr_auditor=$(jq -nc --arg ws "$repo" '{
+    workspacePaths: [$ws],
+    toolCall: {
+      name: "invoke_subagent",
+      args: {
+        TypeName: "pr-auditor",
+        Role: "PR Auditor",
+        Model: "inherit",
+        Prompt: "Audit PR #42 across 7 dimensions."
+      }
+    }
+  }')
+  out_pr_auditor=$(printf '%s' "$p_pr_auditor" | "$PRE_SUBAGENT_GUARD")
+  assert_json_field "$out_pr_auditor" ".decision" "allow" "Dispatched pr-auditor subagent must be allowed"
+  assert_contains "$(printf '%s' "$out_pr_auditor" | jq -r '.overwrite.Prompt')" "[EFFORT_PROFILE: MAX" "pr-auditor dispatch must inject MAX effort header"
+  assert_json_field "$pending_file" ".auditDispatched" "true" "pr-auditor dispatch must mark auditDispatched true"
 
   # ---------------------------------------------------------------------------
   # Step 9: Clear PR audit stamp -> Stop Gate allows clean termination

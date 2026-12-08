@@ -1,7 +1,7 @@
 # Pull Request Mühendislik Rehberi: [Özellik / Düzeltme Başlığı]
 
 > [!IMPORTANT]
-> **Yazar / Ajan Kuralı (Yüzeysel Özet Yasağı):** Bu doküman, okuyucunun IDE'yi açmasına gerek kalmadan yapılan işi uçtan uca ve derinlemesine anlayabilmesini sağlayan kapsamlı bir mühendislik rehberidir. Tek satırlık yüzeysel madde özetleri, jenerik yer tutucu diyagram düğümleri ve atlanmış dosyalar `pre-command-guard.sh`, `canon-auditor` ve `pr-auditor` tarafından **PR engelleyici hata** olarak reddedilir. Yazıma başlamadan önce tüm köşeli parantez yer tutucularını gerçek proje bilgileriyle değiştirin ve bu uyarı kutusunu kaldırın.
+> **Yazar / Ajan Kuralı (Yüzeysel Özet Yasağı):** Bu doküman, kod donması ve `pr-review-pass.json` onayı sonrasında tek seferde üretilen kapsamlı bir mühendislik rehberidir. Tek satırlık yüzeysel madde özetleri, jenerik yer tutucu diyagram düğümleri ve atlanmış dosyalar `pre-command-guard.sh` ve `pr-auditor` tarafından **PR engelleyici hata** olarak reddedilir. Yazıma başlamadan önce tüm köşeli parantez yer tutucularını gerçek proje bilgileriyle değiştirin ve bu uyarı kutusunu kaldırın.
 
 ---
 
@@ -120,8 +120,8 @@ sequenceDiagram
   - Komut / Araç: `[playwright-e2e sıfır konsol hatası / ./scripts/mobile-logs.sh --platform ios|android]`
   - Gerçek Çıktı Özeti: `[0 pageerror, 0 console.error, 0 fatal crash]`
 - **Denetim Damgaları (`verify-pr-stamps`):**
-  - `canon-pass.json`: `PASS` (`codeTreeSha` eşleşti; Glossary, Flows ve Clean Architecture doğrulandı)
-  - `security-pass.json`: `PASS` (`Critical: 0`, `Important: 0`)
+  - `pr-review-pass.json`: `PASS` (`./scripts/stamp-gate.sh review --kind pre-pr --auto-stamp`, `codeTreeSha` eşleşti; Canon, Clean Architecture, 7-Yüzey Güvenlik ve TDD kapsamı doğrulandı)
+  - `ui-pass.json` *(UI değiştiyse ve Impeccable kuruluysa)*: `PASS` (`P0: 0`, `P1: 0`) veya `N/A`
 
 ---
 
