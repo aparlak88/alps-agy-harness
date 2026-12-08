@@ -42,6 +42,20 @@ def _record_pre_pr_consecutive_error(
         }
         atomic_write_json(state_dir, profile["stateFile"], cur_state)
 
+    _metrics_ws = state_dir.parents[2]
+    append_metric(
+        _metrics_ws,
+        {
+            "gate": "pre-pr",
+            "verdict": "error",
+            "round": completed_rounds + 1,
+            "tool": str(err_payload.get("provider") or ""),
+            "mode": str(err_payload.get("mode") or ""),
+            "branch": get_branch_name(_metrics_ws),
+            "circuitBreakerTripped": tripped,
+        },
+    )
+
     out_payload = dict(err_payload)
     out_payload["completedRounds"] = completed_rounds
     out_payload["maxRounds"] = MAX_PRE_PR_REVIEW_ROUNDS

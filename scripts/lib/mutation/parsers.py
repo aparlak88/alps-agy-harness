@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Normalize mutation tool reports to
+{score, killed, survived:[{file,line,mutator}], timeout, tool, mode} or {error}."""
+import json
+import re
+import xml.etree.ElementTree as ET
+
+
+def _result(tool, killed, survived, timeout):
+    total = killed + timeout + len(survived)
+    if total == 0:
+        return {"error": "report contains no mutants", "tool": tool}
+    score = round(100.0 * (killed + timeout) / total, 2)
+    if score == int(score):
+        score = int(score)
+    return {"score": score, "killed": killed, "survived": survived,
+            "timeout": timeout, "tool": tool, "mode": "tool"}
+
+
+def parse_stryker(text):
+    try:
+        data = json.loads(text)
+        files = data["files"]
+        killed = timeout = 0
+        survived = []
+        for fname, fdata in files.items():
+            for m in fdata.get("mutants", []):
+                st = m.get("status")
+                if st == "Killed":
+                    killed += 1
+                elif st == "Timeout":
+                    timeout += 1
+                elif st in ("Survived", "NoCoverage"):
+                    survived.append({"file": fname,
+                                     "line": m["location"]["start"]["line"],
+                                     "mutator": m.get("mutatorName", "unknown")})
+        return _result("stryker", killed, survived, timeout)
+    except Exception as e:  # noqa: BLE001 - never crash on bad input
+        return {"error": "malformed stryker report: %s" % e, "tool": "stryker"}
+
+
+def parse_pit(text):
+    try:
+        root = ET.fromstring(text)
+        if root.tag != "mutations":
+            raise ValueError("root element is %s" % root.tag)
+        killed = timeout = 0
+        survived = []
+        for m in root.findall("mutation"):
+            st = (m.get("status") or "").upper()
+            if st == "KILLED":
+                killed += 1
+            elif st == "TIMED_OUT":
+                timeout += 1
+            elif st in ("SURVIVED", "NO_COVERAGE"):
+                survived.append({"file": m.findtext("sourceFile", ""),
+                                 "line": int(m.findtext("lineNumber", "0")),
+                                 "mutator": (m.findtext("mutator", "") or "").split(".")[-1]})
+        return _result("pit", killed, survived, timeout)
+    except Exception as e:  # noqa: BLE001
+        return {"error": "malformed pit report: %s" % e, "tool": "pit"}
+
+
+def parse_muter(text):
+    try:
+        data = json.loads(text)
+        killed = timeout = 0
+        survived = []
+        for fr in data["fileReports"]:
+            for op in fr.get("appliedMutationOperators", []):
+                out = op.get("testSuiteOutcome")
+                mp = op.get("mutationPoint", {})
+                if out in ("failed", "killed"):
+                    killed += 1
+                elif out == "passed":
+                    survived.append({"file": mp.get("filePath", fr.get("fileName", "")),
+                                     "line": mp["position"]["line"],
+                                     "mutator": mp.get("mutationOperatorId") or op.get("mutationOperatorId", "unknown")})
+                elif out in ("runtimeError", "timeout"):
+                    timeout += 1
+        return _result("muter", killed, survived, timeout)
+    except Exception as e:  # noqa: BLE001
+        return {"error": "malformed muter report: %s" % e, "tool": "muter"}
+
+
+def parse_llm(text_or_obj):
+    """Agent-provided {killed:int|list, survived:[{file,line,mutator}|...]}."""
+    try:
+        data = json.loads(text_or_obj) if isinstance(text_or_obj, str) else text_or_obj
+        k = data["killed"]
+        killed = len(k) if isinstance(k, list) else int(k)
+        survived = []
+        for s in data.get("survived", []):
+            s = s if isinstance(s, dict) else {"mutator": str(s)}
+            survived.append({"file": s.get("file", ""), "line": int(s.get("line", 0)),
+                             "mutator": s.get("mutator", "llm")})
+        r = _result("llm", killed, survived, 0)
+        if "score" in r:
+            r["mode"] = "llm"
+        return r
+    except Exception as e:  # noqa: BLE001
+        return {"error": "malformed llm report: %s" % e, "tool": "llm"}
+
+
+def _parse_mutmut_text(text):
+    """Parse plain-text `mutmut results` output (v2 section style or v3 status lines)."""
+    killed = timeout = 0
+    survived = []
+    section = None
+    v3_re = re.compile(r"^([\w.\-/]+):\s*(killed|survived|timeout|suspicious)\s*$", re.IGNORECASE)
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m3 = v3_re.match(line)
+        if m3:
+            name, st = m3.group(1), m3.group(2).lower()
+            if st == "killed":
+                killed += 1
+            elif st == "timeout":
+                timeout += 1
+            else:
+                survived.append({"file": name.split(".")[0], "line": 0, "mutator": name})
+            continue
+        low = line.lower()
+        if low.startswith("survived"):
+            section = "survived"
+            continue
+        if low.startswith("killed"):
+            section = "killed"
+            continue
+        if low.startswith("timeout"):
+            section = "timeout"
+            continue
+        if low.startswith("suspicious"):
+            section = "survived"
+            continue
+        if low.startswith("----") or low.startswith("to apply"):
+            continue
+        if section in ("survived", "killed", "timeout") and ":" in line:
+            fname, ids_part = line.split(":", 1)
+            ids = [tok.strip() for tok in ids_part.split(",") if tok.strip()]
+            for tok in ids:
+                if section == "killed":
+                    killed += 1
+                elif section == "timeout":
+                    timeout += 1
+                else:
+                    survived.append({"file": fname.strip(), "line": 0, "mutator": "mutmut#%s" % tok})
+    return _result("mutmut", killed, survived, timeout)
+
+
+def parse_mutmut(text):
+    try:
+        stripped = text.strip() if isinstance(text, str) else ""
+        if stripped and not stripped.startswith("{"):
+            return _parse_mutmut_text(stripped)
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("expected JSON object")
+        killed = timeout = 0
+        survived = []
+        if "mutants" in data:
+            if not isinstance(data["mutants"], list):
+                raise ValueError("mutants must be a list")
+            for m in data["mutants"]:
+                if not isinstance(m, dict):
+                    raise ValueError("mutant entry must be an object")
+                st = str(m.get("status") or "").lower()
+                if st == "killed":
+                    killed += 1
+                elif st == "timeout":
+                    timeout += 1
+                elif st in ("survived", "suspicious"):
+                    survived.append({
+                        "file": str(m.get("file") or m.get("filename") or ""),
+                        "line": int(m.get("line") or m.get("line_number") or 0),
+                        "mutator": str(m.get("mutator") or m.get("name") or "unknown"),
+                    })
+        elif any(k in data for k in ("killed", "survived", "timeout")):
+            k = data.get("killed", 0)
+            killed = len(k) if isinstance(k, list) else int(k)
+            t = data.get("timeout", 0)
+            timeout = len(t) if isinstance(t, list) else int(t)
+            for s in data.get("survived", []) or []:
+                s = s if isinstance(s, dict) else {"mutator": str(s)}
+                survived.append({
+                    "file": str(s.get("file") or s.get("filename") or ""),
+                    "line": int(s.get("line") or s.get("line_number") or 0),
+                    "mutator": str(s.get("mutator") or s.get("name") or "unknown"),
+                })
+        else:
+            raise ValueError("missing mutants/killed/survived keys")
+        return _result("mutmut", killed, survived, timeout)
+    except Exception as e:  # noqa: BLE001
+        return {"error": "malformed mutmut report: %s" % e, "tool": "mutmut"}
+
+
+_GO_MUTESTING_RE = re.compile(
+    r'^(PASS|FAIL|TIMEOUT)\s+"([^"]+)"(?:\s+\(([^)]+)\))?'
+)
+
+
+_GO_HUNK_RE = re.compile(r"^@@\s+-(\d+)")
+_GO_TMP_PREFIX_RE = re.compile(r"^/tmp/go-mutesting-[^/]+/")
+
+
+def parse_go_mutesting(text):
+    try:
+        if not isinstance(text, str):
+            raise ValueError("expected text")
+        killed = timeout = 0
+        survived = []
+        last_fail = None
+        for raw in text.splitlines():
+            s = raw.strip()
+            m = _GO_MUTESTING_RE.match(s)
+            if m:
+                last_fail = None
+                status, target, mutator = m.group(1), m.group(2), m.group(3)
+                if status == "PASS":
+                    killed += 1
+                elif status == "TIMEOUT":
+                    timeout += 1
+                elif status == "FAIL":
+                    line = 0
+                    fpath = _GO_TMP_PREFIX_RE.sub("", target)
+                    if ":" in fpath:
+                        base_path, maybe_line = fpath.rsplit(":", 1)
+                        if maybe_line.isdigit():
+                            fpath, line = base_path, int(maybe_line)
+                    elif re.search(r"\.\d+$", fpath):
+                        fpath = re.sub(r"\.\d+$", "", fpath)
+                    entry = {
+                        "file": fpath,
+                        "line": line,
+                        "mutator": mutator or "go-mutesting",
+                    }
+                    survived.append(entry)
+                    last_fail = entry
+                continue
+            if last_fail is not None and last_fail["line"] == 0:
+                hm = _GO_HUNK_RE.match(s)
+                if hm:
+                    last_fail["line"] = int(hm.group(1))
+        return _result("go-mutesting", killed, survived, timeout)
+    except Exception as e:  # noqa: BLE001
+        return {"error": "malformed go-mutesting report: %s" % e, "tool": "go-mutesting"}
+
+
+def parse_cargo_mutants(text):
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict) or not isinstance(data.get("outcomes"), list):
+            raise ValueError("expected object with outcomes list")
+        killed = timeout = 0
+        survived = []
+        for oc in data["outcomes"]:
+            if not isinstance(oc, dict):
+                raise ValueError("outcome entry must be an object")
+            scen = oc.get("scenario")
+            if scen == "Baseline":
+                continue
+            mut = scen.get("Mutant") if isinstance(scen, dict) else None
+            if not isinstance(mut, dict):
+                continue
+            summary = str(oc.get("summary") or "")
+            if summary == "CaughtMutant":
+                killed += 1
+            elif summary == "Timeout":
+                timeout += 1
+            elif summary == "MissedMutant":
+                span = mut.get("span") or {}
+                start = span.get("start") or {}
+                survived.append({
+                    "file": str(mut.get("file") or ""),
+                    "line": int(start.get("line") or 0),
+                    "mutator": str(mut.get("genre") or mut.get("replacement") or "unknown"),
+                })
+        return _result("cargo-mutants", killed, survived, timeout)
+    except Exception as e:  # noqa: BLE001
+        return {"error": "malformed cargo-mutants report: %s" % e, "tool": "cargo-mutants"}
+
+
+PARSERS = {
+    "stryker": parse_stryker,
+    "pit": parse_pit,
+    "muter": parse_muter,
+    "mutmut": parse_mutmut,
+    "go-mutesting": parse_go_mutesting,
+    "cargo-mutants": parse_cargo_mutants,
+}
+
+
+def parse(name, text):
+    fn = PARSERS.get(name)
+    if fn is None:
+        return {"error": "unknown parser: %s" % name, "tool": name}
+    return fn(text)

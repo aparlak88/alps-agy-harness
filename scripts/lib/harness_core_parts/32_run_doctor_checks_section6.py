@@ -393,6 +393,8 @@ def build_session_start_payload(
                 stale_stamps.append("pr-review-pass")
             if tree_state.get("uiStampStatus") == "stale" and requires_ui_stamp(workspace)[0]:
                 stale_stamps.append("ui-pass")
+            if tree_state.get("mutationStampStatus") == "stale":
+                stale_stamps.append("mutation")
             if stale_stamps:
                 lines.append(
                     f"[DAEMON STAMP NOTICE] Stale PR stamp(s) for current HEAD ({', '.join(stale_stamps)}). Re-run pre-pr-readiness audits before gh pr create."

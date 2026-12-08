@@ -1,0 +1,1 @@
+{"id":"kotlin-pit","detect":["build.gradle","build.gradle.kts"],"check":"test -x ./gradlew || command -v gradle","run":"./gradlew pitest","report":"build/reports/pitest/**/mutations.xml","parser":"pit"}

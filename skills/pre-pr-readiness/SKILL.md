@@ -39,6 +39,19 @@ Tüm platform derleme ve testlerini `run-quiet.sh` üzerinden çalıştırıp he
 
 ---
 
+### Adım 1.5: Mutation Kapısı (`stamp-gate.sh mutation --auto-stamp`)
+Sıra: **TDD yeşil → mutation → Pre-PR**. Testler yeşilken değişen kaynak dosyalarda mutasyon testi çalıştırılır:
+```bash
+./scripts/stamp-gate.sh mutation --auto-stamp            # varsayılan eşik 70
+./scripts/stamp-gate.sh mutation --auto-stamp --threshold 80
+```
+- `pass` veya gerekçeli `skipped` → `.harness/state/<branch-slug>/mutation.json` (`codeTreeSha`'ya bağlı) damgalanır. `fail`, `error` ve `needs_llm` **asla** damgalanmaz.
+- `fail` (exit `1`): hayatta kalan mutantlar için testleri güçlendirin, commit edin ve **bir kez** yeniden çalıştırın. 2. `FAIL` (veya 3 ardışık `error`) → **`exit 43`** devre kesici: DURUN ve kullanıcıya eskalasyon yapın.
+- `needs_llm` (araç yok, exit `0`): 5–10 hedefli mutant üretip testleri çalıştırın, raporu yazın ve `--llm-report <dosya>` ile içeri alın (damga `mode: llm`).
+- Kod/test değişirse damga bayatlar; `verify-pr-stamps` geçerli `mutation.json` ister. `quick_fix` dalları muaftır.
+
+---
+
 ### Adım 2 (Koşullu): UI/Frontend Kalite ve Anti-Slop Kapısı (`stamp-gate.sh ui`)
 Bu adım **yalnızca** dal farkında üretim UI dosyaları (`.html`, `.tsx`, `.css`, `.scss`, `.component.ts`, `.xaml`, SwiftUI `Features`/`Views`, Compose `features`/`ui`) değiştiyse **VE** ortamda `impeccable` kuruluysa zorunludur (saf backend görevlerinde ve `impeccable` kurulu değilken atlanır):
 1. Impeccable `critique` / `audit` bulgularında `P0 = 0` ve `P1 = 0` olduğunu doğrulayın (`PRODUCT.md` / `DESIGN.md` uyumu dahil).
@@ -121,5 +134,6 @@ Damgaların güncel `codeTreeSha` özetiyle eşleştiğini doğrulayın:
 | **`codeTreeSha`** | `docs/walkthroughs/*` ve `docs/parking-lot.md` hariç tutularak hesaplanan, Pre-PR damgalarını kriptografik olarak kilitleyen ağaç özeti. |
 | **`exit 43` (Circuit Breaker)** | Birleşik Pre-PR incelemesinde 2. tur sonunda `FAIL` veya 3 ardışık hata oluştuğunda döngüyü durduran çıkış kodu. |
 | **Post-Freeze Walkthrough** | Tüm kod ve inceleme düzeltmeleri bitip `pr-review-pass.json` alındıktan sonra üretilen mühendislik PR rehberi. |
+| **`mutation.json`** | Değişen kaynak kodda mutasyon skorunun eşiği geçtiğini (veya gerekçeli `skipped`) `codeTreeSha`'ya bağlı kanıtlayan damga; `verify-pr-stamps` zorunlu kılar. |
 | **`pr-review-pass.json`** | Domain Canon, Clean Architecture, 7-Yüzey Güvenlik ve TDD test kapsamını tek geçişte onaylayan birleşik Pre-PR damgası. |
 | **`track.json` (`quick_fix`)** | Küçük düzeltme dallarını Pre-PR incelemesi ve Walkthrough zorunluluğundan muaf tutan dal bazlı durum kaydı. |

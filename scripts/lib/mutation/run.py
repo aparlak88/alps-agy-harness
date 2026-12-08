@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Language-agnostic mutation gate runner. See --help."""
+import argparse
+import datetime
+import glob
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import detect as detect_mod  # noqa: E402
+import parsers  # noqa: E402
+
+SRC_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cs", ".kt", ".kts", ".java", ".swift", ".py", ".go", ".rs")
+TEST_MARKS = ("/test/", "/tests/", "/__tests__/", ".test.", ".spec.", "test.", "tests.",
+              "spec.", "/androidtest/", "/uitests/")
+
+
+def is_source(path):
+    p = "/" + path.replace("\\", "/").lower()
+    if not p.endswith(SRC_EXT):
+        return False
+    base = p.rsplit("/", 1)[-1]
+    if "/node_modules/" in p or any(m in p for m in TEST_MARKS[:3] + TEST_MARKS[5:]):
+        return False
+    if ".test." in base or ".spec." in base or base.startswith("test_"):
+        return False
+    stem = base.rsplit(".", 1)[0]
+    return not (stem.endswith("test") or stem.endswith("tests") or stem.endswith("spec"))
+
+
+def changed_files(ws, base):
+    r = subprocess.run(["git", "diff", "--name-only", "%s...HEAD" % base], cwd=ws,
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return None, (r.stderr or "git diff failed").strip()
+    files = [f for f in r.stdout.splitlines() if f and is_source(f)
+             and os.path.isfile(os.path.join(ws, f))]
+    return files, ""
+
+
+def finish(res, args, code):
+    res.setdefault("generatedAt", datetime.datetime.now(datetime.timezone.utc)
+                   .strftime("%Y-%m-%dT%H:%M:%SZ"))
+    out = json.dumps(res, indent=2)
+    if args.json_out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.json_out)), exist_ok=True)
+        with open(args.json_out, "w") as f:
+            f.write(out + "\n")
+    print(out)
+    return code
+
+
+def base_result(args, **kw):
+    r = {"status": "skipped", "score": None, "threshold": args.threshold, "tool": None,
+         "mode": "skipped", "survived": [], "reason": ""}
+    r.update(kw)
+    return r
+
+
+def judge(res, parsed, args):
+    if "error" in parsed:
+        res.update(status="error", reason=parsed["error"], tool=parsed.get("tool"))
+        return 2
+    res.update(score=parsed["score"], tool=parsed["tool"], mode=parsed["mode"],
+               survived=parsed["survived"], killed=parsed["killed"], timeout=parsed["timeout"])
+    ok = parsed["score"] >= args.threshold
+    res["status"] = "pass" if ok else "fail"
+    res["reason"] = "score %.2f %s threshold %s" % (parsed["score"], ">=" if ok else "<",
+                                                    args.threshold)
+    return 0 if ok else 1
+
+
+_REPEAT_RE = re.compile(r"\{repeat:([^}]+)\}")
+
+
+def render_command(template, rel_files):
+    quoted = [shlex.quote(f) for f in rel_files]
+    cmd = template.replace("{changed_files}", ",".join(rel_files))
+    cmd = cmd.replace("{changed_files_space}", " ".join(quoted))
+
+    def _expand_repeat(match):
+        flag = match.group(1).strip()
+        return " ".join("%s %s" % (flag, q) for q in quoted)
+
+    return _REPEAT_RE.sub(_expand_repeat, cmd)
+
+
+def resolve_report_path(root, report_pattern):
+    full = os.path.join(root, report_pattern)
+    if any(ch in report_pattern for ch in ("*", "?", "[")):
+        matches = [p for p in glob.glob(full, recursive=True) if os.path.isfile(p)]
+        if not matches:
+            return None
+        return max(matches, key=os.path.getmtime)
+    return full if os.path.isfile(full) else None
+
+
+def clean_stale_reports(root, report_pattern):
+    full = os.path.join(root, report_pattern)
+    if any(ch in report_pattern for ch in ("*", "?", "[")):
+        for p in glob.glob(full, recursive=True):
+            if os.path.isfile(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    elif os.path.exists(full):
+        try:
+            os.remove(full)
+        except OSError:
+            pass
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Mutation gate runner")
+    ap.add_argument("--workspace", required=True)
+    ap.add_argument("--base", default="main")
+    ap.add_argument("--threshold", type=float, default=70)
+    ap.add_argument("--json-out")
+    ap.add_argument("--llm-fallback", action="store_true")
+    ap.add_argument("--llm-report")
+    args = ap.parse_args(argv)
+    if args.threshold == int(args.threshold):
+        args.threshold = int(args.threshold)
+    ws = os.path.abspath(args.workspace)
+
+    if args.llm_report:
+        res = base_result(args, mode="llm", tool="llm")
+        try:
+            with open(args.llm_report) as f:
+                parsed = parsers.parse_llm(f.read())
+        except OSError as e:
+            parsed = {"error": "cannot read llm report: %s" % e, "tool": "llm"}
+        return finish(res, args, judge(res, parsed, args))
+
+    files, err = changed_files(ws, args.base)
+    if files is None:
+        return finish(base_result(args, reason="cannot compute changed files: " + err), args, 0)
+    if not files:
+        return finish(base_result(args, reason="no changed source files", changedFiles=[]), args, 0)
+
+    prof = detect_mod.detect(ws)
+    reason = None
+    if prof is None:
+        reason = "no mutation profile matched"
+    else:
+        chk = subprocess.run(prof.get("check", "true"), shell=True, cwd=prof["_root"],
+                             capture_output=True, text=True)
+        if chk.returncode != 0:
+            reason = "tool not available for profile %s (check failed); not installing" % prof["id"]
+    if reason:
+        if args.llm_fallback:
+            res = base_result(args, status="needs_llm", mode="llm", reason=reason,
+                              changedFiles=files, instructions={
+                                  "task": "Generate 5-10 targeted mutants (e.g. flip conditionals, "
+                                          "change boundaries, remove calls) in the changed files, "
+                                          "run the relevant tests against each, then write a report.",
+                                  "changedFiles": files, "mutantCount": "5-10",
+                                  "reportFormat": {"killed": "int", "survived": [
+                                      {"file": "path", "line": 1, "mutator": "name"}]},
+                                  "ingest": "run.py --workspace DIR --llm-report FILE"})
+            return finish(res, args, 0)
+        return finish(base_result(args, reason=reason, changedFiles=files), args, 0)
+
+    root = prof["_root"]
+    report_pattern = prof["report"]
+    clean_stale_reports(root, report_pattern)
+    rel_files = [os.path.relpath(os.path.join(ws, f), root) for f in files]
+    cmd = render_command(prof["run"], rel_files)
+    res = base_result(args, mode="tool", tool=prof["id"], changedFiles=files)
+    try:
+        subprocess.run(cmd, shell=True, cwd=root, capture_output=True, text=True,
+                       timeout=int(prof.get("timeout", 1800)))
+    except subprocess.TimeoutExpired:
+        res.update(status="error", reason="mutation tool timed out")
+        return finish(res, args, 2)
+    report = resolve_report_path(root, report_pattern)
+    if not report:
+        parsed = {"error": "report not produced: %s" % report_pattern, "tool": prof["id"]}
+    else:
+        try:
+            with open(report) as f:
+                parsed = parsers.parse(prof["parser"], f.read())
+        except OSError as e:
+            parsed = {"error": "report not produced: %s" % e, "tool": prof["id"]}
+    code = judge(res, parsed, args)
+    res["tool"] = prof["id"]
+    return finish(res, args, code)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

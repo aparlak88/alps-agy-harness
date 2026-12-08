@@ -37,6 +37,9 @@ Usage:
   stamp-gate.sh security --verdict PASS|FAIL --critical <n> --important <n> [--audited-head <commit>] [--workspace <dir>]
   stamp-gate.sh tdd --verdict PASS|FAIL --critical-gaps <n> --important-gaps <n> --provider claude-cli|agy-cli|subagent --model <id> [--effort <level>] [--file <relpath> ...] [--workspace <dir>]
   stamp-gate.sh review --kind spec-plan|pre-pr|tdd [--provider claude|agy] [--model <id>] [--effort <level>] [--plan <path>] [--allow-file <relpath> ...] [--target <relpath> ...] [--reset-rounds] [--auto-stamp] [--workspace <dir>]
+  stamp-gate.sh mutation [--auto-stamp] [--threshold <n>] [--llm-report <file>] [--reset-rounds] [--workspace <dir>]
+  stamp-gate.sh lessons-suggest [--workspace <dir>]
+  stamp-gate.sh retro [--last <n>] [--out <file>] [--workspace <dir>]
   stamp-gate.sh ui --verdict PASS|FAIL --p0 <n> --p1 <n> [--target <relpath> ...] [--workspace <dir>]
   stamp-gate.sh context7 --package <name> --version <ver> --source locked|greenfield-latest [--workspace <dir>]
   stamp-gate.sh dispatch --role <role> --type <typeName> --tier <tier> [--parent-model <modelName>] [--effort LOW|MEDIUM|HIGH|XHIGH|MAX] [--conversation-id <id>] [--workspace <dir>]
@@ -128,6 +131,15 @@ case "$SUBCMD" in
     ;;
   review)
     cmd_review ${SUB_ARGS[@]+"${SUB_ARGS[@]}"}
+    ;;
+  mutation)
+    cmd_mutation ${SUB_ARGS[@]+"${SUB_ARGS[@]}"}
+    ;;
+  lessons-suggest)
+    cmd_lessons_suggest ${SUB_ARGS[@]+"${SUB_ARGS[@]}"}
+    ;;
+  retro)
+    cmd_retro ${SUB_ARGS[@]+"${SUB_ARGS[@]}"}
     ;;
   ui)
     cmd_ui ${SUB_ARGS[@]+"${SUB_ARGS[@]}"}
