@@ -9959,21 +9959,54 @@ def _materialize_pre_pr_diff_patch(
     state_dir: Path,
     filename: str,
 ) -> Path:
-    """Materialize ``git diff --name-status`` and unified ``git diff`` to a state patch file."""
+    """Materialize ``git diff --name-status``, a per-file line-offset index, and unified ``git diff``."""
     ns_res = _run_git_diff_safe(workspace, ["-c", "core.quotePath=true", "diff", "--name-status", diff_range])
     diff_res = _run_git_diff_safe(workspace, ["-c", "core.quotePath=true", "diff", diff_range])
     ns_body = ns_res.stdout.strip() if ns_res.returncode == 0 else f"(git diff --name-status failed: exit {ns_res.returncode})"
     diff_body = diff_res.stdout if diff_res.returncode == 0 else f"(git diff failed: exit {diff_res.returncode})\n"
     if not diff_body:
         diff_body = "(empty diff)\n"
-    content = (
-        f"# Diff Range: {diff_range}\n"
-        "# Changed Files (--name-status):\n"
-        f"{ns_body or '(none)'}\n\n"
-        "# Unified Diff:\n"
-        f"{diff_body}"
-    )
-    return _atomic_write_text(state_dir, filename, content)
+
+    diff_lines = diff_body.splitlines()
+    raw_sections: list[tuple[str, int, int, int, int]] = []
+    cur_label = ""
+    cur_start = 0
+    cur_add = 0
+    cur_del = 0
+    for idx, line in enumerate(diff_lines, start=1):
+        if line.startswith("diff --git "):
+            if cur_label:
+                raw_sections.append((cur_label, cur_start, idx - 1, cur_add, cur_del))
+            parts = line.split(" b/", 1)
+            cur_label = parts[1].strip() if len(parts) == 2 else line[len("diff --git ") :].strip()
+            cur_start = idx
+            cur_add = 0
+            cur_del = 0
+        elif cur_label:
+            if line.startswith("+") and not line.startswith("+++"):
+                cur_add += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                cur_del += 1
+    if cur_label:
+        raw_sections.append((cur_label, cur_start, len(diff_lines), cur_add, cur_del))
+
+    header_lines = [
+        f"# Diff Range: {diff_range}",
+        "# Changed Files (--name-status):",
+        *(ns_body.splitlines() if ns_body else ["(none)"]),
+        "",
+        "# Diff File Line Index (jump directly by StartLine..EndLine instead of sequential paging):",
+    ]
+    base_offset = len(header_lines) + (len(raw_sections) if raw_sections else 1) + 2
+    if raw_sections:
+        index_lines = [
+            f"L{s + base_offset}-L{e + base_offset} (+{a}/-{d}): {lbl}"
+            for lbl, s, e, a, d in raw_sections
+        ]
+    else:
+        index_lines = ["(no file sections)"]
+    full_lines = [*header_lines, *index_lines, "", "# Unified Diff:", *diff_lines]
+    return _atomic_write_text(state_dir, filename, "\n".join(full_lines) + "\n")
 
 
 def _format_prompt_path_list(label: str, items: list[str], limit: int = 50) -> str:
@@ -10054,7 +10087,7 @@ def _build_pre_pr_review_prompt(
         f"{plan_line}"
         f"{allowed_block}"
         f"{target_block}"
-        f"Branch diff patch (Read this first for full hunks and deleted files): {patch_str}\n\n"
+        f"Branch diff patch (Read lines 1-80 first for `# Changed Files` and `# Diff File Line Index`, then Read runtime/security/contract sections directly by line offset instead of paging sequentially through large deleted blocks): {patch_str}\n\n"
         "Use your read-only tools (Read, Grep, Glob) to inspect the branch diff patch and changed workspace files.\n"
         "Audit all 4 dimensions in a single pass:\n"
         "1. Intent, Scope Lock & YAGNI / Rule of Three: Verify changes align with the plan/intent, stay within allowedFiles (if specified), and avoid speculative bloat.\n"
@@ -10285,6 +10318,7 @@ def _invoke_external_review_cli(
     try:
         res = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             cwd=str(workspace),
             env=clean_env,
             capture_output=True,
@@ -10443,13 +10477,16 @@ def _run_pre_pr_external_review(
 
         lifecycle_reset = False
         last_pass_sha = str(raw_state.get("codeTreeSha") or (rounds[-1].get("codeTreeSha") if rounds else "") or "")
-        # 1. Post-PASS new commit automatically opens a fresh 2-round cycle.
+        # 1. Post-PASS new commit (or new commit after transient Round-0 CLI errors) resets fresh state.
         if latest_verdict == "PASS" and last_pass_sha and pre_sha != last_pass_sha:
             completed_rounds = 0
             consecutive_errors = 0
             breaker_tripped = False
             latest_verdict = ""
             rounds = []
+            lifecycle_reset = True
+        elif completed_rounds == 0 and not breaker_tripped and consecutive_errors > 0 and last_pass_sha and pre_sha != last_pass_sha:
+            consecutive_errors = 0
             lifecycle_reset = True
         # 2. Non-ancestor Round 1 head (rebase / commit --amend) resets to Round 1 Full Mode.
         elif completed_rounds == 1 and latest_verdict == "FAIL":
