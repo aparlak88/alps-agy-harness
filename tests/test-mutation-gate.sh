@@ -388,6 +388,24 @@ test_dirty_working_tree_fails_closed_and_never_stamps() {
   assert_eq 0 "$rc" "clean tree passes"
   [ -f "$(stamp_file "$r")" ] || { echo "clean tree must stamp" >&2; return 1; }
   [ ! -f "$r/reports/mutation/mutation.json" ] || { echo "tool report artifact must be cleaned up after parsing" >&2; return 1; }
+
+  # Mid-run dirty working tree (tool modifies src/a.ts during run) must exit 2 and never stamp
+  rm -f "$(stamp_file "$r")"
+  printf '{"id":"mid-dirty","check":"true","run":"mkdir -p reports/mutation && cp %s reports/mutation/mutation.json && echo //mid >> src/a.ts","report":"reports/mutation/mutation.json","parser":"stryker"}\n' "$FIX/stryker.json" > "$r/.harness/mutation.json"
+  rc=0
+  out="$(gate "$r" --auto-stamp 2>/dev/null)" || rc=$?
+  assert_eq 2 "$rc" "mid-run dirty working tree must exit 2"
+  assert_json_field "$out" .status error
+  [ ! -f "$(stamp_file "$r")" ] || { echo "mid-run dirty tree must never stamp" >&2; return 1; }
+  git -C "$r" checkout -- src/a.ts
+
+  # Mid-run HEAD movement (tool commits during run) must exit 2 and never stamp
+  printf '{"id":"mid-commit","check":"true","run":"mkdir -p reports/mutation && cp %s reports/mutation/mutation.json && git commit --allow-empty -qm mid","report":"reports/mutation/mutation.json","parser":"stryker"}\n' "$FIX/stryker.json" > "$r/.harness/mutation.json"
+  rc=0
+  out="$(gate "$r" --auto-stamp 2>/dev/null)" || rc=$?
+  assert_eq 2 "$rc" "mid-run HEAD movement must exit 2"
+  assert_json_field "$out" .status error
+  [ ! -f "$(stamp_file "$r")" ] || { echo "mid-run HEAD move must never stamp" >&2; return 1; }
 }
 
 test_local_git_merge_enforces_mutation_stamp() {

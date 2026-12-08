@@ -297,6 +297,14 @@ test_run_quotes_changed_files_against_shell_injection() {
   [ ! -e "$r/pwned" ] || { echo "shell injection occurred: pwned created" >&2; return 1; }
   # shellcheck disable=SC2016
   assert_contains "$(cat "$r/seen.txt")" 'src/a $(touch pwned).ts'
+  # Second-order {repeat:...} placeholder inside a filename must NOT be re-expanded
+  local evil2='src/a{repeat:;touch pwned2;}.ts'
+  echo 'export const z = 3;' > "$r/$evil2"
+  git -C "$r" add "$evil2" && git -C "$r" commit -qm "add repeat injection file"
+  rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main)" || rc=$?
+  assert_eq 0 "$rc"
+  [ ! -e "$r/pwned2" ] || { echo "second-order {repeat:} shell injection occurred!" >&2; return 1; }
 }
 
 test_run_git_diff_failure_returns_error() {

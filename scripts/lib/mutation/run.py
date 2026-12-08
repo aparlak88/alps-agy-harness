@@ -104,19 +104,24 @@ def judge(res, parsed, args):
     return 0 if ok else 1
 
 
-_REPEAT_RE = re.compile(r"\{repeat:([^}]+)\}")
+_PLACEHOLDER_RE = re.compile(r"\{changed_files_space\}|\{changed_files\}|\{repeat:([^}]+)\}")
 
 
 def render_command(template, rel_files):
     quoted = [shlex.quote(f) for f in rel_files]
-    cmd = template.replace("{changed_files}", shlex.quote(",".join(rel_files)))
-    cmd = cmd.replace("{changed_files_space}", " ".join(quoted))
+    joined_comma = shlex.quote(",".join(rel_files))
+    joined_space = " ".join(quoted)
 
-    def _expand_repeat(match):
+    def _replace(match):
+        tok = match.group(0)
+        if tok == "{changed_files}":
+            return joined_comma
+        if tok == "{changed_files_space}":
+            return joined_space
         flag = match.group(1).strip()
         return " ".join("%s %s" % (flag, q) for q in quoted)
 
-    return _REPEAT_RE.sub(_expand_repeat, cmd)
+    return _PLACEHOLDER_RE.sub(_replace, template)
 
 
 def resolve_report_path(root, report_pattern):
