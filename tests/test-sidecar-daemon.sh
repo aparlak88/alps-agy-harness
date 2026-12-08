@@ -897,9 +897,7 @@ EOF
   git -C "$repo" add app.ts
   git -C "$repo" commit -m "feat: app v1" --quiet
 
-  "$REPO_ROOT/scripts/stamp-gate.sh" canon --workspace "$repo" --verdict PASS >/dev/null
-  "$REPO_ROOT/scripts/stamp-gate.sh" security --workspace "$repo" --verdict PASS --critical 0 --important 0 >/dev/null
-  "$REPO_ROOT/scripts/stamp-gate.sh" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high >/dev/null
+  "$REPO_ROOT/scripts/stamp-gate.sh" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high >/dev/null
 
   HARNESS_DAEMON_SOCK="$sock_path" \
   HARNESS_DAEMON_DATA_DIR="$data_dir" \
@@ -915,8 +913,8 @@ EOF
     "http://localhost/event/workspace-touch" >/dev/null
 
   local tree_cache="$repo/.harness/cache/tree-state.json"
-  _wait_for_file_jq "$tree_cache" '.canonStampValid == true and .securityStampValid == true and .tddStampValid == true and .tddStampStatus == "fresh"' 40 || {
-    echo "tree-state.json should report fresh stamps" >&2
+  _wait_for_file_jq "$tree_cache" '.prReviewStampValid == true and .prReviewStampStatus == "fresh" and .track == "" and .prePrCircuitBreakerTripped == false and (has("canonStampStatus") | not) and (has("securityStampStatus") | not) and (has("tddStampStatus") | not)' 40 || {
+    echo "tree-state.json should report fresh prReviewStampStatus and omit legacy canon/security/tdd fields: $(cat "$tree_cache" 2>/dev/null || true)" >&2
     return 1
   }
 
@@ -926,17 +924,26 @@ EOF
 
   local new_head
   new_head=$(git -C "$repo" rev-parse HEAD)
-  _wait_for_file_jq "$tree_cache" ".headOid == \"$new_head\" and .canonStampStatus == \"stale\" and .securityStampStatus == \"stale\" and .securityStampValid == false and .tddStampStatus == \"stale\"" 50 || {
-    echo "tree-state.json did not invalidate stale stamps (including securityStampStatus) after new commit" >&2
+  _wait_for_file_jq "$tree_cache" ".headOid == \"$new_head\" and .prReviewStampStatus == \"stale\" and .prReviewStampValid == false" 50 || {
+    echo "tree-state.json did not invalidate stale prReviewStampStatus after new commit" >&2
     return 1
   }
 
   local start_out start_msg
   start_out=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | HARNESS_DAEMON_SOCK="$sock_path" "$SESSION_START")
   start_msg=$(printf '%s' "$start_out" | jq -r '.injectSteps[0].systemMessage.systemMessage')
-  assert_contains "$start_msg" "[DAEMON STAMP NOTICE]" "SessionStart must warn when stamps are stale"
-  assert_contains "$start_msg" "security-pass" "SessionStart stale stamp notice must include security-pass"
-  assert_contains "$start_msg" "tdd-pass" "SessionStart stale stamp notice must include tdd-pass"
+  assert_contains "$start_msg" "[DAEMON STAMP NOTICE]" "SessionStart must warn when pr-review-pass is stale"
+  assert_contains "$start_msg" "pr-review-pass" "SessionStart stale stamp notice must include pr-review-pass"
+  assert_not_contains "$start_msg" "canon-pass" "SessionStart must omit removed canon-pass"
+  assert_not_contains "$start_msg" "security-pass" "SessionStart must omit removed security-pass"
+  assert_not_contains "$start_msg" "tdd-pass" "SessionStart must omit removed tdd-pass"
+
+  # Stamp pr-review-pass BEFORE Walkthrough commit -> Walkthrough commit keeps prReviewStampStatus == fresh!
+  "$REPO_ROOT/scripts/stamp-gate.sh" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high >/dev/null
+  _wait_for_file_jq "$tree_cache" '.prReviewStampStatus == "fresh" and .prReviewStampValid == true' 50 || {
+    echo "tree-state.json did not refresh after pr-review stamp" >&2
+    return 1
+  }
 
   mkdir -p "$repo/docs/walkthroughs"
   cat << 'EOF' > "$repo/docs/walkthroughs/2026-11-19-stamps.md"
@@ -969,13 +976,34 @@ EOF
 
   local latest_head old_sha
   latest_head=$(git -C "$repo" rev-parse HEAD)
-  _wait_for_file_jq "$tree_cache" ".headOid == \"$latest_head\"" 50 || {
-    echo "tree-state.json did not advance to walkthrough commit HEAD" >&2
+  _wait_for_file_jq "$tree_cache" ".headOid == \"$latest_head\" and .prReviewStampStatus == \"fresh\" and .prReviewStampValid == true" 50 || {
+    echo "tree-state.json did not preserve fresh prReviewStampStatus after walkthrough commit: $(cat "$tree_cache" 2>/dev/null || true)" >&2
     return 1
   }
-  old_sha=$(jq -r '.canonStampSha' "$tree_cache")
-  jq -c --arg head "$latest_head" --arg sha "$old_sha" \
-    '.headOid = $head | .codeTreeSha = $sha | .canonStampValid = true | .securityStampValid = true' \
+  _wait_for_file_jq "$repo/.harness/cache/doc-validation.json" \
+    '.docs["docs/walkthroughs/2026-11-19-stamps.md"].walkthroughValid == true' 50 || {
+    echo "doc-validation.json did not cache walkthroughValid == true" >&2
+    return 1
+  }
+
+  local pr_allow_out
+  pr_allow_out=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "gh pr create --fill"}}}' \
+    | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD")
+  assert_json_field "$pr_allow_out" ".decision" "allow" "Fresh pr-review-pass + cached walkthroughValid must allow gh pr create"
+
+  # Code edit after pr-review-pass turns stamp stale; forging tree-state cache must NEVER bypass gate
+  echo "export const v = 3;" > "$repo/app.ts"
+  git -C "$repo" add app.ts
+  git -C "$repo" commit -m "feat: app v3" --quiet
+  local v3_head
+  v3_head=$(git -C "$repo" rev-parse HEAD)
+  _wait_for_file_jq "$tree_cache" ".headOid == \"$v3_head\" and .prReviewStampStatus == \"stale\"" 50 || {
+    echo "tree-state.json did not become stale on app v3 commit" >&2
+    return 1
+  }
+  old_sha=$(jq -r '.prReviewStampSha' "$tree_cache")
+  jq -c --arg head "$v3_head" --arg sha "$old_sha" \
+    '.headOid = $head | .codeTreeSha = $sha | .prReviewStampValid = true | .prReviewStampStatus = "fresh"' \
     "$tree_cache" > "$tree_cache.tmp"
   mv "$tree_cache.tmp" "$tree_cache"
 
@@ -990,63 +1018,33 @@ EOF
   assert_json_field "$pr_cold_out" ".decision" "deny" "Forged same-headOid tree-state cache must never allow gh pr create under cold fallback"
   assert_contains "$(printf '%s' "$pr_cold_out" | jq -r '.reason')" "PR stamps verification failed" "PR deny reason must reach stamp verification (cold)"
 
-  "$REPO_ROOT/scripts/stamp-gate.sh" canon --workspace "$repo" --verdict PASS >/dev/null
-  "$REPO_ROOT/scripts/stamp-gate.sh" security --workspace "$repo" --verdict PASS --critical 0 --important 0 >/dev/null
-  "$REPO_ROOT/scripts/stamp-gate.sh" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high >/dev/null
-
-  _wait_for_file_jq "$repo/.harness/cache/tree-state.json" '.tddStampStatus == "fresh" and .tddStampValid == true' 50 \
-    || { echo "tree-state.json did not record fresh tddStampStatus" >&2; return 1; }
-  _wait_for_file_jq "$repo/.harness/cache/doc-validation.json" \
-    '.docs["docs/walkthroughs/2026-11-19-stamps.md"].walkthroughValid == true' 50 || {
-    echo "doc-validation.json did not cache walkthroughValid == true" >&2
+  # Circuit breaker state in pre-pr-review.json propagates to tree-state.json and triggers [PRE-PR CIRCUIT BREAKER]
+  local state_dir
+  state_dir="$repo/.harness/state/feat-stamps"
+  jq -nc '{status:"circuit_breaker_tripped",kind:"pre-pr",completedRounds:2,maxRounds:2,consecutiveErrors:0,circuitBreakerTripped:true,latestVerdict:"FAIL",rounds:[]}' \
+    > "$state_dir/pre-pr-review.json"
+  _wait_for_file_jq "$tree_cache" '.prePrCircuitBreakerTripped == true' 50 || {
+    echo "tree-state.json did not detect pre-pr-review.json circuitBreakerTripped=true" >&2
     return 1
   }
-  _wait_for_file_jq "$tree_cache" '.canonStampValid == true and .securityStampValid == true' 50 || {
-    echo "tree-state.json did not refresh after re-stamping" >&2
+  local cb_msg
+  cb_msg=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | HARNESS_DAEMON_SOCK="$sock_path" "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  assert_contains "$cb_msg" "[PRE-PR CIRCUIT BREAKER]" "SessionStart must emit [PRE-PR CIRCUIT BREAKER] when prePrCircuitBreakerTripped is true"
+
+  # Resetting rounds clears prePrCircuitBreakerTripped in daemon tree-state.json; quick_fix updates track and suppresses [DAEMON STAMP NOTICE] even when prReviewStampStatus == stale
+  "$REPO_ROOT/scripts/stamp-gate.sh" pr-review --reset-rounds --workspace "$repo" >/dev/null
+  _wait_for_file_jq "$tree_cache" '.prePrCircuitBreakerTripped == false' 50 || {
+    echo "tree-state.json did not clear prePrCircuitBreakerTripped after pr-review --reset-rounds" >&2
     return 1
   }
-
-  local pr_allow_out
-  pr_allow_out=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "gh pr create --fill"}}}' \
-    | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD")
-  assert_json_field "$pr_allow_out" ".decision" "allow" "Valid stamps + cached walkthroughValid must allow gh pr create"
-
-  # Test-only commit after fresh stamps must keep securityStampStatus==fresh in daemon cache while turning canon/tdd stale
-  mkdir -p "$repo/tests"
-  echo 'export const tested = true;' > "$repo/tests/only-unit.test.ts"
-  cat << 'EOF' >> "$repo/docs/walkthroughs/2026-11-19-stamps.md"
-EOF
-  python3 -B - "$repo/docs/walkthroughs/2026-11-19-stamps.md" <<'PY'
-import sys
-from pathlib import Path
-p = Path(sys.argv[1])
-txt = p.read_text(encoding="utf-8")
-insert = """### `tests/only-unit.test.ts` — [ÜRETİLDİ] (`Tests`)
-- **Ne Değişti / Ne Üretildi:** Güvenlik ağacı SHA izolasyonunu kanıtlamak için yalıtımlı birim testi dosyası üretildi.
-- **Neden Değişti / Neden Üretildi:** Yalnızca test değişikliğinde security-pass.json tazeliğinin korunduğunu doğrulamak için eklendi.
-
-"""
-p.write_text(txt.replace("## Teknik Terimler Sözlüğü", insert + "## Teknik Terimler Sözlüğü"), encoding="utf-8")
-PY
-  git -C "$repo" add tests/only-unit.test.ts docs/walkthroughs/2026-11-19-stamps.md
-  git -C "$repo" commit -m "test: add unit test without changing security surface" --quiet
-  local test_only_head
-  test_only_head=$(git -C "$repo" rev-parse HEAD)
-  _wait_for_file_jq "$tree_cache" \
-    ".headOid == \"$test_only_head\" and .canonStampStatus == \"stale\" and .tddStampStatus == \"stale\" and .securityStampStatus == \"fresh\" and .securityStampValid == true" 50 || {
-    echo "Daemon tree-state did not keep securityStampStatus==fresh on test-only commit: $(cat "$tree_cache" 2>/dev/null || true)" >&2
+  "$REPO_ROOT/scripts/stamp-gate.sh" quick-fix --confidence 0.96 --workspace "$repo" >/dev/null
+  _wait_for_file_jq "$tree_cache" '.track == "quick_fix" and .prePrCircuitBreakerTripped == false and .prReviewStampStatus == "stale"' 50 || {
+    echo "tree-state.json did not record track=quick_fix while prReviewStampStatus=stale: $(cat "$tree_cache" 2>/dev/null || true)" >&2
     return 1
   }
-  "$REPO_ROOT/scripts/stamp-gate.sh" canon --workspace "$repo" --verdict PASS >/dev/null
-  "$REPO_ROOT/scripts/stamp-gate.sh" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high >/dev/null
-  _wait_for_file_jq "$tree_cache" '.canonStampValid == true and .securityStampValid == true and .tddStampValid == true' 50 || {
-    echo "tree-state.json did not report all fresh after canon+tdd restamp only" >&2
-    return 1
-  }
-  local pr_after_test_out
-  pr_after_test_out=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "gh pr create --fill"}}}' \
-    | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD")
-  assert_json_field "$pr_after_test_out" ".decision" "allow" "Re-stamping only canon+tdd after test-only commit must allow gh pr create without re-running security"
+  local qf_msg
+  qf_msg=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | HARNESS_DAEMON_SOCK="$sock_path" "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  assert_not_contains "$qf_msg" "[DAEMON STAMP NOTICE]" "SessionStart must suppress [DAEMON STAMP NOTICE] when track == quick_fix"
 
   # TDD-I4 & S-M12: Empty securityTreeSha in cached treeState triggers rebuild, same-headOid cache reuse preserves securityTreeSha, and chmod 0644 on reference-transaction updates health.json
   jq -c '.securityTreeSha = ""' "$tree_cache" > "$tree_cache.tmp" && mv "$tree_cache.tmp" "$tree_cache"
@@ -1726,9 +1724,7 @@ sequenceDiagram
 | AdminPage | Yönetici paneli kök modülü |
 EOF
 
-  "$REPO_ROOT/scripts/stamp-gate.sh" canon --workspace "$wt_admin" --verdict PASS --allow-file "src/AdminPage.ts" >/dev/null
-  "$REPO_ROOT/scripts/stamp-gate.sh" security --workspace "$wt_admin" --verdict PASS --critical 0 --important 0 >/dev/null
-  "$REPO_ROOT/scripts/stamp-gate.sh" tdd --workspace "$wt_admin" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high >/dev/null
+  "$REPO_ROOT/scripts/stamp-gate.sh" pr-review --workspace "$wt_admin" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/AdminPage.ts" >/dev/null
 
   HARNESS_DAEMON_SOCK="$sock_path" \
   HARNESS_DAEMON_DATA_DIR="$data_dir" \

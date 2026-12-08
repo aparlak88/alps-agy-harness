@@ -672,10 +672,8 @@ EOF
   out_no_stamps=$(printf '%s' "$p_pr_create" | "$PRE_COMMAND_GUARD")
   assert_json_field "$out_no_stamps" ".decision" "deny" "Missing stamps must deny gh pr create"
 
-  # Create valid stamps for current codeTreeSha
-  "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
-  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
-  "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
+  # Create valid pr-review-pass.json for current codeTreeSha
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --workspace "$repo"
 
   # Check 5: Drive-by modified file outside allowedFiles -> deny (even if documented in walkthrough)
   mkdir -p "$repo/src"
@@ -692,23 +690,18 @@ open(p, "w", encoding="utf-8").write(s.replace("## 4. Kritik İş Mantığı", e
 '
   git -C "$repo" add src/unrelated.ts docs/walkthroughs/01-feature.md
   git -C "$repo" commit -m "drive by edit" --quiet
-  # Restamp canon with allowedFiles restricting to src.js (current sha, but unrelated.ts not in allowedFiles)
-  "$STAMP_GATE" canon --verdict PASS --allow-file "src.js" --workspace "$repo"
-  # Re-stamp security & tdd for current sha so stamps are fresh, but allowedFiles violation remains
-  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
-  "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
+  # Restamp pr-review-pass.json with allowedFiles restricting to src.js (current sha, but unrelated.ts not in allowedFiles)
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src.js" --workspace "$repo"
 
   local out_driveby
   out_driveby=$(printf '%s' "$p_pr_create" | "$PRE_COMMAND_GUARD")
   assert_json_field "$out_driveby" ".decision" "deny" "Drive-by file outside allowedFiles must deny"
   assert_contains "$(printf '%s' "$out_driveby" | jq -r '.reason')" "allowedFiles"
 
-  # Now fix: revert drive-by commit, update stamps to match HEAD
+  # Now fix: revert drive-by commit, update pr-review-pass.json to match HEAD
   git -C "$repo" reset --hard HEAD~1 --quiet
 
-  "$STAMP_GATE" canon --verdict PASS --allow-file "src.js" --workspace "$repo"
-  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
-  "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src.js" --workspace "$repo"
 
   # All 5 checks satisfied -> allow!
   local out_all_pass
@@ -750,14 +743,12 @@ EOF
   p_pr_create=$(jq -nc --arg ws "$repo" --arg cmd "gh pr create --fill" \
     '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}')
 
-  # Stamp canon & security upfront so walkthrough gate is isolated
-  "$STAMP_GATE" canon --verdict PASS \
+  # Stamp pr-review-pass.json upfront so walkthrough gate is isolated
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high \
     --allow-file "src/OrderService.ts" \
     --allow-file "src/OrderRepository.ts" \
     --allow-file "src/LegacyHelper.ts" \
     --workspace "$repo"
-  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
-  "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
 
   # Case 1: Walkthrough has 2 Mermaids + Glossary, but NO '## Dosya Bazlı Değişiklik Analizi' heading -> deny
   cat << 'EOF' > "$repo/docs/walkthroughs/2026-11-12-orders.md"
@@ -1184,9 +1175,7 @@ EOF
   git -C "$repo" add src/Feature.ts
   git -C "$repo" commit -m "feat: add Feature.ts" --quiet
 
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Feature.ts"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Feature.ts"
 
   local p_pr_create
   p_pr_create=$(jq -nc --arg ws "$repo" --arg cmd "gh pr create --fill" \
@@ -1428,9 +1417,7 @@ sequenceDiagram
 EOF
   git -C "$wt_feat" add src/Feature.ts docs/walkthroughs/2026-11-26-cwd.md
   git -C "$wt_feat" commit -m "feat: add feature and walkthrough" --quiet
-  "$STAMP_GATE" canon --workspace "$wt_feat" --verdict PASS --allow-file "src/Feature.ts"
-  "$STAMP_GATE" security --workspace "$wt_feat" --verdict PASS --critical 0 --important 0
-  "$STAMP_GATE" tdd --workspace "$wt_feat" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$wt_feat" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Feature.ts"
 
   local out_pr_wt out_post_pr pending_wt
   out_pr_wt=$(jq -nc --arg ws "$main_repo" --arg cwd "$wt_feat" \
@@ -1513,9 +1500,7 @@ EOF
   git -C "$repo" add src/ui/Card.tsx docs/walkthroughs/2026-11-26-ui-card.md
   git -C "$repo" commit -m "feat: add Card.tsx and walkthrough" --quiet
 
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/ui/Card.tsx"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/ui/Card.tsx"
 
   local p_pr p_merge out_pr_no_imp out_pr_deny out_merge_deny out_pr_allow out_merge_allow
   p_pr=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "gh pr create --fill"}}}')
@@ -1591,22 +1576,22 @@ EOF
   done
 }
 
-test_tdd_gate_blocks_code_pr_and_merge_but_allows_doc_only() {
+test_pr_review_pass_gate_and_tamper_checks_on_pr_and_local_merge() {
   local repo
   repo=$(make_temp_repo)
   cat << 'EOF' > "$repo/README.md"
-# TDD Gate Test
+# Unified Pre-PR Gate Test
 
 ## Teknik Terimler Sözlüğü
 
 | Terim | Açıklama |
 | :--- | :--- |
-| TDD | Test güdümlü geliştirme |
+| pr-review-pass | Birleşik Pre-PR damga dosyası |
 EOF
   git -C "$repo" add README.md
   git -C "$repo" commit -m "chore: init" --quiet
 
-  # 1. Code branch without tdd-pass.json -> both gh pr create and local git merge denied
+  # 1. Code branch with ONLY legacy canon/security/tdd stamps (no pr-review-pass.json) -> both gh pr create and local merge denied
   git -C "$repo" checkout -b "feat/calc" --quiet
   mkdir -p "$repo/src" "$repo/docs/walkthroughs"
   echo "export const add = (a: number, b: number) => a + b;" > "$repo/src/Calc.ts"
@@ -1627,170 +1612,84 @@ sequenceDiagram
 
 ### `src/Calc.ts` — [ÜRETİLDİ] (`Domain`)
 - **Ne Değişti / Ne Üretildi?:** Toplama işlemini gerçekleştiren saf `add` fonksiyonu `src/Calc.ts` dosyasına eklendi.
-- **Neden Değişti / Neden Üretildi?:** Kod değişikliği içeren dallarda `tdd-pass.json` PR ve yerel merge kapısını doğrulamak için üretildi.
+- **Neden Değişti / Neden Üretildi?:** Kod değişikliği içeren dallarda birleşik `pr-review-pass.json` PR ve yerel merge kapısını doğrulamak için üretildi.
 
 ## Teknik Terimler Sözlüğü
 
 | Terim | Açıklama |
 | :--- | :--- |
-| TDD | Test güdümlü geliştirme |
+| pr-review-pass | Birleşik Pre-PR damga dosyası |
 EOF
   git -C "$repo" add src/Calc.ts docs/walkthroughs/2026-11-26-calc.md
   git -C "$repo" commit -m "feat: add Calc" --quiet
   "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Calc.ts"
   "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
+  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
 
   local p_pr p_merge out_pr_deny out_merge_deny out_pr_allow out_merge_allow
   p_pr=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "gh pr create --fill"}}}')
   p_merge=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "git merge feat/calc"}}}')
 
   out_pr_deny=$(printf '%s' "$p_pr" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_pr_deny" ".decision" "deny" "gh pr create must deny without tdd-pass.json when code changed"
-  assert_contains "$(printf '%s' "$out_pr_deny" | jq -r '.reason')" "tdd stamp"
+  assert_json_field "$out_pr_deny" ".decision" "deny" "gh pr create must deny without pr-review-pass.json even when legacy canon/security/tdd exist"
+  assert_contains "$(printf '%s' "$out_pr_deny" | jq -r '.reason')" "pr-review stamp"
 
   git -C "$repo" checkout main --quiet
   out_merge_deny=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_merge_deny" ".decision" "deny" "Local merge must deny without tdd-pass.json when code changed"
-  assert_contains "$(printf '%s' "$out_merge_deny" | jq -r '.reason')" "tdd-pass.json"
+  assert_json_field "$out_merge_deny" ".decision" "deny" "Local merge must deny without pr-review-pass.json"
+  assert_contains "$(printf '%s' "$out_merge_deny" | jq -r '.reason')" "pr-review-pass.json"
 
-  # 2. Stamp tdd-pass.json -> both gh pr create and local git merge allow
+  # 2. Remove legacy stamps and stamp ONLY pr-review-pass.json -> both gh pr create and local git merge allow
+  rm -f "$repo/.harness/state/feat-calc/canon-pass.json" \
+        "$repo/.harness/state/feat-calc/security-pass.json" \
+        "$repo/.harness/state/feat-calc/tdd-pass.json"
   git -C "$repo" checkout feat/calc --quiet
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Calc.ts"
+
   out_pr_allow=$(printf '%s' "$p_pr" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_pr_allow" ".decision" "allow" "gh pr create must allow after tdd-pass.json stamp"
+  assert_json_field "$out_pr_allow" ".decision" "allow" "gh pr create must allow with pr-review-pass.json alone (no legacy canon/security/tdd)"
 
   git -C "$repo" checkout main --quiet
   out_merge_allow=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_merge_allow" ".decision" "allow" "Local merge must allow after tdd-pass.json stamp"
+  assert_json_field "$out_merge_allow" ".decision" "allow" "Local merge must allow with pr-review-pass.json alone"
 
-  # 2b. C3 & I2: Local merge must deny security-pass.json and tdd-pass.json tamper/missing/stale states
-  git -C "$repo" checkout main --quiet
-  local sec_file="$repo/.harness/state/feat-calc/security-pass.json"
-  local out_sec_fail out_sec_imp out_sec_stale out_sec_missing
-  jq -c '.verdict = "FAIL" | .criticalCount = 0 | .importantCount = 0' "$sec_file" > "$sec_file.tmp" && mv "$sec_file.tmp" "$sec_file"
-  out_sec_fail=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_sec_fail" ".decision" "deny" "Local merge must deny FAIL security-pass.json"
-  assert_contains "$(printf '%s' "$out_sec_fail" | jq -r '.reason')" "security-pass.json"
+  # 3. Local merge must deny pr-review-pass.json tamper/non-zero/stale/allowedFiles states
+  local pr_file="$repo/.harness/state/feat-calc/pr-review-pass.json"
+  local valid_pr_json out_fail out_imp out_bool out_str out_stale out_missing
+  valid_pr_json=$(cat "$pr_file")
 
-  jq -c '.verdict = "PASS" | .criticalCount = 0 | .importantCount = 1' "$sec_file" > "$sec_file.tmp" && mv "$sec_file.tmp" "$sec_file"
-  out_sec_imp=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_sec_imp" ".decision" "deny" "Local merge must deny importantCount=1 security-pass.json"
-  assert_contains "$(printf '%s' "$out_sec_imp" | jq -r '.reason')" "security-pass.json"
+  jq -c '.verdict = "FAIL" | .criticalCount = 0 | .importantCount = 0' <<<"$valid_pr_json" > "$pr_file"
+  out_fail=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_fail" ".decision" "deny" "Local merge must deny FAIL pr-review-pass.json"
+  assert_contains "$(printf '%s' "$out_fail" | jq -r '.reason')" "pr-review-pass.json"
 
-  jq -c '.verdict = "PASS" | .criticalCount = 0 | .importantCount = 0 | .securityTreeSha = "0000000000000000000000000000000000000000"' "$sec_file" > "$sec_file.tmp" && mv "$sec_file.tmp" "$sec_file"
-  out_sec_stale=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_sec_stale" ".decision" "deny" "Local merge must deny stale securityTreeSha security-pass.json"
-  assert_contains "$(printf '%s' "$out_sec_stale" | jq -r '.reason')" "securityTreeSha"
+  jq -c '.verdict = "PASS" | .criticalCount = 0 | .importantCount = 1' <<<"$valid_pr_json" > "$pr_file"
+  out_imp=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_imp" ".decision" "deny" "Local merge must deny importantCount=1 pr-review-pass.json"
 
-  rm -f "$sec_file"
-  out_sec_missing=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_sec_missing" ".decision" "deny" "Local merge must deny missing security-pass.json"
-  assert_contains "$(printf '%s' "$out_sec_missing" | jq -r '.reason')" "security-pass.json"
+  jq -c '.verdict = "PASS" | .criticalCount = true | .importantCount = 0' <<<"$valid_pr_json" > "$pr_file"
+  out_bool=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_bool" ".decision" "deny" "Local merge must deny boolean criticalCount in pr-review-pass.json"
 
-  git -C "$repo" checkout feat/calc --quiet
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
+  jq -c '.verdict = "PASS" | .criticalCount = 0 | .importantCount = "0"' <<<"$valid_pr_json" > "$pr_file"
+  out_str=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_str" ".decision" "deny" "Local merge must deny string importantCount in pr-review-pass.json"
 
-  # Verify test-only commit keeps security-pass.json valid (only canon + tdd refreshed -> local merge allows)
-  mkdir -p "$repo/tests"
-  echo "export const testCalc = () => true;" > "$repo/tests/calc.test.ts"
-  cat << 'EOF' > "$repo/docs/walkthroughs/2026-11-26-calc.md"
-# Calc Walkthrough
+  jq -c '.verdict = "PASS" | .criticalCount = 0 | .importantCount = 0 | .codeTreeSha = "0000000000000000000000000000000000000000"' <<<"$valid_pr_json" > "$pr_file"
+  out_stale=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_stale" ".decision" "deny" "Local merge must deny stale codeTreeSha pr-review-pass.json"
 
-```mermaid
-flowchart LR
-  Calc --> Tests
-```
+  jq -c '.allowedFiles = ["src/OtherOnly.ts"]' <<<"$valid_pr_json" > "$pr_file"
+  local out_merge_scope
+  out_merge_scope=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_merge_scope" ".decision" "deny" "Local merge must deny file outside pr-review-pass.json allowedFiles"
+  assert_contains "$(printf '%s' "$out_merge_scope" | jq -r '.reason')" "allowedFiles"
 
-```mermaid
-sequenceDiagram
-  Test->>Calc: verify()
-```
+  rm -f "$pr_file"
+  out_missing=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_missing" ".decision" "deny" "Local merge must deny missing pr-review-pass.json"
 
-## Dosya Bazlı Değişiklik Analizi
-
-### `src/Calc.ts` — [ÜRETİLDİ] (`Domain`)
-- **Ne Değişti / Ne Üretildi?:** `add` ve hesaplama fonksiyonları eklendi.
-- **Neden Değişti / Neden Üretildi?:** TDD gereği kod değişikliği ayrıştırıldı.
-
-### `tests/calc.test.ts` — [ÜRETİLDİ] (`Tests`)
-- **Ne Değişti / Ne Üretildi?:** `testCalc` birim testi eklendi.
-- **Neden Değişti / Neden Üretildi?:** Test-only commit sonrası `security-pass.json` tazeliğinin korunduğunu doğrulamak için eklendi.
-
-## Teknik Terimler Sözlüğü
-
-| Terim | Açıklama |
-| :--- | :--- |
-| SecurityTreeSha | Yalnızca üretim ve kanca yüzeylerini izleyen özet |
-EOF
-  git -C "$repo" add tests/calc.test.ts docs/walkthroughs/2026-11-26-calc.md
-  git -C "$repo" commit -m "test: add calc unit test" --quiet
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Calc.ts" --allow-file "tests/calc.test.ts"
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
-  git -C "$repo" checkout main --quiet
-  local out_merge_test_only
-  out_merge_test_only=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_merge_test_only" ".decision" "allow" "Local merge must allow after test-only commit when canon+tdd refreshed without re-stamping security"
-
-  local tdd_file="$repo/.harness/state/feat-calc/tdd-pass.json"
-  local out_merge_fail out_merge_imp out_merge_stale
-  jq -c '.verdict = "FAIL" | .criticalGaps = 0 | .importantGaps = 0' "$tdd_file" > "$tdd_file.tmp" && mv "$tdd_file.tmp" "$tdd_file"
-  out_merge_fail=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_merge_fail" ".decision" "deny" "Local merge must deny FAIL 0/0 tdd-pass.json"
-  jq -c '.verdict = "PASS" | .criticalGaps = 0 | .importantGaps = 1' "$tdd_file" > "$tdd_file.tmp" && mv "$tdd_file.tmp" "$tdd_file"
-  out_merge_imp=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_merge_imp" ".decision" "deny" "Local merge must deny importantGaps=1 tdd-pass.json"
-  jq -c '.verdict = "PASS" | .criticalGaps = 0 | .importantGaps = 0 | .codeTreeSha = "0000000000000000000000000000000000000000"' "$tdd_file" > "$tdd_file.tmp" && mv "$tdd_file.tmp" "$tdd_file"
-  out_merge_stale=$(printf '%s' "$p_merge" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_merge_stale" ".decision" "deny" "Local merge must deny stale tdd-pass.json"
-
-  # 2c. C4: Deletion-only code branch must deny both gh pr create and local git merge without tdd-pass.json
-  mkdir -p "$repo/src"
-  echo "export const legacy = 1;" > "$repo/src/Legacy.ts"
-  git -C "$repo" add src/Legacy.ts
-  git -C "$repo" commit -m "chore: add Legacy.ts on main" --quiet
-  git -C "$repo" checkout -b "feat/del-legacy" --quiet
-  git -C "$repo" rm -f src/Legacy.ts --quiet
-  mkdir -p "$repo/docs/walkthroughs"
-  cat << 'EOF' > "$repo/docs/walkthroughs/2026-11-26-del.md"
-# Deletion Walkthrough
-
-```mermaid
-flowchart LR
-  Legacy --> Removed
-```
-
-```mermaid
-sequenceDiagram
-  Dev->>Git: rm Legacy.ts
-```
-
-## Dosya Bazlı Değişiklik Analizi
-
-### `src/Legacy.ts` — [SİLİNDİ] (`Domain`)
-- **Ne Değişti / Ne Üretildi?:** Eski `src/Legacy.ts` modülü tamamen kaldırıldı.
-- **Neden Değişti / Neden Üretildi?:** Silme-only kod dalında `tdd-pass.json` zorunluluğunu test etmek için silindi.
-
-## Teknik Terimler Sözlüğü
-
-| Terim | Açıklama |
-| :--- | :--- |
-| Legacy | Kaldırılan eski modül |
-EOF
-  git -C "$repo" add docs/walkthroughs/2026-11-26-del.md
-  git -C "$repo" commit -m "refactor: remove Legacy.ts" --quiet
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Legacy.ts"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
-  local out_del_pr out_del_merge p_del_merge
-  out_del_pr=$(printf '%s' "$p_pr" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_del_pr" ".decision" "deny" "Deletion-only code branch must deny gh pr create without tdd-pass.json"
-  assert_contains "$(printf '%s' "$out_del_pr" | jq -r '.reason')" "tdd stamp"
-  git -C "$repo" checkout main --quiet
-  p_del_merge=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "git merge feat/del-legacy"}}}')
-  out_del_merge=$(printf '%s' "$p_del_merge" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_del_merge" ".decision" "deny" "Deletion-only code branch must deny local git merge without tdd-pass.json"
-  assert_contains "$(printf '%s' "$out_del_merge" | jq -r '.reason')" "tdd-pass.json"
-
-  # 3. Doc-only branch -> gh pr create allows without tdd-pass.json
+  # 4. Doc-only branch with pr-review-pass.json -> gh pr create allows
   git -C "$repo" checkout -b "docs/notes-only" --quiet
   mkdir -p "$repo/docs/walkthroughs"
   cat << 'EOF' > "$repo/docs/guide.md"
@@ -1819,7 +1718,7 @@ sequenceDiagram
 
 ### `docs/guide.md` — [ÜRETİLDİ] (`Docs`)
 - **Ne Değişti / Ne Üretildi?:** Salt dokümantasyon rehberi `docs/guide.md` oluşturuldu.
-- **Neden Değişti / Neden Üretildi?:** Salt doküman PR'larında `tdd-pass.json` muafiyetini kanıtlamak için eklendi.
+- **Neden Değişti / Neden Üretildi?:** Salt doküman PR'larında birleşik `pr-review-pass.json` akışını kanıtlamak için eklendi.
 
 ## Teknik Terimler Sözlüğü
 
@@ -1829,12 +1728,302 @@ sequenceDiagram
 EOF
   git -C "$repo" add docs/guide.md docs/walkthroughs/2026-11-26-guide.md
   git -C "$repo" commit -m "docs: add guide" --quiet
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus
 
   local out_doc_pr
   out_doc_pr=$(printf '%s' "$p_pr" | "$PRE_COMMAND_GUARD")
-  assert_json_field "$out_doc_pr" ".decision" "allow" "Doc-only PR must allow without tdd-pass.json"
+  assert_json_field "$out_doc_pr" ".decision" "allow" "Doc-only PR with pr-review-pass.json must allow"
+}
+
+test_quick_fix_track_exempts_pr_stamps_and_walkthrough_on_pr_and_local_merge() {
+  export HARNESS_DISABLE_DAEMON=1
+  local repo mock_dir mock_cfg mock_bin
+  repo=$(make_temp_repo)
+  mock_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-qf-gate.XXXXXX")
+  echo "$mock_dir" >> "$_HARNESS_TEMP_TRACKER"
+  mock_cfg="$mock_dir/mock-cfg"
+  mock_bin="$mock_dir/mock-impeccable"
+  mkdir -p "$mock_cfg"
+
+  cat << 'EOF' > "$mock_bin"
+#!/usr/bin/env bash
+echo '[]'
+exit 0
+EOF
+  chmod +x "$mock_bin"
+
+  cat << 'EOF' > "$repo/README.md"
+# Quick Fix Demo
+
+## Teknik Terimler Sözlüğü
+
+| Terim | Açıklama |
+| :--- | :--- |
+| QuickFix | Küçük düzeltme rotası |
+EOF
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+
+  # 1. UI branch without walkthrough, pr-review-pass.json, or ui-pass.json -> denied before quick-fix
+  git -C "$repo" checkout -b "fix/ui-label" --quiet
+  mkdir -p "$repo/src/ui" "$repo/docs"
+  echo "export const Btn = () => '<button>Save</button>';" > "$repo/src/ui/Button.tsx"
+  echo "export const Label = 'Save';" > "$repo/src/ui/Label.tsx"
+  echo "export const Hint = 'Save changes';" > "$repo/src/ui/Hint.tsx"
+  git -C "$repo" add src/ui/Button.tsx src/ui/Label.tsx src/ui/Hint.tsx
+  git -C "$repo" commit -m "fix: update button labels across 3 UI files" --quiet
+
+  local p_pr p_merge
+  p_pr=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "gh pr create --fill"}}}')
+  p_merge=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "git merge fix/ui-label"}}}')
+
+  local out_before
+  out_before=$(printf '%s' "$p_pr" | HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_before" ".decision" "deny" "Unregistered branch must deny gh pr create without walkthrough/stamps"
+
+  # 2. Register quick_fix track -> gh pr create & local git merge allow even on UI repo without ui-pass.json or walkthrough
+  "$STAMP_GATE" quick-fix --confidence 0.94 --workspace "$repo"
+  "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+
+  local out_qf_pr
+  out_qf_pr=$(printf '%s' "$p_pr" | HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_qf_pr" ".decision" "allow" "quick_fix branch must exempt walkthrough, pr-review-pass.json, and ui-pass.json on gh pr create"
+
+  # 3. Dirty working tree must STILL deny gh pr create under quick_fix
+  echo "dirty" > "$repo/dirty.txt"
+  local out_qf_dirty
+  out_qf_dirty=$(printf '%s' "$p_pr" | HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_qf_dirty" ".decision" "deny" "Dirty working tree must still deny gh pr create on quick_fix branch"
+  rm -f "$repo/dirty.txt"
+
+  # 4. Edited .md doc without Technical Glossary must STILL deny both gh pr create and local merge under quick_fix
+  printf '# Quick Fix Note\n\nMissing glossary.\n' > "$repo/docs/qf-note.md"
+  git -C "$repo" add docs/qf-note.md
+  git -C "$repo" commit -m "docs: add note without glossary" --quiet
+
+  local out_qf_bad_doc out_qf_merge_bad_doc
+  out_qf_bad_doc=$(printf '%s' "$p_pr" | HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_qf_bad_doc" ".decision" "deny" "quick_fix branch must still enforce Technical Glossary on edited .md docs (PR)"
+  assert_contains "$(printf '%s' "$out_qf_bad_doc" | jq -r '.reason')" "Glossary"
+
+  git -C "$repo" checkout main --quiet
+  out_qf_merge_bad_doc=$(printf '%s' "$p_merge" | HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_qf_merge_bad_doc" ".decision" "deny" "quick_fix branch must still enforce Technical Glossary on edited .md docs (local merge)"
+  assert_contains "$(printf '%s' "$out_qf_merge_bad_doc" | jq -r '.reason')" "Glossary"
+
+  # 5. Opening PR directly from main must STILL deny even if main had track.json=quick_fix
+  local out_qf_main_pr
+  out_qf_main_pr=$(printf '%s' "$p_pr" | HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_qf_main_pr" ".decision" "deny" "gh pr create from main must still deny"
+
+  # Fix doc glossary -> both gh pr create and local git merge allow
+  git -C "$repo" checkout fix/ui-label --quiet
+  cat << 'EOF' >> "$repo/docs/qf-note.md"
+
+## Teknik Terimler Sözlüğü
+
+| Terim | Açıklama |
+| :--- | :--- |
+| Note | Düzeltme notu |
+EOF
+  git -C "$repo" add docs/qf-note.md
+  git -C "$repo" commit -m "docs: add glossary" --quiet
+
+  local out_qf_pr_ok out_qf_merge_ok
+  out_qf_pr_ok=$(printf '%s' "$p_pr" | HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_qf_pr_ok" ".decision" "allow" "quick_fix branch with valid doc glossary must allow gh pr create"
+
+  git -C "$repo" checkout main --quiet
+  out_qf_merge_ok=$(printf '%s' "$p_merge" | HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_qf_merge_ok" ".decision" "allow" "quick_fix branch must allow remote-less local git merge without walkthrough or stamps"
+
+  # 6. Linked worktree strict precedence & non-ancestor branch reuse safety on local git merge
+  local wt_parent wt_qf wt_norm
+  wt_parent=$(mktemp -d "${TMPDIR:-/tmp}/harness-qf-wt.XXXXXX")
+  echo "$wt_parent" >> "$_HARNESS_TEMP_TRACKER"
+  wt_qf="$wt_parent/wt-qf"
+  wt_norm="$wt_parent/wt-norm"
+
+  git -C "$repo" worktree add "$wt_qf" -b "feat/wt-qf" --quiet
+  mkdir -p "$wt_qf/src/ui"
+  echo "export const wtQuick = 1;" > "$wt_qf/src/ui/WtQuick.tsx"
+  git -C "$wt_qf" add src/ui/WtQuick.tsx
+  git -C "$wt_qf" commit -m "fix: quick fix in linked worktree" --quiet
+  # Put non-quick_fix track.json in main repo state dir, and quick_fix track.json in wt_qf state dir -> wt_qf MUST win!
+  mkdir -p "$repo/.harness/state/feat-wt-qf"
+  jq -nc --arg head "$(git -C "$wt_qf" rev-parse HEAD)" '{track:"small_change",confidence:0.9,branch:"feat/wt-qf",recordedHeadOid:$head,timestamp:"2026-12-08T00:00:00Z"}' \
+    > "$repo/.harness/state/feat-wt-qf/track.json"
+  "$STAMP_GATE" quick-fix --workspace "$wt_qf"
+
+  local out_wt_qf_merge
+  out_wt_qf_merge=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "git merge feat/wt-qf"}}}' \
+    | HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_wt_qf_merge" ".decision" "allow" "Active linked worktree track.json=quick_fix must take strict precedence over main repo state"
+
+  # Reverse strict precedence: main repo has quick_fix, wt_norm has small_change without stamps -> MUST deny!
+  git -C "$repo" worktree add "$wt_norm" -b "feat/wt-norm" --quiet
+  mkdir -p "$wt_norm/src/ui"
+  echo "export const wtNorm = 1;" > "$wt_norm/src/ui/WtNorm.tsx"
+  git -C "$wt_norm" add src/ui/WtNorm.tsx
+  git -C "$wt_norm" commit -m "feat: normal feature in linked worktree" --quiet
+  mkdir -p "$repo/.harness/state/feat-wt-norm"
+  jq -nc --arg head "$(git -C "$wt_norm" rev-parse HEAD)" '{track:"quick_fix",confidence:0.9,branch:"feat/wt-norm",recordedHeadOid:$head,timestamp:"2026-12-08T00:00:00Z"}' \
+    > "$repo/.harness/state/feat-wt-norm/track.json"
+  "$STAMP_GATE" track --class small_change --workspace "$wt_norm"
+
+  local out_wt_norm_merge
+  out_wt_norm_merge=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "git merge feat/wt-norm"}}}' \
+    | HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_wt_norm_merge" ".decision" "deny" "Active linked worktree non-quick_fix track.json must override stale main repo quick_fix"
+
+  # Non-ancestor recordedHeadOid on reused branch slug must NOT grant quick_fix exemption
+  git -C "$repo" checkout -b "feat/reused-slug" --quiet
+  mkdir -p "$repo/src"
+  echo "export const oldOne = 1;" > "$repo/src/OldOne.ts"
+  git -C "$repo" add src/OldOne.ts
+  git -C "$repo" commit -m "feat: old branch commit" --quiet
+  "$STAMP_GATE" quick-fix --workspace "$repo"
+  git -C "$repo" checkout main --quiet
+  git -C "$repo" branch -D feat/reused-slug --quiet
+  git -C "$repo" checkout -b "feat/reused-slug" --quiet
+  mkdir -p "$repo/src"
+  echo "export const newOne = 2;" > "$repo/src/NewOne.ts"
+  git -C "$repo" add src/NewOne.ts
+  git -C "$repo" commit -m "feat: brand new branch reusing slug" --quiet
+  git -C "$repo" checkout main --quiet
+
+  local out_reused_merge
+  out_reused_merge=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "git merge feat/reused-slug"}}}' \
+    | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_reused_merge" ".decision" "deny" "Stale quick_fix track.json with non-ancestor recordedHeadOid must be ignored on local merge"
+}
+
+test_circuit_breaker_and_late_quick_fix_force_ask_guards() {
+  export HARNESS_DISABLE_DAEMON=1
+  local repo
+  repo=$(make_temp_repo)
+  cat << 'EOF' > "$repo/README.md"
+# Guard Test
+
+## Teknik Terimler Sözlüğü
+
+| Terim | Açıklama |
+| :--- | :--- |
+| Breaker | Devre kesici |
+EOF
+  mkdir -p "$repo/docs/superpowers/specs"
+  cat << 'EOF' > "$repo/docs/superpowers/specs/base-only.md"
+# Base Spec
+
+## Teknik Terimler Sözlüğü
+
+| Terim | Açıklama |
+| :--- | :--- |
+| Spec | Tasarım |
+EOF
+  git -C "$repo" add README.md docs/superpowers/specs/base-only.md
+  git -C "$repo" commit -m "chore: init with base spec" --quiet
+  git -C "$repo" remote add origin "https://github.com/example/breaker-test.git"
+
+  git -C "$repo" checkout -b "feat/breaker-guards" --quiet
+  mkdir -p "$repo/src"
+  echo "export const x = 1;" > "$repo/src/App.ts"
+  git -C "$repo" add src/App.ts
+  git -C "$repo" commit -m "feat: add App.ts" --quiet
+
+  local cmd out_cmd
+  # 1. Manual pr-review PASS / --reset-rounds / --circuit-breaker-override / pr-review-reset -> force_ask
+  for cmd in \
+    "./scripts/stamp-gate.sh pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus" \
+    "./scripts/stamp-gate.sh pr-review --verdict=PASS --critical=0 --important=0 --provider=claude-cli --model=opus" \
+    "./scripts/stamp-gate.sh pr-review --verdict PASS --critical 0 --important 0 --provider manual --model opus --circuit-breaker-override --reason approved" \
+    "./scripts/stamp-gate.sh pr-review --reset-rounds" \
+    "./scripts/stamp-gate.sh review --kind pre-pr --reset-rounds" \
+    "bash scripts/stamp-gate.sh pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus" \
+    "bash -c './scripts/stamp-gate.sh review --kind pre-pr --reset-rounds'" \
+    "python3 scripts/lib/harness_core.py pr-review-reset" \
+    "python3 -B scripts/lib/harness_core.py pr-review-stamp --verdict PASS --critical 0 --important 0 --provider manual --model opus --circuit-breaker-override --reason ok" \
+    "python3 -B scripts/lib/harness_core.py external-review --kind pre-pr --reset-rounds"
+  do
+    out_cmd=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' | "$PRE_COMMAND_GUARD")
+    assert_json_field "$out_cmd" ".decision" "force_ask" "Tamper-proof guard must return force_ask for: $cmd"
+  done
+
+  # 2. Shell deletion/move/redirection targeting .harness/state / protected files -> force_ask, while .harness/logs/* -> allow
+  for cmd in \
+    "rm .harness/state/feat-breaker-guards/pre-pr-review.json" \
+    "rm -rf .harness/state/feat-breaker-guards" \
+    "unlink .harness/state/feat-breaker-guards/pr-review-pass.json" \
+    "mv .harness/state/feat-breaker-guards/track.json /tmp/track-bak.json" \
+    "echo '{}' > .harness/state/feat-breaker-guards/pr-review-pass.json" \
+    "bash -c 'echo {} > .harness/state/feat-breaker-guards/track.json'"
+  do
+    out_cmd=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' | "$PRE_COMMAND_GUARD")
+    assert_json_field "$out_cmd" ".decision" "force_ask" "Protected state file shell tamper must return force_ask for: $cmd"
+  done
+
+  for cmd in \
+    "rm -f .harness/logs/last.log" \
+    "echo ok > .harness/logs/last.log"
+  do
+    out_cmd=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' | "$PRE_COMMAND_GUARD")
+    assert_json_field "$out_cmd" ".decision" "allow" "Harness logs manipulation must remain allowed: $cmd"
+  done
+
+  # 3. Clean quick_fix branch -> allow (even though base branch had base-only.md spec!)
+  for cmd in \
+    "./scripts/stamp-gate.sh quick-fix --confidence 0.95" \
+    "./scripts/stamp-gate.sh track --class quick_fix" \
+    "python3 scripts/lib/harness_core.py track-register --class quick_fix" \
+    "./scripts/stamp-gate.sh track --class small_change"
+  do
+    out_cmd=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' | "$PRE_COMMAND_GUARD")
+    assert_json_field "$out_cmd" ".decision" "allow" "Clean track/quick-fix registration must allow: $cmd"
+  done
+
+  # Re-registering quick_fix when track.json is already quick_fix -> allow
+  "$STAMP_GATE" quick-fix --workspace "$repo"
+  out_cmd=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "./scripts/stamp-gate.sh quick-fix"}}}' | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_cmd" ".decision" "allow" "Re-running quick-fix on existing quick_fix track must allow"
+
+  # 4. Existing non-quick_fix track.json -> late quick_fix returns force_ask
+  "$STAMP_GATE" track --class small_change --workspace "$repo"
+  for cmd in \
+    "./scripts/stamp-gate.sh quick-fix" \
+    "./scripts/stamp-gate.sh track --class quick_fix" \
+    "python3 scripts/lib/harness_core.py track-register --class quick_fix"
+  do
+    out_cmd=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' | "$PRE_COMMAND_GUARD")
+    assert_json_field "$out_cmd" ".decision" "force_ask" "Late quick_fix after non-quick_fix track.json must return force_ask: $cmd"
+  done
+
+  # 5. Existing pre-pr-review.json -> late quick_fix returns force_ask
+  local state_dir
+  state_dir="$repo/.harness/state/feat-breaker-guards"
+  rm -f "$state_dir/track.json"
+  printf '{"status":"ok","kind":"pre-pr","completedRounds":1,"circuitBreakerTripped":false}\n' > "$state_dir/pre-pr-review.json"
+  out_cmd=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "./scripts/stamp-gate.sh quick-fix"}}}' | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_cmd" ".decision" "force_ask" "Late quick_fix when pre-pr-review.json exists must return force_ask"
+  rm -f "$state_dir/pre-pr-review.json"
+
+  # 6. Spec/Plan file in untracked git status OR committed branch diff -> late quick_fix returns force_ask
+  mkdir -p "$repo/docs/superpowers/plans"
+  printf '# New Plan\n\n## Teknik Terimler Sözlüğü\n\n| T | A |\n| :--- | :--- |\n| P | Plan |\n' > "$repo/docs/superpowers/plans/2026-12-08-new.md"
+  out_cmd=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "./scripts/stamp-gate.sh quick-fix"}}}' | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_cmd" ".decision" "force_ask" "quick-fix with untracked plan file in git status must return force_ask"
+
+  git -C "$repo" add docs/superpowers/plans/2026-12-08-new.md
+  git -C "$repo" commit -m "docs: add branch plan" --quiet
+  out_cmd=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "./scripts/stamp-gate.sh quick-fix"}}}' | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_cmd" ".decision" "force_ask" "quick-fix with committed plan file in branch diff must return force_ask"
+
+  # 7. Accumulation precedence: later deny segment must beat earlier force_ask segment!
+  local out_prec1 out_prec2
+  out_prec1=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "./scripts/stamp-gate.sh pr-review --reset-rounds && git push origin main"}}}' | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_prec1" ".decision" "deny" "Later deny segment (git push origin main) must win over earlier force_ask segment"
+
+  out_prec2=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "rm -f .harness/state/feat-breaker-guards/pre-pr-review.json && gh pr create --fill"}}}' | "$PRE_COMMAND_GUARD")
+  assert_json_field "$out_prec2" ".decision" "deny" "Later deny segment (gh pr create) must win over earlier state-rm force_ask segment"
 }
 
 test_shell_wrapper_and_api_bypass_vectors_denied() {
@@ -3480,9 +3669,7 @@ EOF
 
   # 5. PR create with stamps present + allowedFiles check when allowedFiles git diff fails -> deny
   rm -f "$fail_flag"
-  "$REPO_ROOT/scripts/stamp-gate.sh" canon --verdict PASS --allow-file "docs/note.md" --workspace "$repo" >/dev/null
-  "$REPO_ROOT/scripts/stamp-gate.sh" security --verdict PASS --critical 0 --important 0 --workspace "$repo" >/dev/null
-  "$REPO_ROOT/scripts/stamp-gate.sh" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model claude-sonnet-4 --workspace "$repo" >/dev/null
+  "$REPO_ROOT/scripts/stamp-gate.sh" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --allow-file "docs/note.md" --workspace "$repo" >/dev/null
   rm -f "$diff_count_file"
   printf 'fail-allowed-diff' > "$fail_flag"
   out=$(jq -nc --arg ws "$repo" --arg cmd "gh pr create --fill" \

@@ -420,10 +420,19 @@ EOF
   out_pr_blocked=$(printf '%s' "$p_pr_create" | "$PRE_COMMAND_GUARD")
   assert_json_field "$out_pr_blocked" ".decision" "deny" "gh pr create before stamps must be denied"
 
-  # Stamp canon, security, and tdd
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Billing.ts"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  # Unified Pre-PR external review with --auto-stamp -> writes pr-review-pass.json
+  local mock_claude_dir mock_claude
+  mock_claude_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-e2e-claude.XXXXXX")
+  echo "$mock_claude_dir" >> "$_HARNESS_TEMP_TRACKER"
+  mock_claude="$mock_claude_dir/claude"
+  cat << 'EOF' > "$mock_claude"
+#!/usr/bin/env bash
+printf '%s\n' 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"Unified pre-pr review passed"}'
+EOF
+  chmod +x "$mock_claude"
+  HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --workspace "$repo" --kind pre-pr --allow-file "src/Billing.ts" --auto-stamp >/dev/null
+  [ -f "$repo/.harness/state/feat-billing/pr-review-pass.json" ] || { echo "pr-review-pass.json was not written by --auto-stamp" >&2; return 1; }
+  assert_json_field "$repo/.harness/state/feat-billing/pr-review-pass.json" ".verdict" "PASS" "pr-review-pass.json must record PASS"
 
   # PR create after stamps -> allowed
   local out_pr_allowed

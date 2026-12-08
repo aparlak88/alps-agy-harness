@@ -418,13 +418,14 @@ class HarnessDaemonState:
                     pass
 
         slug = harness_core.get_branch_slug(ws_path)
-        state_mtimes: dict[str, int] = {}
+        state_mtimes: dict[str, tuple[int, int]] = {}
         state_dir = ws_path / ".harness" / "state" / slug
-        for fn in ("canon-pass.json", "security-pass.json", "tdd-pass.json", "ui-pass.json", "pr-audit-pending.json"):
+        for fn in harness_core.PROTECTED_HARNESS_STATE_FILES:
             p = state_dir / fn
             if p.is_file():
                 try:
-                    state_mtimes[fn] = p.stat().st_mtime_ns
+                    st = p.stat()
+                    state_mtimes[fn] = (st.st_mtime_ns, st.st_ino)
                 except OSError:
                     pass
 
@@ -531,8 +532,14 @@ class HarnessDaemonState:
         # 1. Tree state & HEAD change detection
         tree_file_missing = not (cache_dir / "tree-state.json").is_file()
         prev_tree = cache_entry.get("treeState")
-        missing_sec_sha = not isinstance(prev_tree, dict) or not prev_tree.get("securityTreeSha")
-        if tree_file_missing or missing_sec_sha or sig["git"] != prev_sig.get("git") or sig["state"] != prev_sig.get("state"):
+        missing_tree_fields = (
+            not isinstance(prev_tree, dict)
+            or not prev_tree.get("securityTreeSha")
+            or "prReviewStampStatus" not in prev_tree
+            or "track" not in prev_tree
+            or "prePrCircuitBreakerTripped" not in prev_tree
+        )
+        if tree_file_missing or missing_tree_fields or sig["git"] != prev_sig.get("git") or sig["state"] != prev_sig.get("state"):
             new_tree = harness_core.compute_tree_and_stamp_state(ws_path, existing_cache=prev_tree)
             harness_core.atomic_write_json(cache_dir, "tree-state.json", new_tree)
             with self._lock:

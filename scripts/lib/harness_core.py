@@ -6259,23 +6259,95 @@ def _evaluate_ui_stamp_status(stamp_data: Optional[dict[str, Any]], current_sha:
     return "fresh", stamp_sha
 
 
-def _evaluate_tdd_stamp_status(stamp_data: Optional[dict[str, Any]], current_sha: str) -> tuple[str, str]:
-    """Return ``(status, stamp_sha)`` for ``tdd-pass.json`` (``fresh|stale|fail|missing``)."""
-    if not isinstance(stamp_data, dict):
-        return "missing", ""
-    verdict = str(stamp_data.get("verdict", ""))
-    stamp_sha = str(stamp_data.get("codeTreeSha", ""))
-    if verdict != "PASS":
-        return "fail", stamp_sha
-    if not _is_zero_int(stamp_data.get("criticalGaps")) or not _is_zero_int(stamp_data.get("importantGaps")):
-        return "fail", stamp_sha
-    if not current_sha or current_sha == "UNBORN" or stamp_sha != current_sha:
-        return "stale", stamp_sha
-    return "fresh", stamp_sha
+def _validate_pr_review_stamp_data(pr_file: Path, expected_sha: str, prefix: str) -> tuple[bool, str, dict[str, Any]]:
+    """Validate ``pr-review-pass.json`` verdict, zero counts, and ``codeTreeSha``."""
+    if not pr_file.is_file():
+        return False, f"{prefix}: missing pr-review stamp ({pr_file})", {}
+    pr_data = read_json_file(pr_file) or {}
+    pr_verdict = str(pr_data.get("verdict", ""))
+    pr_sha = str(pr_data.get("codeTreeSha", ""))
+    if pr_verdict != "PASS":
+        return False, f"{prefix}: pr-review-pass.json verdict is '{pr_verdict}' (expected PASS)", pr_data
+    if not _is_zero_int(pr_data.get("criticalCount")) or not _is_zero_int(pr_data.get("importantCount")):
+        return False, f"{prefix}: pr-review-pass.json has non-zero criticalCount or importantCount", pr_data
+    if pr_sha != expected_sha:
+        return (
+            False,
+            f"{prefix}: pr-review-pass.json codeTreeSha ({pr_sha}) does not match current HEAD codeTreeSha ({expected_sha})",
+            pr_data,
+        )
+    return True, "", pr_data
+
+
+def _validate_ui_stamp_data(
+    ui_file: Path,
+    expected_sha: str,
+    req_web: list[str],
+    prefix: str,
+) -> tuple[bool, str]:
+    """Validate conditional ``ui-pass.json`` verdict, zero counts, ``codeTreeSha``, and ``scannedWebFiles``."""
+    if not ui_file.is_file():
+        return (
+            False,
+            f"{prefix}: missing ui stamp ({ui_file}) required because UI/Frontend files changed and Impeccable is installed",
+        )
+    ui_data = read_json_file(ui_file) or {}
+    ui_verdict = str(ui_data.get("verdict", ""))
+    ui_sha = str(ui_data.get("codeTreeSha", ""))
+    if ui_verdict != "PASS":
+        return False, f"{prefix}: ui-pass.json verdict is '{ui_verdict}' (expected PASS)"
+    if (
+        not _is_zero_int(ui_data.get("p0Count"))
+        or not _is_zero_int(ui_data.get("p1Count"))
+        or not _is_zero_int(ui_data.get("detectorFindings", 0))
+    ):
+        return False, f"{prefix}: ui-pass.json has non-zero p0Count, p1Count, or detectorFindings"
+    if ui_sha != expected_sha:
+        return (
+            False,
+            f"{prefix}: ui-pass.json codeTreeSha ({ui_sha}) does not match current HEAD codeTreeSha ({expected_sha})",
+        )
+    raw_scanned = ui_data.get("scannedWebFiles")
+    scanned_web = {str(p) for p in raw_scanned if isinstance(p, str)} if isinstance(raw_scanned, list) else set()
+    missing_web = [f for f in req_web if f not in scanned_web]
+    if missing_web:
+        return False, f"{prefix}: ui-pass.json scannedWebFiles omits changed Web UI file(s): {', '.join(missing_web)}"
+    return True, ""
+
+
+def _check_allowed_files_scope(
+    diff_paths: list[str],
+    pr_data: dict[str, Any],
+    block_prefix: str,
+) -> Optional[dict[str, Any]]:
+    """Deny when ``pr-review-pass.json`` specifies non-empty ``allowedFiles`` and a non-doc file falls outside it."""
+    allowed_files = pr_data.get("allowedFiles")
+    if not isinstance(allowed_files, list) or len(allowed_files) == 0:
+        return None
+    allowed_set = {_normalize_rel_path(str(x)) for x in allowed_files if _normalize_rel_path(str(x))}
+    for raw_f in diff_paths:
+        f = _normalize_rel_path(raw_f)
+        if not f:
+            continue
+        if (
+            f.startswith("docs/superpowers/")
+            or f.startswith("docs/canon/")
+            or f.startswith("docs/walkthroughs/")
+            or f == "docs/parking-lot.md"
+            or f in ("PRODUCT.md", "DESIGN.md")
+            or f.startswith(".impeccable/")
+        ):
+            continue
+        if f not in allowed_set:
+            return {
+                "decision": "deny",
+                "reason": f"{block_prefix}: file '{f}' is not in allowedFiles list in pr-review-pass.json and not an allowed documentation path.",
+            }
+    return None
 
 
 def compute_tree_and_stamp_state(workspace: Path, existing_cache: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """Compute branch, HEAD OID, codeTreeSha, securityTreeSha, and PR stamp freshness.
+    """Compute branch, HEAD OID, codeTreeSha, securityTreeSha, track, circuit breaker, and PR stamp freshness.
 
     Reuses ``existing_cache["codeTreeSha"]`` and ``existing_cache["securityTreeSha"]``
     strictly when ``existing_cache`` was computed for the exact same live ``headOid``.
@@ -6305,18 +6377,17 @@ def compute_tree_and_stamp_state(workspace: Path, existing_cache: Optional[dict[
         security_sha = compute_security_tree_sha(workspace)
 
     state_dir = workspace / ".harness" / "state" / slug
-    canon_data = read_json_file(state_dir / "canon-pass.json")
-    sec_data = read_json_file(state_dir / "security-pass.json")
+    pr_review_data = read_json_file(state_dir / "pr-review-pass.json")
+    pre_pr_data = read_json_file(state_dir / "pre-pr-review.json")
     ui_data = read_json_file(state_dir / "ui-pass.json")
-    tdd_data = read_json_file(state_dir / "tdd-pass.json")
     pending_data = read_json_file(state_dir / "pr-audit-pending.json")
 
-    canon_status, canon_sha = _evaluate_stamp_status(canon_data, code_sha, require_zero_findings=False)
-    sec_status, sec_sha = _evaluate_stamp_status(
-        sec_data, security_sha, require_zero_findings=True, sha_field="securityTreeSha"
+    pr_review_status, pr_review_sha = _evaluate_stamp_status(
+        pr_review_data, code_sha, require_zero_findings=True, sha_field="codeTreeSha"
     )
     ui_status, ui_sha = _evaluate_ui_stamp_status(ui_data, code_sha)
-    tdd_status, tdd_sha = _evaluate_tdd_stamp_status(tdd_data, code_sha)
+    active_track = get_branch_track(workspace, state_dir=state_dir) if state_dir.is_dir() else ""
+    pre_pr_tripped = bool(pre_pr_data.get("circuitBreakerTripped")) if isinstance(pre_pr_data, dict) else False
 
     return {
         "schemaVersion": CACHE_SCHEMA_VERSION,
@@ -6326,18 +6397,14 @@ def compute_tree_and_stamp_state(workspace: Path, existing_cache: Optional[dict[
         "slug": slug,
         "codeTreeSha": code_sha,
         "securityTreeSha": security_sha,
-        "canonStampStatus": canon_status,
-        "canonStampValid": canon_status == "fresh",
-        "canonStampSha": canon_sha,
-        "securityStampStatus": sec_status,
-        "securityStampValid": sec_status == "fresh",
-        "securityStampSha": sec_sha,
+        "track": active_track,
+        "prReviewStampStatus": pr_review_status,
+        "prReviewStampValid": pr_review_status == "fresh",
+        "prReviewStampSha": pr_review_sha,
+        "prePrCircuitBreakerTripped": pre_pr_tripped,
         "uiStampStatus": ui_status,
         "uiStampValid": ui_status == "fresh",
         "uiStampSha": ui_sha,
-        "tddStampStatus": tdd_status,
-        "tddStampValid": tdd_status == "fresh",
-        "tddStampSha": tdd_sha,
         "prAuditPending": isinstance(pending_data, dict),
         "prAuditConversationId": str(pending_data.get("conversationId") or "") if isinstance(pending_data, dict) else "",
     }
@@ -6349,107 +6416,33 @@ def verify_pr_stamps(
     config_dir: Optional[Path] = None,
     tdd_diff_files: Optional[list[str]] = None,
 ) -> tuple[bool, str]:
-    """Verify canon-pass.json (codeTreeSha), security-pass.json (securityTreeSha), conditional tdd-pass.json, and conditional ui-pass.json."""
+    """Verify quick_fix track exemption or pr-review-pass.json and conditional ui-pass.json."""
+    del tdd_diff_files
     live_head = get_head_oid(workspace)
     if live_head == "UNBORN":
         return False, "Error: verify-pr-stamps failed: repository HEAD is UNBORN (no commits found)"
 
-    current_sha = compute_code_tree_sha(workspace)
-    current_security_sha = compute_security_tree_sha(workspace)
+    if get_branch_track(workspace) == "quick_fix":
+        return True, ""
 
-    if current_sha == "UNBORN" or current_security_sha == "UNBORN":
+    current_sha = compute_code_tree_sha(workspace)
+    if current_sha == "UNBORN":
         return False, "Error: verify-pr-stamps failed: repository HEAD is UNBORN (no commits found)"
 
     state_dir = get_state_dir(workspace)
-    canon_file = state_dir / "canon-pass.json"
-    security_file = state_dir / "security-pass.json"
+    pr_review_file = state_dir / "pr-review-pass.json"
     ui_file = state_dir / "ui-pass.json"
-    tdd_file = state_dir / "tdd-pass.json"
 
-    if not canon_file.is_file():
-        return False, f"Error: verify-pr-stamps failed: missing canon stamp ({canon_file})"
-    if not security_file.is_file():
-        return False, f"Error: verify-pr-stamps failed: missing security stamp ({security_file})"
-
-    canon_data = read_json_file(canon_file) or {}
-    canon_verdict = str(canon_data.get("verdict", ""))
-    canon_sha = str(canon_data.get("codeTreeSha", ""))
-    if canon_verdict != "PASS":
-        return False, f"Error: verify-pr-stamps failed: canon-pass.json verdict is '{canon_verdict}' (expected PASS)"
-    if canon_sha != current_sha:
-        return (
-            False,
-            f"Error: verify-pr-stamps failed: canon-pass.json codeTreeSha ({canon_sha}) does not match current HEAD codeTreeSha ({current_sha})",
-        )
-
-    sec_data = read_json_file(security_file) or {}
-    sec_verdict = str(sec_data.get("verdict", ""))
-    sec_sha = str(sec_data.get("securityTreeSha", ""))
-    if sec_verdict != "PASS":
-        return False, f"Error: verify-pr-stamps failed: security-pass.json verdict is '{sec_verdict}' (expected PASS)"
-    if not _is_zero_int(sec_data.get("criticalCount")) or not _is_zero_int(sec_data.get("importantCount")):
-        return False, "Error: verify-pr-stamps failed: security-pass.json has non-zero criticalCount or importantCount"
-    if sec_sha != current_security_sha:
-        return (
-            False,
-            f"Error: verify-pr-stamps failed: security-pass.json securityTreeSha ({sec_sha}) does not match current HEAD securityTreeSha ({current_security_sha})",
-        )
-
-    need_tdd, _ = requires_tdd_stamp(workspace, diff_files=tdd_diff_files if tdd_diff_files is not None else diff_files)
-    if need_tdd and not tdd_file.is_file():
-        return (
-            False,
-            f"Error: verify-pr-stamps failed: missing tdd stamp ({tdd_file}) required because code/script files changed in branch diff",
-        )
-    if need_tdd or tdd_file.is_file():
-        tdd_data = read_json_file(tdd_file) or {}
-        tdd_verdict = str(tdd_data.get("verdict", ""))
-        tdd_sha = str(tdd_data.get("codeTreeSha", ""))
-        if tdd_verdict != "PASS":
-            return False, f"Error: verify-pr-stamps failed: tdd-pass.json verdict is '{tdd_verdict}' (expected PASS)"
-        if not _is_zero_int(tdd_data.get("criticalGaps")) or not _is_zero_int(tdd_data.get("importantGaps")):
-            return False, "Error: verify-pr-stamps failed: tdd-pass.json has non-zero criticalGaps or importantGaps"
-        if tdd_sha != current_sha:
-            return (
-                False,
-                f"Error: verify-pr-stamps failed: tdd-pass.json codeTreeSha ({tdd_sha}) does not match current HEAD codeTreeSha ({current_sha})",
-            )
+    pr_ok, pr_err, _ = _validate_pr_review_stamp_data(pr_review_file, current_sha, "Error: verify-pr-stamps failed")
+    if not pr_ok:
+        return False, pr_err
 
     need_ui, ui_info_chk, _ = requires_ui_stamp(workspace, diff_files=diff_files, config_dir=config_dir)
-    if need_ui and not ui_file.is_file():
-        return (
-            False,
-            f"Error: verify-pr-stamps failed: missing ui stamp ({ui_file}) required because UI/Frontend files changed and Impeccable is installed",
-        )
     if need_ui or ui_file.is_file():
-        ui_data = read_json_file(ui_file) or {}
-        ui_verdict = str(ui_data.get("verdict", ""))
-        ui_sha = str(ui_data.get("codeTreeSha", ""))
-        if ui_verdict != "PASS":
-            return False, f"Error: verify-pr-stamps failed: ui-pass.json verdict is '{ui_verdict}' (expected PASS)"
-        if (
-            not _is_zero_int(ui_data.get("p0Count"))
-            or not _is_zero_int(ui_data.get("p1Count"))
-            or not _is_zero_int(ui_data.get("detectorFindings", 0))
-        ):
-            return (
-                False,
-                "Error: verify-pr-stamps failed: ui-pass.json has non-zero p0Count, p1Count, or detectorFindings",
-            )
-        if ui_sha != current_sha:
-            return (
-                False,
-                f"Error: verify-pr-stamps failed: ui-pass.json codeTreeSha ({ui_sha}) does not match current HEAD codeTreeSha ({current_sha})",
-            )
         req_web = [f for f in ui_info_chk["webFiles"] if (workspace / f).is_file()]
-        raw_scanned = ui_data.get("scannedWebFiles")
-        scanned_web = {str(p) for p in raw_scanned if isinstance(p, str)} if isinstance(raw_scanned, list) else set()
-        missing_web = [f for f in req_web if f not in scanned_web]
-        if missing_web:
-            return (
-                False,
-                f"Error: verify-pr-stamps failed: ui-pass.json scannedWebFiles omits changed Web UI file(s): {', '.join(missing_web)}",
-            )
+        ui_ok, ui_err = _validate_ui_stamp_data(ui_file, current_sha, req_web, "Error: verify-pr-stamps failed")
+        if not ui_ok:
+            return False, ui_err
 
     return True, ""
 
@@ -6670,6 +6663,14 @@ def evaluate_pre_edit(
             on_worktree_resolved(effective_ws)
 
     if rel_path == ".harness" or rel_path.startswith(".harness/"):
+        if rel_path.startswith(".harness/state/") and posixpath.basename(rel_path) in PROTECTED_HARNESS_STATE_FILES:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Direct write/edit to protected harness state file '{rel_path}' is blocked. "
+                    "Use scripts/stamp-gate.sh to manage gate stamps and track state."
+                ),
+            }
         return {"decision": "allow"}
 
     if rel_path == ".superpowers" or rel_path.startswith(".superpowers/"):
@@ -6989,6 +6990,293 @@ def _check_pkg_in_specs_with_index(workspace: Path, pkg: str, spec_index: Option
     return False
 
 
+def _is_protected_state_shell_target(
+    raw_target: str,
+    base_dirs: list[Path],
+    include_harness_root: bool = False,
+) -> bool:
+    """Return True if ``raw_target`` resolves into ``.harness/state`` or a protected state filename under ``.harness``."""
+    if not raw_target or raw_target == "*":
+        return False
+    exp = os.path.expanduser(raw_target)
+    candidates = [exp] if os.path.isabs(exp) else [str(d / exp) for d in base_dirs]
+    for cand in candidates:
+        norm_p = os.path.normpath(cand).replace("\\", "/")
+        try:
+            real_p = os.path.realpath(cand).replace("\\", "/")
+        except OSError:
+            real_p = norm_p
+        for p_str in (norm_p, real_p):
+            if len(p_str) > 1:
+                p_str = p_str.rstrip("/")
+            if (
+                p_str == ".harness/state"
+                or p_str.endswith("/.harness/state")
+                or "/.harness/state/" in p_str
+                or p_str.startswith(".harness/state/")
+            ):
+                return True
+            if include_harness_root and (p_str == ".harness" or p_str.endswith("/.harness")):
+                return True
+            if posixpath.basename(p_str) in PROTECTED_HARNESS_STATE_FILES and ".harness" in p_str.split("/"):
+                return True
+    return False
+
+
+def _extract_stamp_gate_or_core_invocation(seg: list[str]) -> Optional[tuple[str, list[str]]]:
+    """Return ``('stamp-gate'|'harness-core', args)`` when ``seg`` invokes stamp-gate.sh or harness_core.py."""
+    if not seg:
+        return None
+    exe_base = os.path.basename(seg[0])
+    if exe_base == "stamp-gate.sh":
+        return "stamp-gate", seg[1:]
+    if exe_base == "harness_core.py":
+        return "harness-core", seg[1:]
+
+    if exe_base in _SHELL_C_EXES:
+        c_payload, script_op, _, _, _ = _inspect_shell_invocation_detailed(seg)
+        if c_payload is None and script_op and os.path.basename(script_op) == "stamp-gate.sh":
+            i = 1
+            n = len(seg)
+            while i < n:
+                tok = seg[i]
+                if tok == "--":
+                    if i + 1 < n and os.path.basename(seg[i + 1]) == "stamp-gate.sh":
+                        return "stamp-gate", seg[i + 2 :]
+                    break
+                if tok in ("--rcfile", "--init-file"):
+                    i += 2
+                    continue
+                if tok.startswith(("+", "-")) and len(tok) > 1:
+                    if not tok.startswith("--") and any(ch in ("o", "O") for ch in tok[1:]) and tok[-1] in ("o", "O"):
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if os.path.basename(tok) == "stamp-gate.sh":
+                    return "stamp-gate", seg[i + 1 :]
+                break
+        return None
+
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", exe_base):
+        i = 1
+        n = len(seg)
+        while i < n:
+            tok = seg[i]
+            if tok == "--":
+                if i + 1 < n and os.path.basename(seg[i + 1]) == "harness_core.py":
+                    return "harness-core", seg[i + 2 :]
+                break
+            if tok == "-c" or tok.startswith("-c"):
+                break
+            if tok == "-m":
+                if i + 1 < n and seg[i + 1] in ("harness_core", "scripts.lib.harness_core", "lib.harness_core"):
+                    return "harness-core", seg[i + 2 :]
+                break
+            if tok.startswith("-m") and len(tok) > 2:
+                if tok[2:] in ("harness_core", "scripts.lib.harness_core", "lib.harness_core"):
+                    return "harness-core", seg[i + 1 :]
+                break
+            if tok in ("-W", "-X", "--check-hash-based-pycs"):
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if os.path.basename(tok) == "harness_core.py":
+                return "harness-core", seg[i + 1 :]
+            break
+    return None
+
+
+def _check_quick_fix_late_registration(target_ws: Path) -> Optional[str]:
+    """Return a human-readable ``force_ask`` reason if ``quick_fix`` registration conflicts with branch state."""
+    existing_track = get_branch_track(target_ws)
+    if existing_track and existing_track != "quick_fix":
+        return f"Track is already registered as '{existing_track}'; switching to 'quick_fix' requires explicit approval."
+
+    state_dir = _existing_state_dir(target_ws)
+    if state_dir is not None and (state_dir / "pre-pr-review.json").is_file():
+        return (
+            "Unified pre-pr review state (pre-pr-review.json) already exists on this branch; "
+            "switching to 'quick_fix' requires explicit approval."
+        )
+
+    st_res = _run_git(target_ws, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"])
+    if st_res.returncode != 0:
+        return "Unable to verify git status before quick_fix track registration; explicit confirmation required."
+    for line in st_res.stdout.splitlines():
+        if len(line) <= 3:
+            continue
+        raw_p = line[3:].strip()
+        cands = [p.strip().strip('"') for p in raw_p.split(" -> ")] if " -> " in raw_p else [raw_p.strip('"')]
+        for cand in cands:
+            norm_c = _normalize_rel_path(cand)
+            if norm_c.startswith(("docs/superpowers/specs/", "docs/superpowers/plans/")) or norm_c in (
+                "docs/superpowers/specs",
+                "docs/superpowers/plans",
+            ):
+                return (
+                    f"Spec/Plan artifact '{norm_c}' exists in working tree; "
+                    "using 'quick_fix' exemption requires explicit approval."
+                )
+
+    if get_head_oid(target_ws) != "UNBORN":
+        base_ref = _resolve_base_branch(target_ws)
+        if base_ref:
+            mb_res = _run_git(target_ws, ["merge-base", base_ref, "HEAD"])
+            cand_mb = mb_res.stdout.strip()
+            diff_base = cand_mb if (mb_res.returncode == 0 and HEX_OID_RE.fullmatch(cand_mb)) else base_ref
+            diff_res = _run_git(target_ws, ["-c", "core.quotePath=false", "diff", "--name-only", f"{diff_base}..HEAD"])
+            if diff_res.returncode != 0:
+                return "Unable to inspect branch diff before quick_fix track registration; explicit confirmation required."
+            for dline in diff_res.stdout.splitlines():
+                norm_d = _normalize_rel_path(dline)
+                if norm_d.startswith(("docs/superpowers/specs/", "docs/superpowers/plans/")):
+                    return (
+                        f"Spec/Plan artifact '{norm_d}' exists in branch diff; "
+                        "using 'quick_fix' exemption requires explicit approval."
+                    )
+    return None
+
+
+def _check_stamp_gate_manipulation_guard(
+    seg: list[str],
+    seg_ws: Path,
+    seg_cwd: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    """Return ``force_ask`` decision when a command segment tampers with breaker/state files or late-registers ``quick_fix``."""
+    if not seg:
+        return None
+    cwd_for_paths = seg_cwd or seg_ws
+    base_dirs = [cwd_for_paths, seg_ws] if cwd_for_paths != seg_ws else [seg_ws]
+    exe_base = os.path.basename(seg[0])
+
+    if exe_base in ("rm", "unlink", "mv", "tee", "truncate", "cp"):
+        operands: list[str] = []
+        i = 1
+        n = len(seg)
+        saw_dd = False
+        while i < n:
+            tok = seg[i]
+            if not saw_dd and tok == "--":
+                saw_dd = True
+                i += 1
+                continue
+            if not saw_dd and tok.startswith("-") and tok != "-":
+                if exe_base in ("mv", "cp"):
+                    if tok == "-t" and i + 1 < n:
+                        operands.append(seg[i + 1])
+                        i += 2
+                        continue
+                    if tok.startswith("--target-directory="):
+                        operands.append(tok.split("=", 1)[1])
+                        i += 1
+                        continue
+                    if tok == "--target-directory" and i + 1 < n:
+                        operands.append(seg[i + 1])
+                        i += 2
+                        continue
+                elif exe_base == "truncate" and tok in ("-s", "--size", "-r", "--reference"):
+                    i += 2
+                    continue
+                i += 1
+                continue
+            operands.append(tok)
+            i += 1
+
+        check_ops = operands[-1:] if (exe_base == "cp" and operands) else operands
+        include_root = exe_base in ("rm", "unlink", "mv")
+        for op in check_ops:
+            if _is_protected_state_shell_target(op, base_dirs, include_harness_root=include_root):
+                return {
+                    "decision": "force_ask",
+                    "reason": (
+                        f"Shell '{exe_base}' targeting protected harness state directory or file requires explicit user confirmation."
+                    ),
+                }
+        return None
+
+    inv = _extract_stamp_gate_or_core_invocation(seg)
+    if inv is None:
+        return None
+    tool_kind, raw_args = inv
+
+    explicit_ws = ""
+    clean_args: list[str] = []
+    ai = 0
+    an = len(raw_args)
+    while ai < an:
+        atok = raw_args[ai]
+        if atok == "--workspace" and ai + 1 < an:
+            explicit_ws = raw_args[ai + 1]
+            ai += 2
+            continue
+        if atok.startswith("--workspace="):
+            explicit_ws = atok.split("=", 1)[1]
+            ai += 1
+            continue
+        clean_args.append(atok)
+        ai += 1
+
+    target_ws = seg_ws
+    if explicit_ws:
+        resolved_dir = _resolve_dir_arg(cwd_for_paths, explicit_ws, physical=True)
+        top_dir, _ = get_git_repo_identity(resolved_dir)
+        target_ws = top_dir if top_dir is not None else resolved_dir
+        if is_harness_ignored(target_ws):
+            return None
+
+    if not clean_args:
+        return None
+    subcmd = clean_args[0]
+
+    if "--reset-rounds" in clean_args:
+        return {
+            "decision": "force_ask",
+            "reason": "Resetting Pre-PR circuit breaker rounds (--reset-rounds) requires explicit user confirmation.",
+        }
+    if "--circuit-breaker-override" in clean_args:
+        return {
+            "decision": "force_ask",
+            "reason": "Overriding Pre-PR circuit breaker (--circuit-breaker-override) requires explicit user confirmation.",
+        }
+    if tool_kind == "harness-core" and subcmd == "pr-review-reset":
+        return {
+            "decision": "force_ask",
+            "reason": "Resetting Pre-PR circuit breaker rounds (pr-review-reset) requires explicit user confirmation.",
+        }
+
+    if (tool_kind == "stamp-gate" and subcmd == "pr-review") or (
+        tool_kind == "harness-core" and subcmd == "pr-review-stamp"
+    ):
+        for idx, tok in enumerate(clean_args[1:], start=1):
+            if tok == "--verdict=PASS" or (tok == "--verdict" and idx + 1 < len(clean_args) and clean_args[idx + 1] == "PASS"):
+                return {
+                    "decision": "force_ask",
+                    "reason": "Manual 'pr-review --verdict PASS' stamp registration bypasses automated pre-pr review and requires explicit user confirmation.",
+                }
+
+    is_quick_fix = tool_kind == "stamp-gate" and subcmd == "quick-fix"
+    if not is_quick_fix and (
+        (tool_kind == "stamp-gate" and subcmd == "track")
+        or (tool_kind == "harness-core" and subcmd == "track-register")
+    ):
+        for idx, tok in enumerate(clean_args[1:], start=1):
+            if tok == "--class=quick_fix" or (
+                tok == "--class" and idx + 1 < len(clean_args) and clean_args[idx + 1] == "quick_fix"
+            ):
+                is_quick_fix = True
+                break
+
+    if is_quick_fix:
+        late_reason = _check_quick_fix_late_registration(target_ws)
+        if late_reason:
+            return {"decision": "force_ask", "reason": late_reason}
+
+    return None
+
+
 def evaluate_pre_command(
     workspace: Path,
     hook_input: dict[str, Any],
@@ -7011,7 +7299,8 @@ def evaluate_pre_command(
 
     initial_cwd = _resolve_initial_cwd(workspace, hook_input)
 
-    expanded_segments, expand_deny = _expand_shell_c_segments(cmd_line, initial_cwd)
+    written_targets: set[str] = set()
+    expanded_segments, expand_deny = _expand_shell_c_segments(cmd_line, initial_cwd, written_targets=written_targets)
     if expand_deny:
         return {"decision": "deny", "reason": expand_deny}
 
@@ -7026,6 +7315,18 @@ def evaluate_pre_command(
     _, base_common_dir = get_git_repo_identity(workspace)
     ws_resolve_memo: dict[str, Path] = {}
     ws_ctx_memo: dict[str, dict[str, Any]] = {}
+
+    pending_force_ask: Optional[dict[str, Any]] = None
+    for redir_target in sorted(written_targets):
+        if _is_protected_state_shell_target(redir_target, [initial_cwd, workspace], include_harness_root=False):
+            near_dir = _nearest_existing_dir(Path(redir_target))
+            redir_ws = _resolve_segment_workspace(workspace, base_common_dir, near_dir, ws_resolve_memo) if near_dir else workspace
+            if not is_harness_ignored(redir_ws):
+                pending_force_ask = {
+                    "decision": "force_ask",
+                    "reason": "Shell output redirection targeting protected harness state file/directory requires explicit user confirmation.",
+                }
+                break
 
     def get_ws_ctx(seg_ws: Path) -> dict[str, Any]:
         key = str(seg_ws)
@@ -7079,6 +7380,17 @@ def evaluate_pre_command(
             continue
         for seg_cwd in cwds:
             exe_base = os.path.basename(seg[0])
+
+            if pending_force_ask is None and (
+                exe_base in ("rm", "unlink", "mv", "cp", "tee", "truncate", "stamp-gate.sh", "harness_core.py")
+                or exe_base in _SHELL_C_EXES
+                or exe_base.startswith("python")
+            ):
+                guard_ws = _resolve_segment_workspace(workspace, base_common_dir, seg_cwd, ws_resolve_memo)
+                if not is_harness_ignored(guard_ws):
+                    manip_res = _check_stamp_gate_manipulation_guard(seg, guard_ws, seg_cwd=seg_cwd)
+                    if manip_res is not None:
+                        pending_force_ask = manip_res
 
             # Gate 1: Infinite mobile log stream block
             if exe_base == "adb" and "logcat" in seg:
@@ -7318,43 +7630,55 @@ def evaluate_pre_command(
                                     wt_for_branch = Path(wt_info["path"])
                                     break
 
-                            walkthrough_found = False
-                            has_any_wt = False
-                            wt_err = ""
-                            for f in diff_files:
-                                if f.startswith("docs/walkthroughs/") and f.endswith(".md"):
-                                    has_any_wt = True
-                                    show_res = _run_git(seg_ws, ["show", f"{target_branch}:{f}"])
-                                    wt_content = show_res.stdout if show_res.returncode == 0 else ""
-                                    ok, err = validate_walkthrough(wt_content, all_merge_diff)
-                                    if ok:
-                                        walkthrough_found = True
-                                        break
-                                    wt_err = err
-                            if not walkthrough_found:
-                                check_ws = wt_for_branch or seg_ws
-                                search_roots = (
-                                    [wt_for_branch, seg_ws]
-                                    if (wt_for_branch is not None and wt_for_branch != seg_ws)
-                                    else [seg_ws]
-                                )
-                                local_ok, local_has_any, local_err = _find_valid_gitignored_walkthrough(
-                                    check_ws, search_roots, all_merge_diff
-                                )
-                                if local_ok:
-                                    walkthrough_found = True
-                                elif local_has_any:
-                                    has_any_wt = True
-                                    if local_err:
-                                        wt_err = local_err
+                            target_slug = slugify_branch(target_branch)
+                            wt_state_dir = wt_for_branch / ".harness" / "state" / target_slug if wt_for_branch is not None else None
+                            seg_state_dir = seg_ws / ".harness" / "state" / target_slug
 
-                            if not walkthrough_found:
-                                if not has_any_wt:
-                                    return {
-                                        "decision": "deny",
-                                        "reason": "Local merge into main requires a walkthrough in docs/walkthroughs/*.md covering every changed file.",
-                                    }
-                                return {"decision": "deny", "reason": f"Local merge into main blocked: {wt_err}"}
+                            track_state_dir = (
+                                wt_state_dir
+                                if (wt_state_dir is not None and (wt_state_dir / "track.json").is_file())
+                                else seg_state_dir
+                            )
+                            branch_track = get_branch_track(seg_ws, state_dir=track_state_dir, target_ref=target_branch)
+
+                            if branch_track != "quick_fix":
+                                walkthrough_found = False
+                                has_any_wt = False
+                                wt_err = ""
+                                for f in diff_files:
+                                    if f.startswith("docs/walkthroughs/") and f.endswith(".md"):
+                                        has_any_wt = True
+                                        show_res = _run_git(seg_ws, ["show", f"{target_branch}:{f}"])
+                                        wt_content = show_res.stdout if show_res.returncode == 0 else ""
+                                        ok, err = validate_walkthrough(wt_content, all_merge_diff)
+                                        if ok:
+                                            walkthrough_found = True
+                                            break
+                                        wt_err = err
+                                if not walkthrough_found:
+                                    check_ws = wt_for_branch or seg_ws
+                                    search_roots = (
+                                        [wt_for_branch, seg_ws]
+                                        if (wt_for_branch is not None and wt_for_branch != seg_ws)
+                                        else [seg_ws]
+                                    )
+                                    local_ok, local_has_any, local_err = _find_valid_gitignored_walkthrough(
+                                        check_ws, search_roots, all_merge_diff
+                                    )
+                                    if local_ok:
+                                        walkthrough_found = True
+                                    elif local_has_any:
+                                        has_any_wt = True
+                                        if local_err:
+                                            wt_err = local_err
+
+                                if not walkthrough_found:
+                                    if not has_any_wt:
+                                        return {
+                                            "decision": "deny",
+                                            "reason": "Local merge into main requires a walkthrough in docs/walkthroughs/*.md covering every changed file.",
+                                        }
+                                    return {"decision": "deny", "reason": f"Local merge into main blocked: {wt_err}"}
 
                             for f in diff_files:
                                 if f in ("docs/canon/glossary.md", "docs/parking-lot.md"):
@@ -7368,116 +7692,58 @@ def evaluate_pre_command(
                                             "reason": f"Local merge documentation file '{f}' is missing a valid Technical Glossary section",
                                         }
 
-                            target_slug = slugify_branch(target_branch)
-                            target_state_dir = seg_ws / ".harness" / "state" / target_slug
-                            if (
-                                (not (target_state_dir / "canon-pass.json").is_file() or not (target_state_dir / "security-pass.json").is_file())
-                                and wt_for_branch is not None
-                            ):
-                                wt_state_dir = wt_for_branch / ".harness" / "state" / target_slug
-                                if (wt_state_dir / "canon-pass.json").is_file() and (wt_state_dir / "security-pass.json").is_file():
-                                    target_state_dir = wt_state_dir
-                            target_tree_sha = compute_code_tree_sha(seg_ws, target_branch)
-                            target_security_sha = compute_security_tree_sha(seg_ws, target_branch)
-                            if target_tree_sha == "UNBORN" or target_security_sha == "UNBORN":
-                                return {
-                                    "decision": "deny",
-                                    "reason": f"Local merge stamps cannot verify UNBORN tree SHA for '{target_branch}'.",
-                                }
-
-                            canon_path = target_state_dir / "canon-pass.json"
-                            sec_path = target_state_dir / "security-pass.json"
-                            if not canon_path.is_file() or not sec_path.is_file():
-                                return {
-                                    "decision": "deny",
-                                    "reason": f"Local merge requires valid canon-pass.json and security-pass.json under .harness/state/{target_slug}",
-                                }
-
-                            canon_data = read_json_file(canon_path) or {}
-                            sec_data = read_json_file(sec_path) or {}
-                            if (
-                                canon_data.get("verdict") != "PASS"
-                                or canon_data.get("codeTreeSha") != target_tree_sha
-                            ):
-                                return {
-                                    "decision": "deny",
-                                    "reason": f"Local merge stamps for '{target_branch}' do not match target branch codeTreeSha ({target_tree_sha}) or verdict is not PASS",
-                                }
-                            if (
-                                sec_data.get("verdict") != "PASS"
-                                or not _is_zero_int(sec_data.get("criticalCount"))
-                                or not _is_zero_int(sec_data.get("importantCount"))
-                                or sec_data.get("securityTreeSha") != target_security_sha
-                            ):
-                                return {
-                                    "decision": "deny",
-                                    "reason": f"Local merge security-pass.json for '{target_branch}' does not match target branch securityTreeSha ({target_security_sha}) or verdict is not PASS",
-                                }
-
-                            need_tdd, _ = requires_tdd_stamp(wt_for_branch or seg_ws, diff_files=all_merge_diff)
-                            tdd_path = target_state_dir / "tdd-pass.json"
-                            if not tdd_path.is_file() and wt_for_branch is not None:
-                                wt_tdd = wt_for_branch / ".harness" / "state" / target_slug / "tdd-pass.json"
-                                if wt_tdd.is_file():
-                                    tdd_path = wt_tdd
-                            if need_tdd or tdd_path.is_file():
-                                if not tdd_path.is_file():
+                            if branch_track != "quick_fix":
+                                target_tree_sha = compute_code_tree_sha(seg_ws, target_branch)
+                                if target_tree_sha == "UNBORN":
                                     return {
                                         "decision": "deny",
-                                        "reason": f"Local merge requires valid tdd-pass.json under .harness/state/{target_slug} (code/script files changed in branch diff)",
-                                    }
-                                tdd_data = read_json_file(tdd_path) or {}
-                                if (
-                                    tdd_data.get("verdict") != "PASS"
-                                    or not _is_zero_int(tdd_data.get("criticalGaps"))
-                                    or not _is_zero_int(tdd_data.get("importantGaps"))
-                                    or tdd_data.get("codeTreeSha") != target_tree_sha
-                                ):
-                                    return {
-                                        "decision": "deny",
-                                        "reason": f"Local merge tdd-pass.json for '{target_branch}' does not match target branch codeTreeSha ({target_tree_sha}) or has non-PASS/non-zero gaps",
+                                        "reason": f"Local merge stamps cannot verify UNBORN tree SHA for '{target_branch}'.",
                                     }
 
-                            need_ui, seg_ui_info, _ = requires_ui_stamp(wt_for_branch or seg_ws, diff_files=diff_files)
-                            ui_path = target_state_dir / "ui-pass.json"
-                            if not ui_path.is_file() and wt_for_branch is not None:
-                                wt_ui = wt_for_branch / ".harness" / "state" / target_slug / "ui-pass.json"
-                                if wt_ui.is_file():
-                                    ui_path = wt_ui
-                            if need_ui or ui_path.is_file():
-                                if not ui_path.is_file():
-                                    return {
-                                        "decision": "deny",
-                                        "reason": f"Local merge requires valid ui-pass.json under .harness/state/{target_slug} (UI/Frontend files changed and Impeccable is installed)",
-                                    }
-                                ui_data = read_json_file(ui_path) or {}
-                                if (
-                                    ui_data.get("verdict") != "PASS"
-                                    or not _is_zero_int(ui_data.get("p0Count"))
-                                    or not _is_zero_int(ui_data.get("p1Count"))
-                                    or not _is_zero_int(ui_data.get("detectorFindings", 0))
-                                    or ui_data.get("codeTreeSha") != target_tree_sha
-                                ):
-                                    return {
-                                        "decision": "deny",
-                                        "reason": f"Local merge ui-pass.json for '{target_branch}' does not match target branch codeTreeSha ({target_tree_sha}) or has non-PASS/non-zero findings",
-                                    }
-                                if wt_for_branch is not None:
-                                    req_web = [f for f in seg_ui_info["webFiles"] if (wt_for_branch / f).is_file()]
-                                else:
-                                    req_web = [
-                                        f
-                                        for f in seg_ui_info["webFiles"]
-                                        if _run_git(seg_ws, ["cat-file", "-e", f"{target_branch}:{f}"]).returncode == 0
-                                    ]
-                                raw_scanned = ui_data.get("scannedWebFiles")
-                                scanned_web = {str(p) for p in raw_scanned if isinstance(p, str)} if isinstance(raw_scanned, list) else set()
-                                missing_web = [f for f in req_web if f not in scanned_web]
-                                if missing_web:
-                                    return {
-                                        "decision": "deny",
-                                        "reason": f"Local merge ui-pass.json scannedWebFiles omits changed Web UI file(s): {', '.join(missing_web)}",
-                                    }
+                                pr_review_path = (
+                                    wt_state_dir / "pr-review-pass.json"
+                                    if (wt_state_dir is not None and (wt_state_dir / "pr-review-pass.json").is_file())
+                                    else seg_state_dir / "pr-review-pass.json"
+                                )
+                                pr_ok, pr_err, pr_data = _validate_pr_review_stamp_data(
+                                    pr_review_path,
+                                    target_tree_sha,
+                                    f"Local merge into main blocked (state .harness/state/{target_slug})",
+                                )
+                                if not pr_ok:
+                                    return {"decision": "deny", "reason": pr_err}
+
+                                scope_err = _check_allowed_files_scope(
+                                    all_merge_diff,
+                                    pr_data,
+                                    "Local merge blocked",
+                                )
+                                if scope_err is not None:
+                                    return scope_err
+
+                                need_ui, seg_ui_info, _ = requires_ui_stamp(wt_for_branch or seg_ws, diff_files=diff_files)
+                                ui_path = (
+                                    wt_state_dir / "ui-pass.json"
+                                    if (wt_state_dir is not None and (wt_state_dir / "ui-pass.json").is_file())
+                                    else seg_state_dir / "ui-pass.json"
+                                )
+                                if need_ui or ui_path.is_file():
+                                    if wt_for_branch is not None:
+                                        req_web = [f for f in seg_ui_info["webFiles"] if (wt_for_branch / f).is_file()]
+                                    else:
+                                        req_web = [
+                                            f
+                                            for f in seg_ui_info["webFiles"]
+                                            if _run_git(seg_ws, ["cat-file", "-e", f"{target_branch}:{f}"]).returncode == 0
+                                        ]
+                                    ui_ok, ui_err = _validate_ui_stamp_data(
+                                        ui_path,
+                                        target_tree_sha,
+                                        req_web,
+                                        f"Local merge blocked (state .harness/state/{target_slug})",
+                                    )
+                                    if not ui_ok:
+                                        return {"decision": "deny", "reason": ui_err}
 
             # Gate 3: Package install verification
             pkgs = extract_install_packages(seg)
@@ -7554,56 +7820,59 @@ def evaluate_pre_command(
                     diff_files = [l for l in diff_res.stdout.splitlines() if l.strip()]
                     all_diff = [l for l in all_res.stdout.splitlines() if l.strip()]
 
-                    walkthrough_found = False
-                    has_any_wt = False
-                    wt_err = ""
+                    branch_track = get_branch_track(seg_ws, state_dir=state_dir)
                     cached_docs = seg_doc_cache.get("docs", {}) if isinstance(seg_doc_cache, dict) else {}
 
-                    for f in diff_files:
-                        if f.startswith("docs/walkthroughs/") and f.endswith(".md"):
-                            has_any_wt = True
-                            wt_path = seg_ws / f
-                            if wt_path.is_file():
-                                try:
-                                    fst = wt_path.stat()
-                                    c_entry = cached_docs.get(f)
-                                    if (
-                                        isinstance(c_entry, dict)
-                                        and c_entry.get("mtimeNs") == fst.st_mtime_ns
-                                        and c_entry.get("size") == fst.st_size
-                                        and c_entry.get("diffKey") == diff_key
-                                    ):
-                                        ok = bool(c_entry.get("walkthroughValid"))
-                                        err = str(c_entry.get("walkthroughError") or "")
-                                    else:
-                                        ok, err = validate_walkthrough(
-                                            wt_path.read_text(encoding="utf-8", errors="ignore"), all_diff
-                                        )
-                                except OSError:
-                                    ok, err = False, "Unable to read walkthrough file."
-                                if ok:
-                                    walkthrough_found = True
-                                    break
-                                wt_err = err
+                    if branch_track != "quick_fix":
+                        walkthrough_found = False
+                        has_any_wt = False
+                        wt_err = ""
 
-                    if not walkthrough_found:
-                        local_ok, local_has_any, local_err = _find_valid_gitignored_walkthrough(
-                            seg_ws, [seg_ws], all_diff, cached_docs=cached_docs, diff_key=diff_key
-                        )
-                        if local_ok:
-                            walkthrough_found = True
-                        elif local_has_any:
-                            has_any_wt = True
-                            if local_err:
-                                wt_err = local_err
+                        for f in diff_files:
+                            if f.startswith("docs/walkthroughs/") and f.endswith(".md"):
+                                has_any_wt = True
+                                wt_path = seg_ws / f
+                                if wt_path.is_file():
+                                    try:
+                                        fst = wt_path.stat()
+                                        c_entry = cached_docs.get(f)
+                                        if (
+                                            isinstance(c_entry, dict)
+                                            and c_entry.get("mtimeNs") == fst.st_mtime_ns
+                                            and c_entry.get("size") == fst.st_size
+                                            and c_entry.get("diffKey") == diff_key
+                                        ):
+                                            ok = bool(c_entry.get("walkthroughValid"))
+                                            err = str(c_entry.get("walkthroughError") or "")
+                                        else:
+                                            ok, err = validate_walkthrough(
+                                                wt_path.read_text(encoding="utf-8", errors="ignore"), all_diff
+                                            )
+                                    except OSError:
+                                        ok, err = False, "Unable to read walkthrough file."
+                                    if ok:
+                                        walkthrough_found = True
+                                        break
+                                    wt_err = err
 
-                    if not walkthrough_found:
-                        if not has_any_wt:
-                            return {
-                                "decision": "deny",
-                                "reason": "PR creation blocked: missing walkthrough. PR diff must include at least one docs/walkthroughs/*.md file.",
-                            }
-                        return {"decision": "deny", "reason": f"PR creation blocked: {wt_err}"}
+                        if not walkthrough_found:
+                            local_ok, local_has_any, local_err = _find_valid_gitignored_walkthrough(
+                                seg_ws, [seg_ws], all_diff, cached_docs=cached_docs, diff_key=diff_key
+                            )
+                            if local_ok:
+                                walkthrough_found = True
+                            elif local_has_any:
+                                has_any_wt = True
+                                if local_err:
+                                    wt_err = local_err
+
+                        if not walkthrough_found:
+                            if not has_any_wt:
+                                return {
+                                    "decision": "deny",
+                                    "reason": "PR creation blocked: missing walkthrough. PR diff must include at least one docs/walkthroughs/*.md file.",
+                                }
+                            return {"decision": "deny", "reason": f"PR creation blocked: {wt_err}"}
 
                     for f in diff_files:
                         if f in ("docs/canon/glossary.md", "docs/parking-lot.md"):
@@ -7633,38 +7902,30 @@ def evaluate_pre_command(
                                         "reason": f"PR creation blocked: documentation file '{f}' is missing a valid Technical Glossary / Teknik Terimler Sözlüğü section.",
                                     }
 
-                    stamps_ok, verify_err = verify_pr_stamps(seg_ws, diff_files=diff_files, tdd_diff_files=all_diff)
-                    if not stamps_ok:
-                        return {
-                            "decision": "deny",
-                            "reason": f"PR creation blocked: PR stamps verification failed: {verify_err}",
-                        }
-
-                    canon_data = read_json_file(state_dir / "canon-pass.json") or {}
-                    allowed_files = canon_data.get("allowedFiles")
-                    if isinstance(allowed_files, list) and len(allowed_files) > 0:
-                        allowed_set = set(str(x) for x in allowed_files)
-                        base_diff_res = _run_git(seg_ws, ["diff", "--name-only", f"{base}..HEAD"])
-                        if base_diff_res.returncode != 0:
+                    if branch_track != "quick_fix":
+                        stamps_ok, verify_err = verify_pr_stamps(seg_ws, diff_files=diff_files, tdd_diff_files=all_diff)
+                        if not stamps_ok:
                             return {
                                 "decision": "deny",
-                                "reason": "PR creation blocked: unable to verify allowedFiles scope (git diff failed or timed out).",
+                                "reason": f"PR creation blocked: PR stamps verification failed: {verify_err}",
                             }
-                        for f in [l for l in base_diff_res.stdout.splitlines() if l.strip()]:
-                            if (
-                                f.startswith("docs/superpowers/")
-                                or f.startswith("docs/canon/")
-                                or f.startswith("docs/walkthroughs/")
-                                or f == "docs/parking-lot.md"
-                                or f in ("PRODUCT.md", "DESIGN.md")
-                                or f.startswith(".impeccable/")
-                            ):
-                                continue
-                            if f not in allowed_set:
+
+                        pr_data = read_json_file(state_dir / "pr-review-pass.json") or {}
+                        allowed_files = pr_data.get("allowedFiles")
+                        if isinstance(allowed_files, list) and len(allowed_files) > 0:
+                            base_diff_res = _run_git(seg_ws, ["diff", "--name-only", f"{base}..HEAD"])
+                            if base_diff_res.returncode != 0:
                                 return {
                                     "decision": "deny",
-                                    "reason": f"PR creation blocked: file '{f}' is not in allowedFiles list in canon-pass.json and not an allowed documentation path.",
+                                    "reason": "PR creation blocked: unable to verify allowedFiles scope (git diff failed or timed out).",
                                 }
+                            scope_err = _check_allowed_files_scope(
+                                [l for l in base_diff_res.stdout.splitlines() if l.strip()],
+                                pr_data,
+                                "PR creation blocked",
+                            )
+                            if scope_err is not None:
+                                return scope_err
 
         if seg_delim != "&&":
             for k in list(branch_pipeline_uncertain):
@@ -7676,6 +7937,9 @@ def evaluate_pre_command(
     live_block = _check_impeccable_live_guard(cmd_line)
     if live_block is not None:
         return live_block
+
+    if pending_force_ask is not None:
+        return pending_force_ask
 
     return {"decision": "allow"}
 
@@ -11847,18 +12111,21 @@ def build_session_start_payload(
         )
 
     if isinstance(tree_state, dict) and tree_state.get("headOid") == live_head:
-        stale_stamps: list[str] = []
-        if tree_state.get("canonStampStatus") == "stale":
-            stale_stamps.append("canon-pass")
-        if tree_state.get("securityStampStatus") == "stale":
-            stale_stamps.append("security-pass")
-        if tree_state.get("tddStampStatus") == "stale" and requires_tdd_stamp(workspace)[0]:
-            stale_stamps.append("tdd-pass")
-        if tree_state.get("uiStampStatus") == "stale" and requires_ui_stamp(workspace)[0]:
-            stale_stamps.append("ui-pass")
-        if stale_stamps:
+        active_track = str(tree_state.get("track") or "")
+        if active_track != "quick_fix":
+            stale_stamps: list[str] = []
+            if tree_state.get("prReviewStampStatus") == "stale":
+                stale_stamps.append("pr-review-pass")
+            if tree_state.get("uiStampStatus") == "stale" and requires_ui_stamp(workspace)[0]:
+                stale_stamps.append("ui-pass")
+            if stale_stamps:
+                lines.append(
+                    f"[DAEMON STAMP NOTICE] Stale PR stamp(s) for current HEAD ({', '.join(stale_stamps)}). Re-run pre-pr-readiness audits before gh pr create."
+                )
+        if tree_state.get("prePrCircuitBreakerTripped"):
             lines.append(
-                f"[DAEMON STAMP NOTICE] Stale PR stamp(s) for current HEAD ({', '.join(stale_stamps)}). Re-run pre-pr-readiness audits before gh pr create."
+                "[PRE-PR CIRCUIT BREAKER] Pre-PR review circuit breaker is tripped (2 rounds or 3 consecutive errors reached). "
+                "Stop automatic loops, present remaining findings to the user, and await explicit approval before override or reset."
             )
         if tree_state.get("prAuditPending"):
             cur_conv = str(hook_input.get("conversationId") or "").strip()

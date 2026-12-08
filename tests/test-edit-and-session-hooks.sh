@@ -1106,4 +1106,161 @@ test_session_start_emits_swarm_unsupported_on_slash_swarm() {
   assert_eq "{}" "$out_ignored" ".harness-ignore must suppress SessionStart output"
 }
 
+test_pre_edit_denies_protected_harness_state_files_across_worktrees() {
+  [ -x "$PRE_EDIT_GUARD" ] || { echo "pre-edit-guard.sh missing or not executable: $PRE_EDIT_GUARD" >&2; return 1; }
+
+  local repo wt_parent wt_feat
+  repo=$(make_temp_repo)
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" checkout -b "feat/x" --quiet
+
+  wt_parent=$(mktemp -d "${TMPDIR:-/tmp}/harness-wt-tamper.XXXXXX")
+  echo "$wt_parent" >> "$_HARNESS_TEMP_TRACKER"
+  wt_feat="$wt_parent/wt-feat"
+  git -C "$repo" worktree add "$wt_feat" -b "feat/wt-tamper" --quiet
+
+  local fn out_w out_e
+  for fn in "pr-review-pass.json" "pre-pr-review.json" "track.json" "ui-pass.json" "pr-audit-pending.json"; do
+    out_w=$(jq -nc --arg ws "$repo" --arg path ".harness/state/feat-x/$fn" \
+      '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: $path, Content: "{\"verdict\":\"PASS\"}"}}}' \
+      | "$PRE_EDIT_GUARD")
+    assert_json_field "$out_w" ".decision" "deny" "write_file to .harness/state/feat-x/$fn must be denied"
+
+    out_e=$(jq -nc --arg ws "$repo" --arg path "$repo/.harness/state/feat-x/$fn" \
+      '{workspacePaths: [$ws], toolCall: {name: "edit_file", args: {Path: $path, Target: "FAIL", Replacement: "PASS"}}}' \
+      | "$PRE_EDIT_GUARD")
+    assert_json_field "$out_e" ".decision" "deny" "edit_file to .harness/state/feat-x/$fn must be denied"
+  done
+
+  # Linked worktree protected state files must also be denied (absolute and cwd-relative)
+  local out_wt_abs out_wt_cwd
+  out_wt_abs=$(jq -nc --arg ws "$repo" --arg path "$wt_feat/.harness/state/feat-wt-tamper/track.json" \
+    '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: $path, Content: "{\"track\":\"quick_fix\"}"}}}' \
+    | "$PRE_EDIT_GUARD")
+  assert_json_field "$out_wt_abs" ".decision" "deny" "write_file to linked worktree track.json must be denied"
+
+  out_wt_cwd=$(jq -nc --arg ws "$repo" --arg cwd "$wt_feat" \
+    '{workspacePaths: [$ws], cwd: $cwd, toolCall: {name: "write_file", args: {Path: ".harness/state/feat-wt-tamper/pr-review-pass.json", Content: "{}"}}}' \
+    | "$PRE_EDIT_GUARD")
+  assert_json_field "$out_wt_cwd" ".decision" "deny" "cwd-relative write_file to linked worktree pr-review-pass.json must be denied"
+
+  # Non-protected .harness paths (.harness/logs/last.log and subagent-dispatch.json) remain allowed
+  local out_log out_disp
+  out_log=$(jq -nc --arg ws "$repo" \
+    '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: ".harness/logs/last.log", Content: "ok"}}}' \
+    | "$PRE_EDIT_GUARD")
+  assert_json_field "$out_log" ".decision" "allow" ".harness/logs/last.log must remain allowed"
+
+  out_disp=$(jq -nc --arg ws "$repo" \
+    '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: ".harness/state/feat-x/subagent-dispatch.json", Content: "{}"}}}' \
+    | "$PRE_EDIT_GUARD")
+  assert_json_field "$out_disp" ".decision" "allow" "subagent-dispatch.json must remain allowed"
+
+  # .harness-ignore exempts protected state write check
+  touch "$repo/.harness-ignore"
+  local out_ign
+  out_ign=$(jq -nc --arg ws "$repo" \
+    '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: ".harness/state/feat-x/pr-review-pass.json", Content: "{}"}}}' \
+    | "$PRE_EDIT_GUARD")
+  assert_json_field "$out_ign" ".decision" "allow" ".harness-ignore must allow .harness/state writes"
+}
+
+test_session_start_pr_review_stale_notice_quick_fix_suppression_and_circuit_breaker() {
+  export HARNESS_DISABLE_DAEMON=1
+  local repo
+  repo=$(make_temp_repo)
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" checkout -b "feat/session-stamps" --quiet
+  mkdir -p "$repo/src"
+  echo "export const a = 1;" > "$repo/src/a.ts"
+  git -C "$repo" add src/a.ts
+  git -C "$repo" commit -m "feat: add a.ts" --quiet
+
+  local head_oid cache_dir
+  head_oid=$(git -C "$repo" rev-parse HEAD)
+  cache_dir="$repo/.harness/cache"
+  mkdir -p "$cache_dir"
+
+  # 1. Stale pr-review-pass with non-quick_fix track -> emits [DAEMON STAMP NOTICE] naming pr-review-pass
+  jq -nc --arg head "$head_oid" '{
+    schemaVersion: 1,
+    headOid: $head,
+    branch: "feat/session-stamps",
+    slug: "feat-session-stamps",
+    codeTreeSha: "abc",
+    securityTreeSha: "def",
+    track: "small_change",
+    prReviewStampStatus: "stale",
+    prReviewStampValid: false,
+    prReviewStampSha: "000",
+    uiStampStatus: "missing",
+    uiStampValid: false,
+    uiStampSha: "",
+    prePrCircuitBreakerTripped: false,
+    prAuditPending: false,
+    prAuditConversationId: ""
+  }' > "$cache_dir/tree-state.json"
+
+  local msg_stale
+  msg_stale=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  assert_contains "$msg_stale" "[DAEMON STAMP NOTICE]" "Stale pr-review-pass must emit [DAEMON STAMP NOTICE]"
+  assert_contains "$msg_stale" "pr-review-pass" "Stale notice must name pr-review-pass"
+  assert_not_contains "$msg_stale" "canon-pass" "Removed canon-pass must not appear in SessionStart stale notice"
+  assert_not_contains "$msg_stale" "security-pass" "Removed security-pass must not appear in SessionStart stale notice"
+  assert_not_contains "$msg_stale" "tdd-pass" "Removed tdd-pass must not appear in SessionStart stale notice"
+  assert_not_contains "$msg_stale" "[PRE-PR CIRCUIT BREAKER]" "Circuit breaker notice must not emit when false"
+
+  # 2. quick_fix track suppresses stale stamp notice even when prReviewStampStatus is stale
+  jq -nc --arg head "$head_oid" '{
+    schemaVersion: 1,
+    headOid: $head,
+    branch: "feat/session-stamps",
+    slug: "feat-session-stamps",
+    codeTreeSha: "abc",
+    securityTreeSha: "def",
+    track: "quick_fix",
+    prReviewStampStatus: "stale",
+    prReviewStampValid: false,
+    prReviewStampSha: "000",
+    uiStampStatus: "stale",
+    uiStampValid: false,
+    uiStampSha: "000",
+    prePrCircuitBreakerTripped: false,
+    prAuditPending: false,
+    prAuditConversationId: ""
+  }' > "$cache_dir/tree-state.json"
+
+  local msg_qf
+  msg_qf=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  assert_not_contains "$msg_qf" "[DAEMON STAMP NOTICE]" "quick_fix track must suppress stale stamp notice"
+
+  # 3. prePrCircuitBreakerTripped == true emits [PRE-PR CIRCUIT BREAKER] notice
+  jq -nc --arg head "$head_oid" '{
+    schemaVersion: 1,
+    headOid: $head,
+    branch: "feat/session-stamps",
+    slug: "feat-session-stamps",
+    codeTreeSha: "abc",
+    securityTreeSha: "def",
+    track: "small_change",
+    prReviewStampStatus: "missing",
+    prReviewStampValid: false,
+    prReviewStampSha: "",
+    uiStampStatus: "missing",
+    uiStampValid: false,
+    uiStampSha: "",
+    prePrCircuitBreakerTripped: true,
+    prAuditPending: false,
+    prAuditConversationId: ""
+  }' > "$cache_dir/tree-state.json"
+
+  local msg_cb
+  msg_cb=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws]}' | "$SESSION_START" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  assert_contains "$msg_cb" "[PRE-PR CIRCUIT BREAKER]" "Tripped circuit breaker must emit [PRE-PR CIRCUIT BREAKER] notice"
+}
+
 run_tests "$@"
