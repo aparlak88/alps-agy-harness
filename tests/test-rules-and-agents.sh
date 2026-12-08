@@ -109,6 +109,14 @@ test_agents_md_no_frontmatter_and_under_8kb() {
   assert_not_contains "$content" "swarm-quota" "AGENTS.md must remove legacy swarm-quota commands"
   assert_not_contains "$content" "quota_resets" "AGENTS.md must remove legacy Swarm quota_resets rules"
 
+  local sec9_block
+  sec9_block="$(awk '/^## 9\./{f=1} f && /^## 10\./{exit} f{print}' "$agents_md")"
+  assert_contains "$sec9_block" "README.md" "AGENTS.md section 9 must scope glossary rule to README.md"
+  assert_contains "$sec9_block" "docs/**/*.md" "AGENTS.md section 9 must scope glossary rule to docs/**/*.md"
+  assert_contains "$sec9_block" "PRODUCT.md" "AGENTS.md section 9 must exempt PRODUCT.md from glossary rule"
+  assert_contains "$sec9_block" "DESIGN.md" "AGENTS.md section 9 must exempt DESIGN.md from glossary rule"
+  assert_contains "$sec9_block" ".impeccable/**" "AGENTS.md section 9 must exempt .impeccable/** from glossary rule"
+
   local sec10_block
   sec10_block="$(awk '/^## 10\./{f=1} f && /^## 11\./{exit} f{print}' "$agents_md")"
   assert_contains "$sec10_block" "--kind spec-plan|pre-pr" "AGENTS.md section 10 must document --kind spec-plan|pre-pr"
@@ -125,6 +133,20 @@ test_agents_md_no_frontmatter_and_under_8kb() {
   assert_contains "$sec10_block" "single-pass" "AGENTS.md section 10 must enforce single-pass Post-PR review-pr"
   assert_contains "$sec10_block" "PASS" "AGENTS.md section 10 must document PASS outcome"
   assert_contains "$sec10_block" "FAIL" "AGENTS.md section 10 must document FAIL batch-fix / circuit breaker flow"
+  assert_contains "$sec10_block" "--llm-report" "AGENTS.md section 10 must document --llm-report"
+  assert_contains "$sec10_block" "index.html" "AGENTS.md section 10 must document single-HTML index.html SRC_EXT skip behavior"
+  assert_contains "$sec10_block" "mutation-fitness.test." "AGENTS.md section 10 must recommend tests/mutation-fitness.test.* pattern"
+
+  local doc_file doc_body
+  for doc_file in "$REPO_ROOT/skills/harness-orchestrator/SKILL.md" "$REPO_ROOT/skills/pre-pr-readiness/SKILL.md"; do
+    doc_body="$(cat "$doc_file")"
+    assert_contains "$doc_body" "--llm-report" "$doc_file must document --llm-report"
+    assert_contains "$doc_body" "force_ask" "$doc_file must document --llm-report force_ask confirmation"
+    assert_contains "$doc_body" "SRC_EXT" "$doc_file must document SRC_EXT exclusion of .html"
+    assert_contains "$doc_body" "index.html" "$doc_file must document single-HTML index.html skipped stamp"
+    assert_contains "$doc_body" "os.tmpdir()" "$doc_file must recommend os.tmpdir() mutation fitness pattern"
+    assert_contains "$doc_body" "tests/mutation-fitness.test." "$doc_file must recommend tests/mutation-fitness.test.* pattern"
+  done
 
   local sec11_block
   sec11_block="$(awk '/^## 11\./{f=1} f{print}' "$agents_md")"

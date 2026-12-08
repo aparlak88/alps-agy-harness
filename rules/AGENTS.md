@@ -4,7 +4,7 @@ Wraps `superpowers` with `hooks.json` gates, `jev` calibration, Clean Architectu
 
 ## 1. Session Intake, `jev` Routing & Two-Phase `Orchestrator` (`harness-orchestrator`)
 - Classify via `jev_classify` (`act_above: 0.80`):
-  - `quick_fix`: Register `./scripts/stamp-gate.sh quick-fix` (`track.json` exempts Pre-PR review & Walkthrough); skip Spec, micro `allowedFiles`, surgical TDD on feature branch. (Late registration after Spec/Plan/`pre-pr-review.json` triggers `force_ask`.)
+  - `quick_fix`: `./scripts/stamp-gate.sh quick-fix` (`track.json` exempts Pre-PR & Walkthrough; late registration triggers `force_ask`); skip Spec, micro `allowedFiles`, surgical TDD.
   - `bug_investigation`: `superpowers:systematic-debugging` -> root-cause plan -> TDD (+ `docs/canon/lessons.md`).
   - `small_change`: Plan (`<= 5` tasks; skip Spec unless trade-offs exist) -> SDD/inline TDD.
   - `full_project`: `superpowers:brainstorming` -> Spec -> `superpowers:writing-plans` -> SDD/inline execution.
@@ -15,12 +15,11 @@ Wraps `superpowers` with `hooks.json` gates, `jev` calibration, Clean Architectu
 - **Zero-Fallback:** `jev` (`TYPESAFE_API_KEY`) is mandatory; if unreachable, **STOP** and run `./scripts/harness-doctor.sh`.
 
 ## 2. Branch & Worktree Isolation
-- Never edit/commit/merge/push on `main`, `master`, or `trunk` (`pre-edit-guard.sh` & `pre-command-guard.sh` deny).
-- Switch to `superpowers:using-git-worktrees` or `feat/*`/`fix/*` before editing source/tests.
+- Never edit/commit/merge/push on `main`/`master`/`trunk` (`pre-edit-guard.sh` & `pre-command-guard.sh` deny); switch to `superpowers:using-git-worktrees` or `feat/*`/`fix/*` first.
 
 ## 3. Dependency Version Governance (`dependency-versions` + `context7`)
 - **Brownfield:** Read lockfiles/manifests & Spec `Global Constraints`; preserve locked major/minor versions.
-- **Greenfield:** Verify latest stable, query `context7`, record in `Global Constraints`, run `stamp-gate.sh context7 --package "<pkg>" --version "<ver>" --source locked|greenfield-latest` before install.
+- **Greenfield:** Verify latest stable via `context7`, record in `Global Constraints`, run `stamp-gate.sh context7 --package "<pkg>" --version "<ver>" --source locked|greenfield-latest`.
 
 ## 4. Architectural Trade-Off Protocol (`architecture-tradeoffs`)
 - Before finalizing Spec (`jev_check >= 0.65`), present **2–3 options** (pros/cons + YAGNI pick) in Spec `## Architectural Decisions (ADR)`.
@@ -51,17 +50,17 @@ Wraps `superpowers` with `hooks.json` gates, `jev` calibration, Clean Architectu
 
 ## 9. Bilingual & Mandatory Glossary Standard
 - **English Code:** Code, identifiers, docstrings (`XMLDoc`, `TSDoc`, `Swift DocC`, `KDoc`), and fitness checks (`REMEDIATION: ...`) MUST be English matching `docs/canon/glossary.md` (tests exempt).
-- **Turkish Docs & Glossary:** User Markdown (`README.md`, Specs, Plans, `docs/walkthroughs/*.md`, `docs/canon/{flows,lessons}.md`) defaults to Turkish and MUST end with non-empty `## Teknik Terimler Sözlüğü` (`## Technical Glossary`) (`glossary.md` & `parking-lot.md` exempt).
+- **Turkish Docs & Glossary:** Only `README.md` & `docs/**/*.md` (Specs, Plans, `docs/walkthroughs/*.md`, `docs/canon/{flows,lessons}.md`) default to Turkish and MUST end with non-empty `## Teknik Terimler Sözlüğü` (`## Technical Glossary`); `docs/canon/glossary.md`, `docs/parking-lot.md`, `PRODUCT.md`, `DESIGN.md`, and `.impeccable/**` are exempt.
 
 ## 10. Unified Pre-PR CLI (`claude -p`/`agy -p`), UI (`impeccable`) & Single-Pass Post-PR Gates
-- **External CLI (`stamp-gate.sh review --kind spec-plan|pre-pr`):** Primary `claude -p`. On `exit 42`, report `reason`, ask user, set `schedule(DurationSeconds=30, TimerCondition="any")`, then `agy -p`: `spec-plan` (`opus`/`medium` -> `claude-opus-5-5-medium`/`gemini-4-carbon-high`); `pre-pr` (`opus`/`high` -> `claude-opus-5-5-high`/`gemini-4-carbon-high`). Manual `PASS`/`--reset-rounds`/`--circuit-breaker-override` triggers `force_ask`.
+- **External CLI (`stamp-gate.sh review --kind spec-plan|pre-pr`):** Primary `claude -p` (2-round `full`->`regression`). On `exit 42`, report `reason`, ask user, set `schedule(DurationSeconds=30, TimerCondition="any")`, then `agy -p`: `spec-plan` (`opus`/`medium` -> `claude-opus-5-5-medium`/`gemini-4-carbon-high`); `pre-pr` (`opus`/`high` -> `claude-opus-5-5-high`/`gemini-4-carbon-high`). Manual `PASS`/`--reset-rounds`/`--circuit-breaker-override`/`--llm-report` triggers `force_ask`.
 - **Before `gh pr create` (`pre-pr-readiness`):** Skip (2)–(4) when `track.json == "quick_fix"`; else post-freeze order:
   1. `run-quiet.sh` build/test/fitness (+ `playwright-e2e`/`mobile-logs.sh`).
-  1b. Mutation gate (order: TDD green -> mutation -> Pre-PR): `./scripts/stamp-gate.sh mutation --auto-stamp [--threshold N]` -> `mutation.json` (bound to `codeTreeSha`; `pass` or `skipped`+reason only). `FAIL` -> strengthen tests (1 fix round); 2nd `FAIL` (or 3 errors) -> `exit 43` (STOP & ask user). `needs_llm` -> 5-10 targeted mutants, ingest via `--llm-report`. `quick_fix` exempt.
-  1c. Retro: `./scripts/stamp-gate.sh retro [--last N] [--out FILE]` (`harness-retro` skill) prints PROPOSED changes only; NEVER auto-edit hooks.json/stamp-gate/guards/rules; `ask_question` before rule/skill changes, then feature branch + PR.
+  1b. Mutation gate (TDD green -> mutation -> Pre-PR): `./scripts/stamp-gate.sh mutation --auto-stamp [--threshold N]` -> `mutation.json` (`codeTreeSha`; `pass` or `skipped`+reason; `quick_fix` exempt). `FAIL` -> 1 test-fix round; 2nd `FAIL`/3 errors -> `exit 43` (STOP). `needs_llm` -> 5-10 mutants via `--llm-report` (`force_ask`). Single-HTML (`index.html` inline `<script>`): `SRC_EXT` stamps `skipped`; add `os.tmpdir()` `tests/mutation-fitness.test.*`.
+  1c. Retro (`harness-retro`): `./scripts/stamp-gate.sh retro [--last N] [--out FILE]` prints PROPOSED changes only; NEVER auto-edit `hooks.json`/guards/rules; `ask_question` first, then branch + PR.
   2. Conditional UI: if UI changed & `impeccable` installed, `stamp-gate.sh ui` -> `ui-pass.json` (`DO_NOT_TRACK=1`, `IMPECCABLE_LIVE_COPY_AGENT=chat|off`).
-  3. Unified 2-round Pre-PR: `./scripts/stamp-gate.sh review --kind pre-pr --auto-stamp` (Canon/Clean Arch, 7-Surface Security, TDD). Round 1 `PASS` stamps `pr-review-pass.json`. On `FAIL`, apply 1 batch fix + commit, then Round 2 regression-only; Round 2 `FAIL` (or 3 errors) -> `exit 43` circuit breaker (STOP & ask user).
-  4. Post-freeze: prune resolved `docs/parking-lot.md` and commit `docs/walkthroughs/YYYY-MM-DD-<topic>.md` (`>= 2` `mermaid`, `## Dosya Bazlı Değişiklik Analizi` *Ne*/*Neden* for every diff file, `## Teknik Terimler Sözlüğü`; `codeTreeSha` unchanged).
+  3. Unified 2-round Pre-PR: `./scripts/stamp-gate.sh review --kind pre-pr --auto-stamp` (Canon/Clean Arch, 7-Surface Security, TDD). Round 1 `PASS` -> `pr-review-pass.json`; `FAIL` -> 1 batch fix + commit -> Round 2 regression-only; Round 2 `FAIL`/3 errors -> `exit 43` (STOP & ask user).
+  4. Post-freeze: prune resolved `docs/parking-lot.md`, commit `docs/walkthroughs/YYYY-MM-DD-<topic>.md` (`>= 2` `mermaid`, `## Dosya Bazlı Değişiklik Analizi` *Ne*/*Neden* per diff file, glossary; `codeTreeSha` unchanged).
   5. `stamp-gate.sh verify-pr-stamps` + clean `git status` -> `gh pr create`.
 - **Post-PR (`review-pr`):** `stop-gate.sh` holds exit until **single-pass** `pr-auditor` finishes (`quick_fix` Walkthrough `N/A`) & runs `stamp-gate.sh clear-pr-audit` (<= 1 fix commit + `git push`; no re-loop).
 

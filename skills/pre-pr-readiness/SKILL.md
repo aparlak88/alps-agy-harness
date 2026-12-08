@@ -47,7 +47,8 @@ Sıra: **TDD yeşil → mutation → Pre-PR**. Testler yeşilken değişen kayna
 ```
 - `pass` veya gerekçeli `skipped` → `.harness/state/<branch-slug>/mutation.json` (`codeTreeSha`'ya bağlı) damgalanır. `fail`, `error` ve `needs_llm` **asla** damgalanmaz.
 - `fail` (exit `1`): hayatta kalan mutantlar için testleri güçlendirin, commit edin ve **bir kez** yeniden çalıştırın. 2. `FAIL` (veya 3 ardışık `error`) → **`exit 43`** devre kesici: DURUN ve kullanıcıya eskalasyon yapın.
-- `needs_llm` (araç yok, exit `0`): 5–10 hedefli mutant üretip testleri çalıştırın, raporu yazın ve `--llm-report <dosya>` ile içeri alın (damga `mode: llm`).
+- `needs_llm` (araç yok, exit `0`): 5–10 hedefli mutant üretip testleri çalıştırın, raporu yazın ve `--llm-report <dosya>` ile içeri alın (damga `mode: llm`; güvenlik gereği `--llm-report` her zaman `pre-command-guard.sh` üzerinde **`force_ask` kullanıcı onayına** bağlıdır).
+- **Tek-HTML (`index.html`) Teslimatları:** Tüm üretim JS kodunun satır içi `<script>` barındıran tek bir `index.html` içinde yaşadığı projelerde `scripts/lib/mutation/run.py` içindeki `SRC_EXT` `.html` uzantısını içermediğinden `stamp-gate.sh mutation --auto-stamp` doğrudan `status: "skipped"` (`reason: "no changed source files"`) damgalar; bu tür projelerde gerçek mutasyon güvencesi için `os.tmpdir()` üzerinde çalışan otomatik bir mutasyon fitness testi (`tests/mutation-fitness.test.*`) eklenmesi önerilen desendir.
 - Kod/test değişirse damga bayatlar; `verify-pr-stamps` geçerli `mutation.json` ister. `quick_fix` dalları muaftır.
 
 ---
