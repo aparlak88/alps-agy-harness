@@ -2115,7 +2115,7 @@ test_pr_review_stamp_validation_and_override() {
   assert_json_field "$state_dir/pr-review-pass.json" ".circuitBreakerOverride" "false"
   assert_json_field "$state_dir/pr-review-pass.json" ".overrideReason" ""
 
-  # 5. Manual PASS with --circuit-breaker-override --reason "approved" clears circuitBreakerTripped and consecutiveErrors in pre-pr-review.json
+  # 5. Tripped breaker rejects PASS without --circuit-breaker-override even for claude-cli; manual PASS with --circuit-breaker-override --reason "approved" clears breaker
   cat << 'EOF' > "$state_dir/pre-pr-review.json"
 {
   "status": "circuit_breaker_tripped",
@@ -2130,6 +2130,9 @@ test_pr_review_stamp_validation_and_override() {
   "rounds": []
 }
 EOF
+  local rc_tripped_cli=0
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo" >/dev/null 2>&1 || rc_tripped_cli=$?
+  assert_eq "1" "$rc_tripped_cli" "Tripped circuit breaker must reject claude-cli PASS without --circuit-breaker-override"
   "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider manual --model human --plan docs/p.md --allow-file src/a.py --circuit-breaker-override --reason "approved" --workspace "$repo"
   assert_json_field "$state_dir/pr-review-pass.json" ".provider" "manual"
   assert_json_field "$state_dir/pr-review-pass.json" ".circuitBreakerOverride" "true"
@@ -2393,24 +2396,104 @@ EOF
   assert_json_field "$out_sha3" ".completedRounds" "1"
   assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
 
-  # 7(b) Non-ancestor round1.headOid (git commit --amend) resets completedRounds to a fresh Round 1 full review
+  # 7(b) git commit --amend on same mergeBaseOid does NOT reset breaker; it advances to Round 2 Regression Mode
   echo "def calc(x): return x + 4" > "$repo/src/a.py"
   git -C "$repo" add src/a.py
   git -C "$repo" commit --amend -m "feat: amended sha3" --quiet
   cat << EOF > "$mock_claude"
 #!/usr/bin/env bash
+touch "$cli_marker"
 cat > "$prompt_log"
-echo 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"fresh after amend"}'
+echo 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"r2 pass after amend"}'
 exit 0
 EOF
   chmod +x "$mock_claude"
   local out_amend
   out_amend=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$repo")
-  assert_json_field "$out_amend" ".round" "1"
-  assert_json_field "$out_amend" ".mode" "full"
-  assert_json_field "$out_amend" ".completedRounds" "1"
+  assert_json_field "$out_amend" ".round" "2"
+  assert_json_field "$out_amend" ".mode" "regression"
+  assert_json_field "$out_amend" ".completedRounds" "2"
   assert_json_field "$out_amend" ".stamped" "true"
   assert_json_field "$state_dir/pr-review-pass.json" ".codeTreeSha" "$("$STAMP_GATE" tree-sha --workspace "$repo")"
+
+  # Re-running review --kind pre-pr on identical codeTreeSha after Round 2 PASS returns cached PASS (exit 0), not exit 43
+  rm -f "$cli_marker"
+  local out_r2_cached rc_r2_cached=0
+  out_r2_cached=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$repo") || rc_r2_cached=$?
+  assert_eq "0" "$rc_r2_cached" "Re-run after Round 2 PASS on unchanged tree must exit 0 (not trip exit 43)"
+  assert_json_field "$out_r2_cached" ".cached" "true"
+  assert_json_field "$out_r2_cached" ".circuitBreakerTripped" "false"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+  [ ! -e "$cli_marker" ] || { echo "Cached Round 2 PASS must NOT invoke CLI" >&2; return 1; }
+
+  # 7(c) Genuine upstream rebase (mergeBaseOid changes) resets once (rebaseResets == 1) to Round 1 Full Mode
+  echo "def calc(x): return x + 5" > "$repo/src/a.py"
+  git -C "$repo" add src/a.py
+  git -C "$repo" commit -m "feat: sha5 before rebase" --quiet
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+cat > "$prompt_log"
+echo 'VERDICT_JSON: {"verdict":"FAIL","criticalCount":0,"importantCount":1,"summary":"r1 fail pre-rebase"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$repo" >/dev/null
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "1"
+
+  git -C "$repo" checkout main --quiet
+  echo "upstream" > "$repo/UPSTREAM.txt"
+  git -C "$repo" add UPSTREAM.txt
+  git -C "$repo" commit -m "chore: advance main" --quiet
+  git -C "$repo" checkout feat/pre-pr-engine --quiet
+  git -C "$repo" rebase main --quiet
+
+  local out_rebase1
+  out_rebase1=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$repo")
+  assert_json_field "$out_rebase1" ".round" "1"
+  assert_json_field "$out_rebase1" ".mode" "full"
+  assert_json_field "$state_dir/pre-pr-review.json" ".rebaseResets" "1"
+
+  # A second mergeBaseOid advance without passing does NOT reset again (rebaseResets capped at 1 -> advances to Round 2)
+  git -C "$repo" checkout main --quiet
+  echo "upstream2" > "$repo/UPSTREAM.txt"
+  git -C "$repo" add UPSTREAM.txt
+  git -C "$repo" commit -m "chore: advance main again" --quiet
+  git -C "$repo" checkout feat/pre-pr-engine --quiet
+  git -C "$repo" rebase main --quiet
+
+  local out_rebase2 rc_rebase2=0
+  set +e
+  out_rebase2=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$repo" 2>/dev/null)
+  rc_rebase2=$?
+  set -e
+  assert_eq "43" "$rc_rebase2" "Second rebase without PASS must advance to Round 2 and trip exit 43 on FAIL"
+  assert_json_field "$out_rebase2" ".round" "2"
+  assert_json_field "$out_rebase2" ".mode" "regression"
+
+  # 7(d) Diff materialization failure fails closed (exit 1, stamped=false) without invoking CLI
+  "$STAMP_GATE" pr-review --reset-rounds --workspace "$repo" >/dev/null
+  local fake_git_dir real_git out_bad_diff rc_bad_diff=0
+  fake_git_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-fake-git.XXXXXX")
+  echo "$fake_git_dir" >> "$_HARNESS_TEMP_TRACKER"
+  real_git=$(command -v git)
+  cat << EOF > "$fake_git_dir/git"
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [ "\$arg" = "--name-status" ]; then
+    exit 128
+  fi
+done
+exec "$real_git" "\$@"
+EOF
+  chmod +x "$fake_git_dir/git"
+  rm -f "$cli_marker"
+  set +e
+  out_bad_diff=$(PATH="$fake_git_dir:$PATH" HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$repo" 2>/dev/null)
+  rc_bad_diff=$?
+  set -e
+  assert_eq "1" "$rc_bad_diff" "Diff materialization failure must exit 1 fail-closed"
+  assert_json_field "$out_bad_diff" ".stamped" "false"
+  [ ! -e "$cli_marker" ] || { echo "Diff materialization failure must NOT invoke CLI" >&2; return 1; }
 
   # 8. --reset-rounds flag on review --kind pre-pr + --provider agy fallback + docs-only N/A TDD + _extract_verdict_json normalization
   cat << EOF > "$mock_agy"

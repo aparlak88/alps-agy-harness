@@ -6417,10 +6417,8 @@ def verify_pr_stamps(
     workspace: Path,
     diff_files: Optional[list[str]] = None,
     config_dir: Optional[Path] = None,
-    tdd_diff_files: Optional[list[str]] = None,
 ) -> tuple[bool, str]:
     """Verify quick_fix track exemption or pr-review-pass.json and conditional ui-pass.json."""
-    del tdd_diff_files
     live_head = get_head_oid(workspace)
     if live_head == "UNBORN":
         return False, "Error: verify-pr-stamps failed: repository HEAD is UNBORN (no commits found)"
@@ -6567,7 +6565,19 @@ def _resolve_rel_path(workspace: Path, raw_path: str) -> tuple[str, bool]:
     elif real_target.startswith(real_ws + "/"):
         rel_path = real_target[len(real_ws) + 1 :]
     else:
-        return "", True
+        ws_parts = [p for p in real_ws.split("/") if p]
+        tgt_parts = [p for p in real_target.split("/") if p]
+        matched_samefile = False
+        if len(tgt_parts) >= len(ws_parts) and ws_parts:
+            prefix_path = "/" + "/".join(tgt_parts[: len(ws_parts)])
+            try:
+                if os.path.exists(real_ws) and os.path.exists(prefix_path) and os.path.samefile(real_ws, prefix_path):
+                    rel_path = "/".join(tgt_parts[len(ws_parts) :])
+                    matched_samefile = True
+            except OSError:
+                matched_samefile = False
+        if not matched_samefile:
+            return "", True
 
     while rel_path.startswith("./"):
         rel_path = rel_path[2:]
@@ -6665,8 +6675,9 @@ def evaluate_pre_edit(
         if on_worktree_resolved is not None:
             on_worktree_resolved(effective_ws)
 
-    if rel_path == ".harness" or rel_path.startswith(".harness/"):
-        if rel_path.startswith(".harness/state/") and posixpath.basename(rel_path) in PROTECTED_HARNESS_STATE_FILES:
+    rel_lower = rel_path.lower()
+    if rel_lower == ".harness" or rel_lower.startswith(".harness/"):
+        if rel_lower.startswith(".harness/state/") and posixpath.basename(rel_lower) in PROTECTED_HARNESS_STATE_FILES:
             return {
                 "decision": "deny",
                 "reason": (
@@ -6994,17 +7005,25 @@ def _check_pkg_in_specs_with_index(workspace: Path, pkg: str, spec_index: Option
 
 
 def _matches_harness_glob_segment(target_name: str, seg_tok: str) -> bool:
-    """Return True when ``seg_tok`` equals or statically globs/brace-expands to ``target_name``."""
-    if seg_tok == target_name:
+    """Return True when ``seg_tok`` equals or statically globs/brace-expands to ``target_name`` (case-insensitively)."""
+    t_low = target_name.lower()
+    s_low = seg_tok.lower()
+    if s_low == t_low:
         return True
-    if any(ch in seg_tok for ch in ("*", "?", "[")) and fnmatch.fnmatchcase(target_name, seg_tok):
+    if any(ch in seg_tok for ch in ("*", "?", "[")) and (
+        fnmatch.fnmatchcase(target_name, seg_tok) or fnmatch.fnmatchcase(t_low, s_low)
+    ):
         return True
     if "{" in seg_tok and "}" in seg_tok:
         expanded, too_complex = _expand_word_braces(seg_tok, [True] * len(seg_tok))
         if too_complex:
             return True
         for alt in expanded:
-            if alt == target_name or (any(ch in alt for ch in ("*", "?", "[")) and fnmatch.fnmatchcase(target_name, alt)):
+            alt_low = alt.lower()
+            if alt_low == t_low or (
+                any(ch in alt for ch in ("*", "?", "["))
+                and (fnmatch.fnmatchcase(target_name, alt) or fnmatch.fnmatchcase(t_low, alt_low))
+            ):
                 return True
     return False
 
@@ -7028,18 +7047,20 @@ def _is_protected_state_shell_target(
         for p_str in (norm_p, real_p):
             if len(p_str) > 1:
                 p_str = p_str.rstrip("/")
+            p_low = p_str.lower()
             if (
-                p_str == ".harness/state"
-                or p_str.endswith("/.harness/state")
-                or "/.harness/state/" in p_str
-                or p_str.startswith(".harness/state/")
+                p_low == ".harness/state"
+                or p_low.endswith("/.harness/state")
+                or "/.harness/state/" in p_low
+                or p_low.startswith(".harness/state/")
             ):
                 return True
             parts = [pt for pt in p_str.split("/") if pt]
             for h_idx, part in enumerate(parts):
-                if part == ".harness" or (
-                    part.startswith(".")
-                    and part not in (".", "..")
+                part_low = part.lower()
+                if part_low == ".harness" or (
+                    (part_low.startswith(".") or part_low.startswith("[.]"))
+                    and part_low not in (".", "..")
                     and _matches_harness_glob_segment(".harness", part)
                 ):
                     tail = parts[h_idx + 1 :]
@@ -8004,7 +8025,7 @@ def evaluate_pre_command(
                                     }
 
                     if branch_track != "quick_fix":
-                        stamps_ok, verify_err = verify_pr_stamps(seg_ws, diff_files=diff_files, tdd_diff_files=all_diff)
+                        stamps_ok, verify_err = verify_pr_stamps(seg_ws, diff_files=diff_files)
                         if not stamps_ok:
                             return {
                                 "decision": "deny",
@@ -9373,7 +9394,18 @@ DEFAULT_REVIEW_TIMEOUT_SEC = 300
 MAX_PRE_PR_REVIEW_ROUNDS = 2
 MAX_PRE_PR_CONSECUTIVE_ERRORS = 3
 PROTECTED_HARNESS_STATE_FILES = frozenset(
-    ("pr-review-pass.json", "pre-pr-review.json", "track.json", "ui-pass.json", "pr-audit-pending.json")
+    (
+        "pr-review-pass.json",
+        "pre-pr-review.json",
+        "pre-pr-review.md",
+        "pre-pr-review-round-1.md",
+        "pre-pr-review-round-2.md",
+        "pre-pr-diff.patch",
+        "pre-pr-fix-diff.patch",
+        "track.json",
+        "ui-pass.json",
+        "pr-audit-pending.json",
+    )
 )
 VALID_TRACK_CLASSES = frozenset(
     ("quick_fix", "bug_investigation", "small_change", "full_project", "pr_review", "entropy_sweep")
@@ -9804,16 +9836,23 @@ def get_branch_track(
     return track_val
 
 
-def _pre_pr_default_state(merge_base_oid: str = "", plan: str = "", allowed_files: Optional[list[str]] = None) -> dict[str, Any]:
+def _pre_pr_default_state(
+    merge_base_oid: str = "",
+    plan: str = "",
+    allowed_files: Optional[list[str]] = None,
+    rebase_resets: int = 0,
+) -> dict[str, Any]:
     """Return canonical initial/reset payload for ``pre-pr-review.json``."""
     return {
         "status": "ok",
         "kind": "pre-pr",
         "mergeBaseOid": merge_base_oid,
         "codeTreeSha": "",
+        "lastErrorTreeSha": "",
         "completedRounds": 0,
         "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
         "consecutiveErrors": 0,
+        "rebaseResets": rebase_resets,
         "circuitBreakerTripped": False,
         "latestVerdict": "",
         "plan": plan,
@@ -9868,12 +9907,15 @@ def pr_review_stamp_register(
     if type(round_num) is not int or round_num < 1:
         return False, "Error: pr-review --round must be a positive integer", 1
 
+    state_dir = get_state_dir(workspace)
     clean_reason = (override_reason or "").strip()
-    if provider == "manual" and verdict == "PASS":
+    existing_pre = read_json_file(state_dir / "pre-pr-review.json")
+    breaker_currently_tripped = isinstance(existing_pre, dict) and existing_pre.get("circuitBreakerTripped") is True
+    if verdict == "PASS" and (provider == "manual" or breaker_currently_tripped):
         if not circuit_breaker_override or not clean_reason:
             return (
                 False,
-                "Error: pr-review --provider manual --verdict PASS requires --circuit-breaker-override and non-empty --reason",
+                "Error: pr-review --verdict PASS when provider is manual or circuit breaker is tripped requires --circuit-breaker-override and non-empty --reason",
                 1,
             )
     elif circuit_breaker_override and not clean_reason:
@@ -9886,7 +9928,6 @@ def pr_review_stamp_register(
 
     clean_plan = _normalize_rel_path(plan)
     clean_allowed = list(dict.fromkeys(_normalize_rel_path(f) for f in (allowed_files or []) if _normalize_rel_path(f)))
-    state_dir = get_state_dir(workspace)
     payload = {
         "gate": "pr-review",
         "verdict": verdict,
@@ -9958,14 +9999,16 @@ def _materialize_pre_pr_diff_patch(
     diff_range: str,
     state_dir: Path,
     filename: str,
-) -> Path:
-    """Materialize ``git diff --name-status``, a per-file line-offset index, and unified ``git diff``."""
+) -> tuple[Optional[Path], str]:
+    """Materialize ``git diff --name-status``, a per-file line-offset index, and unified ``git diff`` (fail-closed)."""
     ns_res = _run_git_diff_safe(workspace, ["-c", "core.quotePath=true", "diff", "--name-status", diff_range])
+    if ns_res.returncode != 0:
+        return None, f"git diff --name-status failed for '{diff_range}' (exit {ns_res.returncode})"
     diff_res = _run_git_diff_safe(workspace, ["-c", "core.quotePath=true", "diff", diff_range])
-    ns_body = ns_res.stdout.strip() if ns_res.returncode == 0 else f"(git diff --name-status failed: exit {ns_res.returncode})"
-    diff_body = diff_res.stdout if diff_res.returncode == 0 else f"(git diff failed: exit {diff_res.returncode})\n"
-    if not diff_body:
-        diff_body = "(empty diff)\n"
+    if diff_res.returncode != 0:
+        return None, f"git diff failed for '{diff_range}' (exit {diff_res.returncode})"
+    ns_body = ns_res.stdout.strip()
+    diff_body = diff_res.stdout or "(empty diff)\n"
 
     diff_lines = diff_body.splitlines()
     raw_sections: list[tuple[str, int, int, int, int]] = []
@@ -10006,7 +10049,7 @@ def _materialize_pre_pr_diff_patch(
     else:
         index_lines = ["(no file sections)"]
     full_lines = [*header_lines, *index_lines, "", "# Unified Diff:", *diff_lines]
-    return _atomic_write_text(state_dir, filename, "\n".join(full_lines) + "\n")
+    return _atomic_write_text(state_dir, filename, "\n".join(full_lines) + "\n"), ""
 
 
 def _format_prompt_path_list(label: str, items: list[str], limit: int = 50) -> str:
@@ -10378,12 +10421,18 @@ def _record_pre_pr_consecutive_error(
     base_state: dict[str, Any],
     err_payload: dict[str, Any],
     default_rc: int,
+    error_tree_sha: str = "",
 ) -> tuple[dict[str, Any], int]:
     """Increment ``consecutiveErrors`` without burning a round; trip ``exit 43`` once ``>= MAX_PRE_PR_CONSECUTIVE_ERRORS``."""
     with locked_state_file(state_dir, "pre-pr-review"):
         cur = read_json_file(state_dir / profile["stateFile"]) or dict(base_state)
         completed_rounds = cur.get("completedRounds") if type(cur.get("completedRounds")) is int and cur.get("completedRounds") >= 0 else 0
         prev_errors = cur.get("consecutiveErrors") if type(cur.get("consecutiveErrors")) is int and cur.get("consecutiveErrors") >= 0 else 0
+        rebase_resets = (
+            base_state.get("rebaseResets")
+            if type(base_state.get("rebaseResets")) is int and base_state.get("rebaseResets") >= 0
+            else (cur.get("rebaseResets") if type(cur.get("rebaseResets")) is int and cur.get("rebaseResets") >= 0 else 0)
+        )
         new_errors = prev_errors + 1
         tripped = new_errors >= MAX_PRE_PR_CONSECUTIVE_ERRORS
         underlying_status = str(err_payload.get("status") or "error")
@@ -10392,9 +10441,11 @@ def _record_pre_pr_consecutive_error(
             "kind": "pre-pr",
             "mergeBaseOid": str(base_state.get("mergeBaseOid") or cur.get("mergeBaseOid") or ""),
             "codeTreeSha": str(base_state.get("codeTreeSha") or ""),
+            "lastErrorTreeSha": error_tree_sha or str(cur.get("lastErrorTreeSha") or ""),
             "completedRounds": completed_rounds,
             "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
             "consecutiveErrors": new_errors,
+            "rebaseResets": rebase_resets,
             "circuitBreakerTripped": tripped,
             "latestVerdict": str(base_state.get("latestVerdict") if "latestVerdict" in base_state else cur.get("latestVerdict") or ""),
             "plan": str(base_state.get("plan") or ""),
@@ -10462,8 +10513,15 @@ def _run_pre_pr_external_review(
             if type(raw_state.get("consecutiveErrors")) is int and raw_state.get("consecutiveErrors") >= 0
             else 0
         )
+        rebase_resets = (
+            raw_state.get("rebaseResets")
+            if type(raw_state.get("rebaseResets")) is int and raw_state.get("rebaseResets") >= 0
+            else 0
+        )
         breaker_tripped = raw_state.get("circuitBreakerTripped") is True
         latest_verdict = str(raw_state.get("latestVerdict") or "")
+        recorded_mb = str(raw_state.get("mergeBaseOid") or "").strip()
+        last_err_sha = str(raw_state.get("lastErrorTreeSha") or "").strip()
         rounds: list[dict[str, Any]] = [r for r in (raw_state.get("rounds") or []) if isinstance(r, dict)]
         prev_plan = _normalize_rel_path(str(raw_state.get("plan") or ""))
         prev_allowed = [
@@ -10481,43 +10539,49 @@ def _run_pre_pr_external_review(
         if latest_verdict == "PASS" and last_pass_sha and pre_sha != last_pass_sha:
             completed_rounds = 0
             consecutive_errors = 0
+            rebase_resets = 0
+            last_err_sha = ""
             breaker_tripped = False
             latest_verdict = ""
             rounds = []
             lifecycle_reset = True
-        elif completed_rounds == 0 and not breaker_tripped and consecutive_errors > 0 and last_pass_sha and pre_sha != last_pass_sha:
+        elif completed_rounds == 0 and not breaker_tripped and consecutive_errors > 0 and last_err_sha and pre_sha != last_err_sha:
             consecutive_errors = 0
+            last_err_sha = ""
             lifecycle_reset = True
-        # 2. Non-ancestor Round 1 head (rebase / commit --amend) resets to Round 1 Full Mode.
-        elif completed_rounds == 1 and latest_verdict == "FAIL":
-            r1_head = str(rounds[0].get("headOid") or "").strip() if rounds else ""
-            is_ancestor = (
-                bool(r1_head)
-                and bool(HEX_OID_RE.fullmatch(r1_head))
-                and head_oid != "UNBORN"
-                and _run_git(workspace, ["merge-base", "--is-ancestor", r1_head, "HEAD"]).returncode == 0
-            )
-            if not is_ancestor:
-                completed_rounds = 0
-                consecutive_errors = 0
-                breaker_tripped = False
-                latest_verdict = ""
-                rounds = []
-                lifecycle_reset = True
+        # 2. Genuine upstream rebase / branch recreation onto a NEW mergeBaseOid resets at most once;
+        #    git commit --amend on the same mergeBaseOid does NOT reset and advances to Round 2 Regression Mode.
+        elif (
+            completed_rounds == 1
+            and latest_verdict == "FAIL"
+            and recorded_mb
+            and merge_base_oid
+            and merge_base_oid != recorded_mb
+            and rebase_resets < 1
+        ):
+            completed_rounds = 0
+            consecutive_errors = 0
+            rebase_resets += 1
+            last_err_sha = ""
+            breaker_tripped = False
+            latest_verdict = ""
+            rounds = []
+            lifecycle_reset = True
 
-        # 3. Circuit breaker check (existing trip, max rounds, or consecutive errors cap).
+        # 3. Circuit breaker check (existing trip, max rounds without PASS, or consecutive errors cap).
         if (
             breaker_tripped
-            or completed_rounds >= MAX_PRE_PR_REVIEW_ROUNDS
+            or (completed_rounds >= MAX_PRE_PR_REVIEW_ROUNDS and latest_verdict != "PASS")
             or consecutive_errors >= MAX_PRE_PR_CONSECUTIVE_ERRORS
         ):
             tripped_state = {
                 "status": "circuit_breaker_tripped",
                 "kind": "pre-pr",
-                "mergeBaseOid": merge_base_oid or str(raw_state.get("mergeBaseOid") or ""),
+                "mergeBaseOid": merge_base_oid or recorded_mb,
                 "completedRounds": completed_rounds,
                 "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
                 "consecutiveErrors": consecutive_errors,
+                "rebaseResets": rebase_resets,
                 "circuitBreakerTripped": True,
                 "latestVerdict": latest_verdict,
                 "plan": effective_plan,
@@ -10533,6 +10597,7 @@ def _run_pre_pr_external_review(
                     "completedRounds": completed_rounds,
                     "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
                     "consecutiveErrors": consecutive_errors,
+                    "rebaseResets": rebase_resets,
                     "circuitBreakerTripped": True,
                     "latestVerdict": latest_verdict,
                     "plan": effective_plan,
@@ -10550,11 +10615,13 @@ def _run_pre_pr_external_review(
         base_state = {
             "status": "ok",
             "kind": "pre-pr",
-            "mergeBaseOid": merge_base_oid or str(raw_state.get("mergeBaseOid") or ""),
+            "mergeBaseOid": merge_base_oid or recorded_mb,
             "codeTreeSha": "" if lifecycle_reset else str(raw_state.get("codeTreeSha") or ""),
+            "lastErrorTreeSha": last_err_sha,
             "completedRounds": completed_rounds,
             "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
             "consecutiveErrors": consecutive_errors,
+            "rebaseResets": rebase_resets,
             "circuitBreakerTripped": False,
             "latestVerdict": latest_verdict,
             "plan": effective_plan,
@@ -10565,7 +10632,7 @@ def _run_pre_pr_external_review(
         if lifecycle_reset or not (state_dir / profile["stateFile"]).is_file():
             atomic_write_json(state_dir, profile["stateFile"], base_state)
 
-    # 4. Pre-flight guards: UNBORN, dirty working tree, unchanged SHA after Round 1.
+    # 4. Pre-flight guards: UNBORN, dirty working tree, post-PASS same-tree idempotency, unchanged SHA after Round 1.
     if head_oid == "UNBORN" or pre_sha == "UNBORN":
         return (
             {
@@ -10595,6 +10662,67 @@ def _run_pre_pr_external_review(
             1,
         )
 
+    if latest_verdict == "PASS" and last_pass_sha and pre_sha == last_pass_sha:
+        last_round = rounds[-1] if rounds else {}
+        cached_provider = str(last_round.get("provider") or ("claude-cli" if provider == "claude" else "agy-cli"))
+        cached_model = str(last_round.get("model") or use_model)
+        cached_effort = str(last_round.get("effort") or use_effort)
+        cached_round_num = int(last_round.get("round") or max(1, completed_rounds))
+        branch_all_diff = _collect_branch_diff_files(workspace, include_deleted=True)
+        norm_targets = {_normalize_rel_path(t) for t in (targets or []) if _normalize_rel_path(t)}
+        covers_branch = (not norm_targets) or all(cf in norm_targets for cf in branch_all_diff)
+        existing_stamp_ok, _, _ = _validate_pr_review_stamp_data(
+            state_dir / "pr-review-pass.json", pre_sha, "Error"
+        )
+        stamped = existing_stamp_ok
+        if auto_stamp and covers_branch and not existing_stamp_ok:
+            ok_s, _, _ = pr_review_stamp_register(
+                workspace,
+                verdict="PASS",
+                critical=0,
+                important=0,
+                provider=cached_provider,
+                model=cached_model,
+                effort=cached_effort,
+                plan=effective_plan,
+                allowed_files=effective_allowed,
+                round_num=cached_round_num,
+            )
+            stamped = ok_s
+        return (
+            {
+                "status": "ok",
+                "kind": "pre-pr",
+                "cached": True,
+                "mode": str(last_round.get("mode") or ("full" if cached_round_num == 1 else "regression")),
+                "round": cached_round_num,
+                "completedRounds": completed_rounds,
+                "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+                "consecutiveErrors": 0,
+                "rebaseResets": rebase_resets,
+                "circuitBreakerTripped": False,
+                "provider": cached_provider,
+                "model": cached_model,
+                "effort": cached_effort,
+                "headOid": head_oid,
+                "codeTreeSha": pre_sha,
+                "verdict": "PASS",
+                "criticalCount": 0,
+                "importantCount": 0,
+                "criticalGaps": 0,
+                "importantGaps": 0,
+                "summary": str(last_round.get("summary") or "Cached PASS for unchanged codeTreeSha."),
+                "reportPath": str(last_round.get("reportPath") or (state_dir / profile["reportFile"])),
+                "plan": effective_plan,
+                "allowedFiles": effective_allowed,
+                "stamped": stamped,
+                "staleDuringReview": False,
+                "dirtyWorkingTree": False,
+                "timestamp": utc_now_iso(),
+            },
+            0,
+        )
+
     if completed_rounds == 1 and rounds and pre_sha == str(rounds[0].get("codeTreeSha") or ""):
         return (
             {
@@ -10616,17 +10744,48 @@ def _run_pre_pr_external_review(
     next_round = completed_rounds + 1
     mode = "full" if next_round == 1 else "regression"
 
-    # 5. Materialize diff patches before invoking read-only CLI reviewers.
+    # 5. Materialize diff patches before invoking read-only CLI reviewers (fail-closed on git diff failure).
     full_diff_range = f"{merge_base_oid}..HEAD" if merge_base_oid else "4b825dc642cb6eb9a060e54bf8d69288fbee4904..HEAD"
     with locked_state_file(state_dir, "pre-pr-review"):
-        diff_patch_path = _materialize_pre_pr_diff_patch(workspace, full_diff_range, state_dir, "pre-pr-diff.patch")
+        diff_patch_path, diff_err = _materialize_pre_pr_diff_patch(workspace, full_diff_range, state_dir, "pre-pr-diff.patch")
+        if diff_patch_path is None:
+            return (
+                {
+                    "status": "error",
+                    "kind": "pre-pr",
+                    "completedRounds": completed_rounds,
+                    "consecutiveErrors": consecutive_errors,
+                    "circuitBreakerTripped": False,
+                    "stamped": False,
+                    "reason": f"Failed to materialize branch diff patch: {diff_err}",
+                },
+                1,
+            )
         round1_report_path: Optional[Path] = None
         fix_diff_patch_path: Optional[Path] = None
         if next_round == 2 and rounds:
-            r1_head = str(rounds[0].get("headOid") or "")
-            if r1_head:
-                fix_diff_patch_path = _materialize_pre_pr_diff_patch(
-                    workspace, f"{r1_head}..HEAD", state_dir, "pre-pr-fix-diff.patch"
+            r1_head = str(rounds[0].get("headOid") or "").strip()
+            r1_tree_exists = (
+                bool(r1_head)
+                and bool(HEX_OID_RE.fullmatch(r1_head))
+                and _run_git(workspace, ["rev-parse", "--verify", "--quiet", f"{r1_head}^{{tree}}"]).returncode == 0
+            )
+            fix_range = f"{r1_head}..HEAD" if r1_tree_exists else full_diff_range
+            fix_diff_patch_path, fix_err = _materialize_pre_pr_diff_patch(
+                workspace, fix_range, state_dir, "pre-pr-fix-diff.patch"
+            )
+            if fix_diff_patch_path is None:
+                return (
+                    {
+                        "status": "error",
+                        "kind": "pre-pr",
+                        "completedRounds": completed_rounds,
+                        "consecutiveErrors": consecutive_errors,
+                        "circuitBreakerTripped": False,
+                        "stamped": False,
+                        "reason": f"Failed to materialize Round 2 fix diff patch: {fix_err}",
+                    },
+                    1,
                 )
             round1_report_path = Path(str(rounds[0].get("reportPath") or (state_dir / "pre-pr-review-round-1.md")))
 
@@ -10653,7 +10812,7 @@ def _run_pre_pr_external_review(
     )
     if not ok_cli:
         assert err_payload is not None
-        return _record_pre_pr_consecutive_error(state_dir, profile, base_state, err_payload, cli_rc)
+        return _record_pre_pr_consecutive_error(state_dir, profile, base_state, err_payload, cli_rc, error_tree_sha=pre_sha)
 
     round_report_name = f"pre-pr-review-round-{next_round}.md"
     with locked_state_file(state_dir, "pre-pr-review"):
@@ -10689,7 +10848,7 @@ def _run_pre_pr_external_review(
             "reason": "Reviewer output omitted or contained malformed final VERDICT_JSON line.",
             "timestamp": utc_now_iso(),
         }
-        return _record_pre_pr_consecutive_error(state_dir, profile, base_state, invalid_payload, 1)
+        return _record_pre_pr_consecutive_error(state_dir, profile, base_state, invalid_payload, 1, error_tree_sha=pre_sha)
 
     if stale_during_review or dirty_working_tree:
         return (
@@ -10772,9 +10931,11 @@ def _run_pre_pr_external_review(
         "kind": "pre-pr",
         "mergeBaseOid": merge_base_oid or str(base_state.get("mergeBaseOid") or ""),
         "codeTreeSha": pre_sha,
+        "lastErrorTreeSha": "",
         "completedRounds": next_round,
         "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
         "consecutiveErrors": 0,
+        "rebaseResets": rebase_resets,
         "circuitBreakerTripped": tripped_after_round,
         "latestVerdict": verdict_val,
         "plan": effective_plan,

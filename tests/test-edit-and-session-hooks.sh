@@ -1122,7 +1122,7 @@ test_pre_edit_denies_protected_harness_state_files_across_worktrees() {
   git -C "$repo" worktree add "$wt_feat" -b "feat/wt-tamper" --quiet
 
   local fn out_w out_e
-  for fn in "pr-review-pass.json" "pre-pr-review.json" "track.json" "ui-pass.json" "pr-audit-pending.json"; do
+  for fn in "pr-review-pass.json" "pre-pr-review.json" "pre-pr-review.md" "pre-pr-review-round-1.md" "pre-pr-review-round-2.md" "pre-pr-diff.patch" "pre-pr-fix-diff.patch" "track.json" "ui-pass.json" "pr-audit-pending.json"; do
     out_w=$(jq -nc --arg ws "$repo" --arg path ".harness/state/feat-x/$fn" \
       '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: $path, Content: "{\"verdict\":\"PASS\"}"}}}' \
       | "$PRE_EDIT_GUARD")
@@ -1133,6 +1133,30 @@ test_pre_edit_denies_protected_harness_state_files_across_worktrees() {
       | "$PRE_EDIT_GUARD")
     assert_json_field "$out_e" ".decision" "deny" "edit_file to .harness/state/feat-x/$fn must be denied"
   done
+
+  # Case-variant paths on case-insensitive filesystems (macOS APFS/HFS+) must also be denied
+  local case_p out_case
+  for case_p in \
+    ".harness/state/feat-x/Track.json" \
+    ".harness/state/feat-x/PR-REVIEW-PASS.JSON" \
+    ".Harness/State/feat-x/pre-pr-review.json" \
+    ".HARNESS/STATE/feat-x/pre-pr-review-round-1.md" \
+    "$wt_feat/.Harness/State/feat-wt-tamper/Track.json"
+  do
+    out_case=$(jq -nc --arg ws "$repo" --arg path "$case_p" \
+      '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: $path, Content: "{\"track\":\"quick_fix\"}"}}}' \
+      | "$PRE_EDIT_GUARD")
+    assert_json_field "$out_case" ".decision" "deny" "Case-variant protected state write_file must be denied: $case_p"
+  done
+
+  local upper_repo
+  upper_repo="$(dirname "$repo")/$(basename "$repo" | tr '[:lower:]' '[:upper:]')"
+  if [ "$upper_repo" != "$repo" ] && [ -d "$upper_repo" ]; then
+    out_case=$(jq -nc --arg ws "$repo" --arg path "$upper_repo/.Harness/State/feat-x/Track.json" \
+      '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: $path, Content: "{\"track\":\"quick_fix\"}"}}}' \
+      | "$PRE_EDIT_GUARD")
+    assert_json_field "$out_case" ".decision" "deny" "Case-variant workspace root protected state write_file must be denied"
+  fi
 
   # Linked worktree protected state files must also be denied (absolute and cwd-relative)
   local out_wt_abs out_wt_cwd

@@ -1994,6 +1994,11 @@ EOF
     "cp --target-directory=.harness/state/feat-breaker-guards /tmp/pr-review-pass.json" \
     "cp /tmp/pr-review-pass.json .harness/state/feat-breaker-guards/pr-review-pass.json" \
     "echo '{}' > .harness/state/feat-breaker-guards/pr-review-pass.json" \
+    "echo tampered > .harness/state/feat-breaker-guards/pre-pr-review-round-1.md" \
+    "rm .Harness/State/feat-breaker-guards/pre-pr-review.json" \
+    "rm -rf .HAR*/STATE" \
+    "rm -rf [.]Harness/State" \
+    "echo '{}' > .Harness/State/feat-breaker-guards/Track.json" \
     "bash -c 'echo {} > .harness/state/feat-breaker-guards/track.json'"
   do
     out_cmd=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' | "$PRE_COMMAND_GUARD")

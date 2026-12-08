@@ -152,7 +152,7 @@ Add tests to `tests/test-stamp-and-common.sh` covering all Spec Section 5.1/5.2 
     4. Re-running `--kind pre-pr` on the **exact same `codeTreeSha`** (no fix commit yet) exits `1` and keeps `completedRounds == 1`.
     5. After committing a fix (`SHA_2`) and passing `--allow-file tests/new_test.py`, Round 2 materializes `.harness/state/<slug>/pre-pr-fix-diff.patch`, receives Regression-Only instructions pointing to `pre-pr-review-round-1.md` and `pre-pr-fix-diff.patch`, **unions** `allowedFiles` (`src/a.py` + `tests/new_test.py`), and when Round 2 returns `FAIL`, exits **`43`** with `status == "circuit_breaker_tripped"` and `circuitBreakerTripped == true`.
     6. Attempting Round 3 immediately exits **`43`** without invoking `HARNESS_CLAUDE_BIN`.
-    7. `--reset-rounds` resets `completedRounds == 0`; verify both (a) Round 1 `PASS` -> new commit (`SHA_3`) automatically starts a fresh Round 1 cycle (`completedRounds` resets to `0` -> `1`) instead of regression mode, and (b) non-ancestor `round1.headOid` (simulated rebase/`git commit --amend`) resets `completedRounds` to a fresh Round 1 full review.
+    7. `--reset-rounds` resets `completedRounds == 0`; verify (a) Round 1 `PASS` -> new commit (`SHA_3`) automatically starts a fresh Round 1 cycle (`completedRounds` resets to `0` -> `1`) instead of regression mode, (b) `git commit --amend` on the same `mergeBaseOid` after Round 1 `FAIL` does NOT reset `completedRounds` and advances to Round 2 Regression Mode (and re-running on identical `codeTreeSha` after Round 2 `PASS` returns cached `PASS` without tripping `exit 43`), and (c) genuine upstream rebase (`mergeBaseOid` change) resets at most once (`rebaseResets == 1`) to Round 1 Full Mode.
 
 - [ ] **Step 2: Run `tests/test-stamp-and-common.sh` to verify RED failure**
 
@@ -170,7 +170,7 @@ Expected: FAIL (`unknown subcommand: quick-fix` / `Unknown review kind 'pre-pr'`
   - If `reset_rounds` is True, reset round state before evaluation.
   - Lifecycle cycle check on existing `pre-pr-review.json`:
     - If `latestVerdict == "PASS"` and `rounds` is non-empty and `pre_sha != rounds[-1]["codeTreeSha"]`, automatically start a fresh 2-round cycle (`completedRounds = 0`, `circuitBreakerTripped = False`, `rounds = []`, keeping inherited `plan`/`allowedFiles` unioned with new args).
-    - If `completedRounds == 1` (`latestVerdict == "FAIL"`) and `rounds[0]["headOid"]` is NOT an ancestor of `HEAD` (`git merge-base --is-ancestor`), reset to Round 1 Full Mode (`completedRounds = 0`, `rounds = []`).
+    - If `completedRounds == 1` (`latestVerdict == "FAIL"`) and `mergeBaseOid` genuinely changed (`merge_base_oid != recorded_mb`) with `rebaseResets < 1`, reset once to Round 1 Full Mode (`completedRounds = 0`, `rebaseResets = 1`, `rounds = []`); `git commit --amend` on the same `mergeBaseOid` advances to Round 2 Regression Mode.
   - Check breaker: if `circuitBreakerTripped` or `completedRounds >= MAX_PRE_PR_REVIEW_ROUNDS` or `consecutiveErrors >= MAX_PRE_PR_CONSECUTIVE_ERRORS`, return `({"status": "circuit_breaker_tripped", ...}, REVIEW_CIRCUIT_BREAKER_EXIT)` immediately before invoking `claude` or `agy`.
   - Reject dirty working tree (`_has_dirty_code_working_tree(workspace)`) before burning a `pre-pr` round (`exit 1`), and if `completedRounds == 1` with `pre_sha == rounds[0]["codeTreeSha"]`, return `exit 1` instructing to commit batch fixes before Round 2.
   - Union `allowedFiles` across rounds (`sorted(set(prev_allowed) | set(clean_allowed))`) and inherit `plan` if omitted in Round 2.
