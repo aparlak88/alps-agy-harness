@@ -21,6 +21,7 @@ import fnmatch
 import glob
 import http.client
 import json
+import math
 import os
 import plistlib
 import posixpath
@@ -9002,7 +9003,17 @@ def ui_stamp_register(
 
 
 REVIEW_CLAUDE_UNAVAILABLE_EXIT = 42
+REVIEW_CIRCUIT_BREAKER_EXIT = 43
 DEFAULT_REVIEW_TIMEOUT_SEC = 300
+MAX_PRE_PR_REVIEW_ROUNDS = 2
+MAX_PRE_PR_CONSECUTIVE_ERRORS = 3
+PROTECTED_HARNESS_STATE_FILES = frozenset(
+    ("pr-review-pass.json", "pre-pr-review.json", "track.json", "ui-pass.json", "pr-audit-pending.json")
+)
+VALID_TRACK_CLASSES = frozenset(
+    ("quick_fix", "bug_investigation", "small_change", "full_project", "pr_review", "entropy_sweep")
+)
+VALID_PR_REVIEW_PROVIDERS = frozenset(("claude-cli", "agy-cli", "manual"))
 REVIEW_PROFILES: dict[str, dict[str, str]] = {
     "spec-plan": {
         "claudeModel": "opus",
@@ -9011,6 +9022,14 @@ REVIEW_PROFILES: dict[str, dict[str, str]] = {
         "agyDefaultModel": "gemini-4-carbon-high",
         "stateFile": "spec-plan-review.json",
         "reportFile": "spec-plan-review.md",
+    },
+    "pre-pr": {
+        "claudeModel": "opus",
+        "claudeEffort": "high",
+        "agyClaudeModel": "claude-opus-5-5-high",
+        "agyDefaultModel": "gemini-4-carbon-high",
+        "stateFile": "pre-pr-review.json",
+        "reportFile": "pre-pr-review.md",
     },
     "tdd": {
         "claudeModel": "sonnet",
@@ -9354,6 +9373,333 @@ def _build_external_review_prompt(workspace: Path, kind: str, targets: Optional[
     )
 
 
+def track_register(
+    workspace: Path,
+    track_class: str,
+    confidence: Optional[float] = None,
+) -> tuple[bool, str, int]:
+    """Validate and atomically write ``track.json`` bound to branch and ``recordedHeadOid``."""
+    clean_track = (track_class or "").strip()
+    if clean_track not in VALID_TRACK_CLASSES:
+        allowed = "|".join(sorted(VALID_TRACK_CLASSES))
+        return False, f"Error: track --class must be one of {allowed} (got '{track_class}')", 1
+
+    norm_conf: Optional[float] = None
+    if confidence is not None:
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not math.isfinite(confidence):
+            return False, f"Error: track --confidence must be a finite number in [0.0, 1.0] (got '{confidence}')", 1
+        norm_conf = float(confidence)
+        if norm_conf < 0.0 or norm_conf > 1.0:
+            return False, f"Error: track --confidence must be in [0.0, 1.0] (got '{confidence}')", 1
+
+    state_dir = get_state_dir(workspace)
+    payload = {
+        "track": clean_track,
+        "confidence": norm_conf,
+        "branch": get_branch_name(workspace),
+        "recordedHeadOid": get_head_oid(workspace),
+        "timestamp": utc_now_iso(),
+    }
+    with locked_state_file(state_dir, "track"):
+        atomic_write_json(state_dir, "track.json", payload)
+    return True, "", 0
+
+
+def get_branch_track(
+    workspace: Path,
+    state_dir: Optional[Path] = None,
+    target_ref: str = "HEAD",
+) -> str:
+    """Return validated ``track`` from ``track.json`` when ``recordedHeadOid`` is ``UNBORN`` or an ancestor of ``target_ref``."""
+    resolved_dir = state_dir if state_dir is not None else _existing_state_dir(workspace)
+    if resolved_dir is None:
+        return ""
+    data = read_json_file(resolved_dir / "track.json")
+    if not isinstance(data, dict):
+        return ""
+    track_val = str(data.get("track") or "").strip()
+    if track_val not in VALID_TRACK_CLASSES:
+        return ""
+    recorded_oid = str(data.get("recordedHeadOid") or "").strip()
+    if not recorded_oid:
+        return ""
+    if recorded_oid == "UNBORN":
+        return track_val
+    if not HEX_OID_RE.fullmatch(recorded_oid):
+        return ""
+    clean_ref = (target_ref or "").strip()
+    if not clean_ref or clean_ref.startswith("-"):
+        return ""
+    ver = _run_git(workspace, ["rev-parse", "--verify", "--quiet", f"{clean_ref}^{{commit}}"])
+    if ver.returncode != 0:
+        return ""
+    anc = _run_git(workspace, ["merge-base", "--is-ancestor", recorded_oid, clean_ref])
+    if anc.returncode != 0:
+        return ""
+    return track_val
+
+
+def _pre_pr_default_state(merge_base_oid: str = "", plan: str = "", allowed_files: Optional[list[str]] = None) -> dict[str, Any]:
+    """Return canonical initial/reset payload for ``pre-pr-review.json``."""
+    return {
+        "status": "ok",
+        "kind": "pre-pr",
+        "mergeBaseOid": merge_base_oid,
+        "completedRounds": 0,
+        "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+        "consecutiveErrors": 0,
+        "circuitBreakerTripped": False,
+        "latestVerdict": "",
+        "plan": plan,
+        "allowedFiles": list(allowed_files or []),
+        "rounds": [],
+        "timestamp": utc_now_iso(),
+    }
+
+
+def reset_pre_pr_rounds(workspace: Path) -> dict[str, Any]:
+    """Reset ``pre-pr-review.json`` round counters, error counters, allowedFiles, and circuit breaker state."""
+    state_dir = get_state_dir(workspace)
+    with locked_state_file(state_dir, "pre-pr-review"):
+        existing = read_json_file(state_dir / "pre-pr-review.json") or {}
+        merge_base_oid = str(existing.get("mergeBaseOid") or "").strip()
+        existing_plan = _normalize_rel_path(str(existing.get("plan") or ""))
+        payload = _pre_pr_default_state(merge_base_oid=merge_base_oid, plan=existing_plan, allowed_files=[])
+        atomic_write_json(state_dir, "pre-pr-review.json", payload)
+    return payload
+
+
+def pr_review_stamp_register(
+    workspace: Path,
+    verdict: str,
+    critical: int,
+    important: int,
+    provider: str,
+    model: str,
+    effort: str = "",
+    plan: str = "",
+    allowed_files: Optional[list[str]] = None,
+    round_num: int = 1,
+    circuit_breaker_override: bool = False,
+    override_reason: str = "",
+) -> tuple[bool, str, int]:
+    """Validate and atomically write ``pr-review-pass.json`` bound to HEAD ``codeTreeSha``."""
+    if verdict not in ("PASS", "FAIL"):
+        return False, f"Error: pr-review --verdict must be PASS or FAIL (got '{verdict}')", 1
+    if type(critical) is not int or type(important) is not int or critical < 0 or important < 0:
+        return False, "Error: pr-review --critical and --important must be non-negative integers", 1
+    if verdict == "PASS" and (critical != 0 or important != 0):
+        return (
+            False,
+            f"Error: pr-review stamp cannot record PASS when criticalCount ({critical}) or importantCount ({important}) is non-zero",
+            1,
+        )
+    if provider not in VALID_PR_REVIEW_PROVIDERS:
+        return False, f"Error: pr-review --provider must be claude-cli, agy-cli, or manual (got '{provider}')", 1
+    clean_model = (model or "").strip()
+    if not clean_model or clean_model.startswith("-"):
+        return False, "Error: pr-review requires a valid non-empty --model", 1
+    if type(round_num) is not int or round_num < 1:
+        return False, "Error: pr-review --round must be a positive integer", 1
+
+    clean_reason = (override_reason or "").strip()
+    if provider == "manual" and verdict == "PASS":
+        if not circuit_breaker_override or not clean_reason:
+            return (
+                False,
+                "Error: pr-review --provider manual --verdict PASS requires --circuit-breaker-override and non-empty --reason",
+                1,
+            )
+    elif circuit_breaker_override and not clean_reason:
+        return False, "Error: pr-review --circuit-breaker-override requires a non-empty --reason", 1
+
+    head_oid = get_head_oid(workspace)
+    code_sha = compute_code_tree_sha(workspace)
+    if verdict == "PASS" and (head_oid == "UNBORN" or code_sha == "UNBORN"):
+        return False, "Error: pr-review stamp cannot record PASS on UNBORN repository", 1
+
+    clean_plan = _normalize_rel_path(plan)
+    clean_allowed = list(dict.fromkeys(_normalize_rel_path(f) for f in (allowed_files or []) if _normalize_rel_path(f)))
+    state_dir = get_state_dir(workspace)
+    payload = {
+        "gate": "pr-review",
+        "verdict": verdict,
+        "round": round_num,
+        "criticalCount": critical,
+        "importantCount": important,
+        "provider": provider,
+        "model": clean_model,
+        "effort": (effort or "").strip(),
+        "branch": get_branch_name(workspace),
+        "headOid": "" if head_oid == "UNBORN" else head_oid,
+        "codeTreeSha": code_sha,
+        "plan": clean_plan,
+        "allowedFiles": clean_allowed,
+        "circuitBreakerOverride": bool(circuit_breaker_override),
+        "overrideReason": clean_reason,
+        "timestamp": utc_now_iso(),
+    }
+    with locked_state_file(state_dir, "pr-review-pass"):
+        atomic_write_json(state_dir, "pr-review-pass.json", payload)
+
+    if verdict == "PASS" and (state_dir / "pre-pr-review.json").is_file():
+        with locked_state_file(state_dir, "pre-pr-review"):
+            pre_data = read_json_file(state_dir / "pre-pr-review.json")
+            if isinstance(pre_data, dict):
+                pre_data["circuitBreakerTripped"] = False
+                pre_data["consecutiveErrors"] = 0
+                pre_data["timestamp"] = utc_now_iso()
+                atomic_write_json(state_dir, "pre-pr-review.json", pre_data)
+
+    return True, "", 0
+
+
+def _resolve_pre_pr_merge_base(workspace: Path) -> str:
+    """Return merge-base OID between base branch and HEAD, or empty string when unavailable."""
+    if get_head_oid(workspace) == "UNBORN":
+        return ""
+    base_ref = _resolve_base_branch(workspace)
+    if not base_ref:
+        return ""
+    mb_res = _run_git(workspace, ["merge-base", base_ref, "HEAD"])
+    cand = mb_res.stdout.strip()
+    if mb_res.returncode == 0 and HEX_OID_RE.fullmatch(cand):
+        return cand
+    return ""
+
+
+def _run_git_diff_safe(workspace: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run ``git -C workspace ...`` decoding non-UTF8 diff hunks safely with replacement."""
+    cmd = ["git", "-C", str(workspace), *args]
+    timeout_sec = max(1, int(os.environ.get("HARNESS_GIT_TIMEOUT_SEC", "15")))
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args=cmd, returncode=124, stdout="", stderr="git timed out")
+
+
+def _materialize_pre_pr_diff_patch(
+    workspace: Path,
+    diff_range: str,
+    state_dir: Path,
+    filename: str,
+) -> Path:
+    """Materialize ``git diff --name-status`` and unified ``git diff`` to a state patch file."""
+    ns_res = _run_git_diff_safe(workspace, ["-c", "core.quotePath=true", "diff", "--name-status", diff_range])
+    diff_res = _run_git_diff_safe(workspace, ["-c", "core.quotePath=true", "diff", diff_range])
+    ns_body = ns_res.stdout.strip() if ns_res.returncode == 0 else f"(git diff --name-status failed: exit {ns_res.returncode})"
+    diff_body = diff_res.stdout if diff_res.returncode == 0 else f"(git diff failed: exit {diff_res.returncode})\n"
+    if not diff_body:
+        diff_body = "(empty diff)\n"
+    content = (
+        f"# Diff Range: {diff_range}\n"
+        "# Changed Files (--name-status):\n"
+        f"{ns_body or '(none)'}\n\n"
+        "# Unified Diff:\n"
+        f"{diff_body}"
+    )
+    return _atomic_write_text(state_dir, filename, content)
+
+
+def _format_prompt_path_list(label: str, items: list[str], limit: int = 50) -> str:
+    """Format a bounded bullet list of relative paths for CLI prompts."""
+    if not items:
+        return ""
+    shown = items[:limit]
+    lines = [f"{label}:"] + [f"- {item}" for item in shown]
+    if len(items) > limit:
+        lines.append(f"- ... (+{len(items) - limit} more; see diff patch)")
+    return "\n".join(lines) + "\n"
+
+
+def _build_pre_pr_review_prompt(
+    workspace: Path,
+    round_num: int,
+    targets: Optional[list[str]] = None,
+    plan: str = "",
+    allowed_files: Optional[list[str]] = None,
+    diff_patch_path: Optional[Path] = None,
+    round1_report_path: Optional[Path] = None,
+    fix_diff_patch_path: Optional[Path] = None,
+) -> str:
+    """Build a concise (<4 KB) read-only Round 1 Full or Round 2 Regression Pre-PR review prompt."""
+    clean_targets = [_normalize_rel_path(t) for t in (targets or []) if _normalize_rel_path(t)]
+    clean_allowed = [_normalize_rel_path(f) for f in (allowed_files or []) if _normalize_rel_path(f)]
+    clean_plan = _normalize_rel_path(plan)
+
+    plan_line = f"Plan file: {clean_plan}\n" if clean_plan else ""
+    allowed_block = _format_prompt_path_list("Allowed files scope lock", clean_allowed)
+    target_block = _format_prompt_path_list("Focus targets", clean_targets)
+    patch_str = str(diff_patch_path) if diff_patch_path else "(not generated)"
+
+    verdict_footer = (
+        "Report concrete file:line findings grouped by Critical, Important, and Minor.\n"
+        "End your response with a single final line in exact JSON format:\n"
+        'VERDICT_JSON: {"verdict":"PASS"|"FAIL","criticalCount":<int>,"importantCount":<int>,"summary":"<one sentence>"}\n'
+        "(Use verdict PASS only when criticalCount == 0 and importantCount == 0.)\n"
+    )
+
+    if round_num >= 2:
+        r1_str = str(round1_report_path) if round1_report_path else "(round 1 report unavailable)"
+        fix_str = str(fix_diff_patch_path) if fix_diff_patch_path else "(fix diff unavailable)"
+        return (
+            "You are performing a read-only Unified Pre-PR Review in REGRESSION-ONLY MODE (Round 2 of 2).\n"
+            f"Workspace: {workspace}\n"
+            f"{plan_line}"
+            f"{allowed_block}"
+            f"{target_block}"
+            f"Round 1 findings report (Read this first): {r1_str}\n"
+            f"Fix diff since Round 1 (Read this first): {fix_str}\n"
+            f"Full branch diff for context (Read only if needed): {patch_str}\n\n"
+            "Use your read-only tools (Read, Grep, Glob) to inspect the Round 1 report, the fix diff, and touched files.\n"
+            "Evaluate STRICTLY under Regression-Only rules:\n"
+            "1. Closure Check: Verify whether every Critical and Important blocking finding from Round 1 is resolved.\n"
+            "2. Fix Regression Check: Verify whether the fix diff introduces any NEW Critical or Important security, correctness, scope (`allowedFiles`), or test-regression defect.\n"
+            "3. STRICTLY PROHIBITED: Do NOT invent new style preferences, speculative abstractions, or unrelated edge-case test requests on untouched code.\n\n"
+            f"{verdict_footer}"
+        )
+
+    need_tdd, branch_code_files = requires_tdd_stamp(workspace)
+    if need_tdd:
+        code_scope = _format_prompt_path_list("Changed code/script files requiring TDD coverage", branch_code_files, limit=40)
+        tdd_section = (
+            "4. TDD Behavioral Rigor: Inspect changed production files and tests for real observable behavior "
+            "(reject tautological mock-echo assertions), edge cases/fail-closed guards, mutation resistance, "
+            "and deterministic concurrency synchronization (no sleep-based timing).\n"
+            f"{code_scope}"
+        )
+    else:
+        tdd_section = (
+            "4. TDD Behavioral Rigor: N/A (docs-only or exempt diff — mark TDD N/A and do NOT fail for missing code tests).\n"
+        )
+
+    return (
+        "You are performing a read-only Unified Pre-PR Review in FULL AUDIT MODE (Round 1 of 2).\n"
+        f"Workspace: {workspace}\n"
+        f"{plan_line}"
+        f"{allowed_block}"
+        f"{target_block}"
+        f"Branch diff patch (Read this first for full hunks and deleted files): {patch_str}\n\n"
+        "Use your read-only tools (Read, Grep, Glob) to inspect the branch diff patch and changed workspace files.\n"
+        "Audit all 4 dimensions in a single pass:\n"
+        "1. Intent, Scope Lock & YAGNI / Rule of Three: Verify changes align with the plan/intent, stay within allowedFiles (if specified), and avoid speculative bloat.\n"
+        "2. Domain Canon & Clean Architecture: Check docs/canon/ alignment (if present), Clean Architecture boundaries, English `REMEDIATION:` architectural fitness rule guidance where applicable, "
+        "and end-of-doc Glossary (`## Teknik Terimler Sözlüğü` or `## Technical Glossary`) on modified Markdown docs (excluding docs/canon/glossary.md and docs/parking-lot.md). "
+        "EXPLICITLY EXCLUDE Walkthrough checks (`docs/walkthroughs/*`); Walkthroughs are generated post-freeze after this review passes.\n"
+        "3. 7-Surface Security: Check Authn/Authz/IDOR/fail-closed guards, Injection & cache-key safety, Secrets/PII/`RequestUri` leakage, "
+        "Serialization boundaries, Firebase/Firestore rules (if present), Mobile Keychain/Keystore & ATS (if present), and CI/CD SHA pinning & permissions.\n"
+        f"{tdd_section}\n"
+        f"{verdict_footer}"
+    )
+
+
 def _extract_verdict_json(output_text: str) -> Optional[dict[str, Any]]:
     """Extract ``VERDICT_JSON: {...}`` strictly from the final non-empty output line."""
     non_empty = [line.strip() for line in (output_text or "").splitlines() if line.strip()]
@@ -9368,13 +9714,18 @@ def _extract_verdict_json(output_text: str) -> Optional[dict[str, Any]]:
         return None
     if not isinstance(parsed, dict) or parsed.get("verdict") not in ("PASS", "FAIL"):
         return None
-    crit = parsed.get("criticalGaps")
-    imp = parsed.get("importantGaps")
+    crit = parsed["criticalCount"] if "criticalCount" in parsed else parsed.get("criticalGaps")
+    imp = parsed["importantCount"] if "importantCount" in parsed else parsed.get("importantGaps")
     if type(crit) is not int or crit < 0 or type(imp) is not int or imp < 0:
         return None
     if parsed.get("verdict") == "PASS" and (crit != 0 or imp != 0):
         return None
-    return parsed
+    normalized = dict(parsed)
+    normalized["criticalCount"] = crit
+    normalized["importantCount"] = imp
+    normalized["criticalGaps"] = crit
+    normalized["importantGaps"] = imp
+    return normalized
 
 
 def _has_dirty_code_working_tree(workspace: Path) -> bool:
@@ -9422,52 +9773,31 @@ def _resolve_cli_binary(env_var: str, default_name: str) -> str:
     return shutil.which(default_name) or ""
 
 
-def run_external_review(
+def _invoke_external_review_cli(
     workspace: Path,
     kind: str,
-    provider: str = "claude",
-    model: str = "",
-    effort: str = "",
-    targets: Optional[list[str]] = None,
-    auto_stamp: bool = False,
-) -> tuple[dict[str, Any], int]:
-    """Run read-only Spec/Plan or TDD coverage review via ``claude -p`` (primary) or ``agy -p`` (explicit fallback).
-
-    Never silently falls back from ``claude`` to ``agy``; returns exit code 42
-    with structured failure reason and Antigravity fallback options so the
-    orchestrator can ask the user with a 30-second scheduled timeout.
-    """
-    if kind not in REVIEW_PROFILES:
-        return {"status": "error", "reason": f"Unknown review kind '{kind}' (expected spec-plan|tdd)"}, 1
-    if provider not in ("claude", "agy"):
-        return {"status": "error", "reason": f"Unknown review provider '{provider}' (expected claude|agy)"}, 1
-
-    profile = REVIEW_PROFILES[kind]
-    raw_timeout = os.environ.get("HARNESS_REVIEW_TIMEOUT_SEC", str(DEFAULT_REVIEW_TIMEOUT_SEC)).strip()
-    try:
-        timeout_sec = max(1, int(raw_timeout))
-    except ValueError:
-        timeout_sec = DEFAULT_REVIEW_TIMEOUT_SEC
-
-    pre_sha = compute_code_tree_sha(workspace)
-    prompt_text = _build_external_review_prompt(workspace, kind, targets=targets)
-
+    provider: str,
+    use_model: str,
+    use_effort: str,
+    prompt_text: str,
+    profile: dict[str, str],
+    timeout_sec: int,
+) -> tuple[bool, str, str, Optional[dict[str, Any]], int]:
+    """Execute ``claude -p`` or ``agy -p`` in read-only mode; return ``(ok, provider_label, report_text, err_payload, rc)``."""
     fallback_choices = {
         "agyClaudeModel": profile["agyClaudeModel"],
         "agyDefaultModel": profile["agyDefaultModel"],
         "timeoutSeconds": 30,
     }
-
     clean_env = {k: v for k, v in os.environ.items() if k not in REVIEW_SCRUB_ENV_KEYS}
 
     if provider == "claude":
-        use_model = (model or profile["claudeModel"]).strip()
-        use_effort = (effort or profile["claudeEffort"]).strip()
-        if not use_model or use_model.startswith("-") or not use_effort or use_effort.startswith("-"):
-            return {"status": "error", "reason": "Invalid --model or --effort argument (must not start with '-')"}, 1
         claude_bin = _resolve_cli_binary("HARNESS_CLAUDE_BIN", "claude")
         if not claude_bin:
             return (
+                False,
+                "claude-cli",
+                "",
                 {
                     "status": "claude_unavailable",
                     "kind": kind,
@@ -9506,6 +9836,9 @@ def run_external_review(
             )
         except subprocess.TimeoutExpired:
             return (
+                False,
+                "claude-cli",
+                "",
                 {
                     "status": "claude_unavailable",
                     "kind": kind,
@@ -9519,6 +9852,9 @@ def run_external_review(
             )
         except OSError as exc:
             return (
+                False,
+                "claude-cli",
+                "",
                 {
                     "status": "claude_unavailable",
                     "kind": kind,
@@ -9533,6 +9869,9 @@ def run_external_review(
 
         if res.returncode != 0 or not (res.stdout or "").strip():
             return (
+                False,
+                "claude-cli",
+                "",
                 {
                     "status": "claude_unavailable",
                     "kind": kind,
@@ -9545,84 +9884,608 @@ def run_external_review(
                 },
                 REVIEW_CLAUDE_UNAVAILABLE_EXIT,
             )
-        provider_label = "claude-cli"
-        report_text = res.stdout.strip()
+        return True, "claude-cli", res.stdout.strip(), None, 0
+
+    agy_bin = _resolve_cli_binary("HARNESS_AGY_BIN", "agy")
+    if not agy_bin:
+        return (
+            False,
+            "agy-cli",
+            "",
+            {
+                "status": "agy_error",
+                "kind": kind,
+                "provider": "agy",
+                "model": use_model,
+                "reason": "agy CLI binary not found in PATH.",
+            },
+            1,
+        )
+    cmd = [
+        agy_bin,
+        "--model",
+        use_model,
+        "--mode",
+        "plan",
+        "--disable-slash-commands",
+        "--output-format",
+        "text",
+    ]
+    if use_effort:
+        cmd.extend(["--effort", use_effort])
+    cmd.append(f"--print={prompt_text}")
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=str(workspace),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        return (
+            False,
+            "agy-cli",
+            "",
+            {
+                "status": "agy_error",
+                "kind": kind,
+                "provider": "agy",
+                "model": use_model,
+                "reason": f"agy -p timed out after {timeout_sec}s.",
+            },
+            1,
+        )
+    except OSError as exc:
+        return (
+            False,
+            "agy-cli",
+            "",
+            {
+                "status": "agy_error",
+                "kind": kind,
+                "provider": "agy",
+                "model": use_model,
+                "reason": f"Failed to execute agy CLI: {exc}",
+            },
+            1,
+        )
+
+    if res.returncode != 0 or not (res.stdout or "").strip():
+        return (
+            False,
+            "agy-cli",
+            "",
+            {
+                "status": "agy_error",
+                "kind": kind,
+                "provider": "agy",
+                "model": use_model,
+                "exitCode": res.returncode,
+                "reason": _summarize_cli_failure(res.returncode, res.stderr, res.stdout),
+            },
+            1,
+        )
+    return True, "agy-cli", res.stdout.strip(), None, 0
+
+
+def _record_pre_pr_consecutive_error(
+    state_dir: Path,
+    profile: dict[str, str],
+    base_state: dict[str, Any],
+    err_payload: dict[str, Any],
+    default_rc: int,
+) -> tuple[dict[str, Any], int]:
+    """Increment ``consecutiveErrors`` without burning a round; trip ``exit 43`` once ``>= MAX_PRE_PR_CONSECUTIVE_ERRORS``."""
+    with locked_state_file(state_dir, "pre-pr-review"):
+        cur = read_json_file(state_dir / profile["stateFile"]) or dict(base_state)
+        completed_rounds = cur.get("completedRounds") if type(cur.get("completedRounds")) is int and cur.get("completedRounds") >= 0 else 0
+        prev_errors = cur.get("consecutiveErrors") if type(cur.get("consecutiveErrors")) is int and cur.get("consecutiveErrors") >= 0 else 0
+        new_errors = prev_errors + 1
+        tripped = new_errors >= MAX_PRE_PR_CONSECUTIVE_ERRORS
+        underlying_status = str(err_payload.get("status") or "error")
+        cur_state = {
+            "status": "circuit_breaker_tripped" if tripped else underlying_status,
+            "kind": "pre-pr",
+            "mergeBaseOid": str(base_state.get("mergeBaseOid") or cur.get("mergeBaseOid") or ""),
+            "completedRounds": completed_rounds,
+            "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+            "consecutiveErrors": new_errors,
+            "circuitBreakerTripped": tripped,
+            "latestVerdict": str(base_state.get("latestVerdict") if "latestVerdict" in base_state else cur.get("latestVerdict") or ""),
+            "plan": str(base_state.get("plan") or ""),
+            "allowedFiles": list(base_state.get("allowedFiles") or []),
+            "rounds": list(base_state.get("rounds") or []),
+            "timestamp": utc_now_iso(),
+        }
+        atomic_write_json(state_dir, profile["stateFile"], cur_state)
+
+    out_payload = dict(err_payload)
+    out_payload["completedRounds"] = completed_rounds
+    out_payload["maxRounds"] = MAX_PRE_PR_REVIEW_ROUNDS
+    out_payload["consecutiveErrors"] = new_errors
+    out_payload["circuitBreakerTripped"] = tripped
+    out_payload["plan"] = cur_state["plan"]
+    out_payload["allowedFiles"] = cur_state["allowedFiles"]
+    if tripped:
+        out_payload["lastErrorStatus"] = underlying_status
+        out_payload["status"] = "circuit_breaker_tripped"
+        out_payload["reason"] = (
+            f"Pre-PR review circuit breaker tripped after {new_errors} consecutive errors "
+            f"(last error: {err_payload.get('reason', underlying_status)})."
+        )
+        return out_payload, REVIEW_CIRCUIT_BREAKER_EXIT
+    return out_payload, default_rc
+
+
+def _run_pre_pr_external_review(
+    workspace: Path,
+    provider: str,
+    use_model: str,
+    use_effort: str,
+    targets: Optional[list[str]],
+    auto_stamp: bool,
+    plan: str,
+    allowed_files: Optional[list[str]],
+    reset_rounds: bool,
+    timeout_sec: int,
+) -> tuple[dict[str, Any], int]:
+    """Execute the unified 2-round Pre-PR review state machine with circuit breaker and diff materialization."""
+    profile = REVIEW_PROFILES["pre-pr"]
+    if reset_rounds:
+        reset_pre_pr_rounds(workspace)
+
+    clean_plan = _normalize_rel_path(plan)
+    clean_allowed = [_normalize_rel_path(f) for f in (allowed_files or []) if _normalize_rel_path(f)]
+
+    state_dir = get_state_dir(workspace)
+    head_oid = get_head_oid(workspace)
+    pre_sha = compute_code_tree_sha(workspace)
+    merge_base_oid = _resolve_pre_pr_merge_base(workspace)
+
+    with locked_state_file(state_dir, "pre-pr-review"):
+        raw_state = read_json_file(state_dir / profile["stateFile"])
+        if not isinstance(raw_state, dict):
+            raw_state = _pre_pr_default_state(merge_base_oid=merge_base_oid)
+
+        completed_rounds = (
+            raw_state.get("completedRounds")
+            if type(raw_state.get("completedRounds")) is int and raw_state.get("completedRounds") >= 0
+            else 0
+        )
+        consecutive_errors = (
+            raw_state.get("consecutiveErrors")
+            if type(raw_state.get("consecutiveErrors")) is int and raw_state.get("consecutiveErrors") >= 0
+            else 0
+        )
+        breaker_tripped = raw_state.get("circuitBreakerTripped") is True
+        latest_verdict = str(raw_state.get("latestVerdict") or "")
+        rounds: list[dict[str, Any]] = [r for r in (raw_state.get("rounds") or []) if isinstance(r, dict)]
+        prev_plan = _normalize_rel_path(str(raw_state.get("plan") or ""))
+        prev_allowed = [
+            _normalize_rel_path(str(x))
+            for x in (raw_state.get("allowedFiles") or [])
+            if isinstance(x, str) and _normalize_rel_path(x)
+        ]
+
+        effective_plan = clean_plan or prev_plan
+        effective_allowed = sorted(set(prev_allowed) | set(clean_allowed))
+
+        lifecycle_reset = False
+        # 1. Post-PASS new commit automatically opens a fresh 2-round cycle.
+        if latest_verdict == "PASS" and rounds and pre_sha != str(rounds[-1].get("codeTreeSha") or ""):
+            completed_rounds = 0
+            consecutive_errors = 0
+            breaker_tripped = False
+            latest_verdict = ""
+            rounds = []
+            lifecycle_reset = True
+        # 2. Non-ancestor Round 1 head (rebase / commit --amend) resets to Round 1 Full Mode.
+        elif completed_rounds == 1 and latest_verdict == "FAIL":
+            r1_head = str(rounds[0].get("headOid") or "").strip() if rounds else ""
+            is_ancestor = (
+                bool(r1_head)
+                and bool(HEX_OID_RE.fullmatch(r1_head))
+                and head_oid != "UNBORN"
+                and _run_git(workspace, ["merge-base", "--is-ancestor", r1_head, "HEAD"]).returncode == 0
+            )
+            if not is_ancestor:
+                completed_rounds = 0
+                consecutive_errors = 0
+                breaker_tripped = False
+                latest_verdict = ""
+                rounds = []
+                lifecycle_reset = True
+
+        # 3. Circuit breaker check (existing trip, max rounds, or consecutive errors cap).
+        if (
+            breaker_tripped
+            or completed_rounds >= MAX_PRE_PR_REVIEW_ROUNDS
+            or consecutive_errors >= MAX_PRE_PR_CONSECUTIVE_ERRORS
+        ):
+            tripped_state = {
+                "status": "circuit_breaker_tripped",
+                "kind": "pre-pr",
+                "mergeBaseOid": merge_base_oid or str(raw_state.get("mergeBaseOid") or ""),
+                "completedRounds": completed_rounds,
+                "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+                "consecutiveErrors": consecutive_errors,
+                "circuitBreakerTripped": True,
+                "latestVerdict": latest_verdict,
+                "plan": effective_plan,
+                "allowedFiles": effective_allowed,
+                "rounds": rounds,
+                "timestamp": utc_now_iso(),
+            }
+            atomic_write_json(state_dir, profile["stateFile"], tripped_state)
+            return (
+                {
+                    "status": "circuit_breaker_tripped",
+                    "kind": "pre-pr",
+                    "completedRounds": completed_rounds,
+                    "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+                    "consecutiveErrors": consecutive_errors,
+                    "circuitBreakerTripped": True,
+                    "latestVerdict": latest_verdict,
+                    "plan": effective_plan,
+                    "allowedFiles": effective_allowed,
+                    "stamped": False,
+                    "reason": (
+                        f"Pre-PR review circuit breaker tripped (completedRounds={completed_rounds}/{MAX_PRE_PR_REVIEW_ROUNDS}, "
+                        f"consecutiveErrors={consecutive_errors}/{MAX_PRE_PR_CONSECUTIVE_ERRORS}). "
+                        "Present remaining findings to the user instead of retrying automated loops."
+                    ),
+                },
+                REVIEW_CIRCUIT_BREAKER_EXIT,
+            )
+
+        base_state = {
+            "status": "ok",
+            "kind": "pre-pr",
+            "mergeBaseOid": merge_base_oid or str(raw_state.get("mergeBaseOid") or ""),
+            "completedRounds": completed_rounds,
+            "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+            "consecutiveErrors": consecutive_errors,
+            "circuitBreakerTripped": False,
+            "latestVerdict": latest_verdict,
+            "plan": effective_plan,
+            "allowedFiles": effective_allowed,
+            "rounds": rounds,
+            "timestamp": utc_now_iso(),
+        }
+        if lifecycle_reset or not (state_dir / profile["stateFile"]).is_file():
+            atomic_write_json(state_dir, profile["stateFile"], base_state)
+
+    # 4. Pre-flight guards: UNBORN, dirty working tree, unchanged SHA after Round 1.
+    if head_oid == "UNBORN" or pre_sha == "UNBORN":
+        return (
+            {
+                "status": "error",
+                "kind": "pre-pr",
+                "completedRounds": completed_rounds,
+                "consecutiveErrors": consecutive_errors,
+                "circuitBreakerTripped": False,
+                "stamped": False,
+                "reason": "Repository HEAD is UNBORN; commit changes before running pre-pr review.",
+            },
+            1,
+        )
+
+    if _has_dirty_code_working_tree(workspace):
+        return (
+            {
+                "status": "error",
+                "kind": "pre-pr",
+                "dirtyWorkingTree": True,
+                "completedRounds": completed_rounds,
+                "consecutiveErrors": consecutive_errors,
+                "circuitBreakerTripped": False,
+                "stamped": False,
+                "reason": "Working tree has uncommitted code/test changes; commit or stash changes before running pre-pr review.",
+            },
+            1,
+        )
+
+    if completed_rounds == 1 and rounds and pre_sha == str(rounds[0].get("codeTreeSha") or ""):
+        return (
+            {
+                "status": "error",
+                "kind": "pre-pr",
+                "codeTreeSha": pre_sha,
+                "completedRounds": completed_rounds,
+                "consecutiveErrors": consecutive_errors,
+                "circuitBreakerTripped": False,
+                "stamped": False,
+                "reason": (
+                    f"codeTreeSha ({pre_sha}) is unchanged since Round 1 ({rounds[0].get('verdict', 'FAIL')}); "
+                    "commit batch fixes before invoking Round 2."
+                ),
+            },
+            1,
+        )
+
+    next_round = completed_rounds + 1
+    mode = "full" if next_round == 1 else "regression"
+
+    # 5. Materialize diff patches before invoking read-only CLI reviewers.
+    full_diff_range = f"{merge_base_oid}..HEAD" if merge_base_oid else "4b825dc642cb6eb9a060e54bf8d69288fbee4904..HEAD"
+    with locked_state_file(state_dir, "pre-pr-review"):
+        diff_patch_path = _materialize_pre_pr_diff_patch(workspace, full_diff_range, state_dir, "pre-pr-diff.patch")
+        round1_report_path: Optional[Path] = None
+        fix_diff_patch_path: Optional[Path] = None
+        if next_round == 2:
+            r1_head = str(rounds[0].get("headOid") or "")
+            fix_diff_patch_path = _materialize_pre_pr_diff_patch(
+                workspace, f"{r1_head}..HEAD", state_dir, "pre-pr-fix-diff.patch"
+            )
+            round1_report_path = Path(str(rounds[0].get("reportPath") or (state_dir / "pre-pr-review-round-1.md")))
+
+    prompt_text = _build_pre_pr_review_prompt(
+        workspace=workspace,
+        round_num=next_round,
+        targets=targets,
+        plan=effective_plan,
+        allowed_files=effective_allowed,
+        diff_patch_path=diff_patch_path,
+        round1_report_path=round1_report_path,
+        fix_diff_patch_path=fix_diff_patch_path,
+    )
+
+    ok_cli, provider_label, report_text, err_payload, cli_rc = _invoke_external_review_cli(
+        workspace=workspace,
+        kind="pre-pr",
+        provider=provider,
+        use_model=use_model,
+        use_effort=use_effort,
+        prompt_text=prompt_text,
+        profile=profile,
+        timeout_sec=timeout_sec,
+    )
+    if not ok_cli:
+        assert err_payload is not None
+        return _record_pre_pr_consecutive_error(state_dir, profile, base_state, err_payload, cli_rc)
+
+    round_report_name = f"pre-pr-review-round-{next_round}.md"
+    with locked_state_file(state_dir, "pre-pr-review"):
+        round_report_path = _atomic_write_text(state_dir, round_report_name, report_text)
+        _atomic_write_text(state_dir, profile["reportFile"], report_text)
+
+    post_sha = compute_code_tree_sha(workspace)
+    stale_during_review = pre_sha != post_sha
+    dirty_working_tree = _has_dirty_code_working_tree(workspace)
+    parsed_verdict = _extract_verdict_json(report_text)
+
+    if parsed_verdict is None:
+        invalid_payload = {
+            "status": "invalid_verdict_output",
+            "kind": "pre-pr",
+            "mode": mode,
+            "round": next_round,
+            "provider": provider_label,
+            "model": use_model,
+            "effort": use_effort,
+            "codeTreeSha": pre_sha,
+            "verdict": "UNKNOWN",
+            "criticalCount": -1,
+            "importantCount": -1,
+            "criticalGaps": -1,
+            "importantGaps": -1,
+            "summary": "",
+            "reportPath": str(round_report_path),
+            "diffPatchPath": str(diff_patch_path),
+            "stamped": False,
+            "staleDuringReview": stale_during_review,
+            "dirtyWorkingTree": dirty_working_tree,
+            "reason": "Reviewer output omitted or contained malformed final VERDICT_JSON line.",
+            "timestamp": utc_now_iso(),
+        }
+        return _record_pre_pr_consecutive_error(state_dir, profile, base_state, invalid_payload, 1)
+
+    if stale_during_review or dirty_working_tree:
+        return (
+            {
+                "status": "error",
+                "kind": "pre-pr",
+                "mode": mode,
+                "round": next_round,
+                "completedRounds": completed_rounds,
+                "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+                "consecutiveErrors": consecutive_errors,
+                "circuitBreakerTripped": False,
+                "provider": provider_label,
+                "model": use_model,
+                "effort": use_effort,
+                "codeTreeSha": pre_sha,
+                "verdict": str(parsed_verdict["verdict"]),
+                "criticalCount": int(parsed_verdict["criticalCount"]),
+                "importantCount": int(parsed_verdict["importantCount"]),
+                "criticalGaps": int(parsed_verdict["criticalCount"]),
+                "importantGaps": int(parsed_verdict["importantCount"]),
+                "summary": str(parsed_verdict.get("summary") or ""),
+                "reportPath": str(round_report_path),
+                "diffPatchPath": str(diff_patch_path),
+                "stamped": False,
+                "staleDuringReview": stale_during_review,
+                "dirtyWorkingTree": dirty_working_tree,
+                "reason": "Repository changed or became dirty during review; round not recorded.",
+                "timestamp": utc_now_iso(),
+            },
+            1,
+        )
+
+    verdict_val = str(parsed_verdict["verdict"])
+    crit_count = int(parsed_verdict["criticalCount"])
+    imp_count = int(parsed_verdict["importantCount"])
+    summary_val = str(parsed_verdict.get("summary") or "")
+
+    round_entry = {
+        "round": next_round,
+        "mode": mode,
+        "headOid": head_oid,
+        "codeTreeSha": pre_sha,
+        "provider": provider_label,
+        "model": use_model,
+        "effort": use_effort,
+        "verdict": verdict_val,
+        "criticalCount": crit_count,
+        "importantCount": imp_count,
+        "summary": summary_val,
+        "reportPath": str(round_report_path),
+        "timestamp": utc_now_iso(),
+    }
+    updated_rounds = [*rounds, round_entry]
+    tripped_after_round = next_round >= MAX_PRE_PR_REVIEW_ROUNDS and verdict_val == "FAIL"
+    top_status = "circuit_breaker_tripped" if tripped_after_round else "ok"
+    exit_code = REVIEW_CIRCUIT_BREAKER_EXIT if tripped_after_round else 0
+
+    branch_all_diff = _collect_branch_diff_files(workspace, include_deleted=True)
+    norm_targets = {_normalize_rel_path(t) for t in (targets or []) if _normalize_rel_path(t)}
+    covers_branch = (not norm_targets) or all(cf in norm_targets for cf in branch_all_diff)
+    stamped = False
+    if auto_stamp and covers_branch and verdict_val == "PASS" and crit_count == 0 and imp_count == 0:
+        ok_stamp, _, _ = pr_review_stamp_register(
+            workspace,
+            verdict="PASS",
+            critical=0,
+            important=0,
+            provider=provider_label,
+            model=use_model,
+            effort=use_effort,
+            plan=effective_plan,
+            allowed_files=effective_allowed,
+            round_num=next_round,
+        )
+        stamped = ok_stamp
+
+    state_payload = {
+        "status": top_status,
+        "kind": "pre-pr",
+        "mergeBaseOid": merge_base_oid or str(base_state.get("mergeBaseOid") or ""),
+        "completedRounds": next_round,
+        "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+        "consecutiveErrors": 0,
+        "circuitBreakerTripped": tripped_after_round,
+        "latestVerdict": verdict_val,
+        "plan": effective_plan,
+        "allowedFiles": effective_allowed,
+        "rounds": updated_rounds,
+        "timestamp": utc_now_iso(),
+    }
+    with locked_state_file(state_dir, "pre-pr-review"):
+        atomic_write_json(state_dir, profile["stateFile"], state_payload)
+
+    meta: dict[str, Any] = {
+        "status": top_status,
+        "kind": "pre-pr",
+        "mode": mode,
+        "round": next_round,
+        "completedRounds": next_round,
+        "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+        "consecutiveErrors": 0,
+        "circuitBreakerTripped": tripped_after_round,
+        "provider": provider_label,
+        "model": use_model,
+        "effort": use_effort,
+        "headOid": head_oid,
+        "codeTreeSha": pre_sha,
+        "mergeBaseOid": state_payload["mergeBaseOid"],
+        "verdict": verdict_val,
+        "criticalCount": crit_count,
+        "importantCount": imp_count,
+        "criticalGaps": crit_count,
+        "importantGaps": imp_count,
+        "summary": summary_val,
+        "plan": effective_plan,
+        "allowedFiles": effective_allowed,
+        "diffPatchPath": str(diff_patch_path),
+        "reportPath": str(round_report_path),
+        "stamped": stamped,
+        "staleDuringReview": False,
+        "dirtyWorkingTree": False,
+        "timestamp": state_payload["timestamp"],
+    }
+    if fix_diff_patch_path is not None:
+        meta["fixDiffPatchPath"] = str(fix_diff_patch_path)
+    if tripped_after_round:
+        meta["reason"] = (
+            f"Pre-PR Round 2 returned FAIL (criticalCount={crit_count}, importantCount={imp_count}); "
+            "circuit breaker tripped. Present remaining findings to the user."
+        )
+    return meta, exit_code
+
+
+def run_external_review(
+    workspace: Path,
+    kind: str,
+    provider: str = "claude",
+    model: str = "",
+    effort: str = "",
+    targets: Optional[list[str]] = None,
+    auto_stamp: bool = False,
+    plan: str = "",
+    allowed_files: Optional[list[str]] = None,
+    reset_rounds: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Run read-only Spec/Plan, unified Pre-PR, or TDD review via ``claude -p`` (primary) or ``agy -p`` (fallback).
+
+    Never silently falls back from ``claude`` to ``agy``; returns exit code 42
+    with structured failure reason and Antigravity fallback options so the
+    orchestrator can ask the user with a 30-second scheduled timeout.
+    """
+    if kind not in REVIEW_PROFILES:
+        return {"status": "error", "reason": f"Unknown review kind '{kind}' (expected spec-plan|pre-pr|tdd)"}, 1
+    if provider not in ("claude", "agy"):
+        return {"status": "error", "reason": f"Unknown review provider '{provider}' (expected claude|agy)"}, 1
+
+    profile = REVIEW_PROFILES[kind]
+    raw_timeout = os.environ.get("HARNESS_REVIEW_TIMEOUT_SEC", str(DEFAULT_REVIEW_TIMEOUT_SEC)).strip()
+    try:
+        timeout_sec = max(1, int(raw_timeout))
+    except ValueError:
+        timeout_sec = DEFAULT_REVIEW_TIMEOUT_SEC
+
+    if provider == "claude":
+        use_model = (model or profile["claudeModel"]).strip()
+        use_effort = (effort or profile["claudeEffort"]).strip()
+        if not use_model or use_model.startswith("-") or not use_effort or use_effort.startswith("-"):
+            return {"status": "error", "reason": "Invalid --model or --effort argument (must not start with '-')"}, 1
     else:
         use_model = (model or profile["agyDefaultModel"]).strip()
         use_effort = (effort or "").strip()
         if not use_model or use_model.startswith("-") or use_effort.startswith("-"):
             return {"status": "error", "reason": "Invalid --model or --effort argument (must not start with '-')"}, 1
-        agy_bin = _resolve_cli_binary("HARNESS_AGY_BIN", "agy")
-        if not agy_bin:
-            return (
-                {
-                    "status": "agy_error",
-                    "kind": kind,
-                    "provider": "agy",
-                    "model": use_model,
-                    "reason": "agy CLI binary not found in PATH.",
-                },
-                1,
-            )
-        cmd = [
-            agy_bin,
-            "--model",
-            use_model,
-            "--mode",
-            "plan",
-            "--disable-slash-commands",
-            "--output-format",
-            "text",
-        ]
-        if use_effort:
-            cmd.extend(["--effort", use_effort])
-        cmd.append(f"--print={prompt_text}")
-        try:
-            res = subprocess.run(
-                cmd,
-                cwd=str(workspace),
-                env=clean_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-            )
-        except subprocess.TimeoutExpired:
-            return (
-                {
-                    "status": "agy_error",
-                    "kind": kind,
-                    "provider": "agy",
-                    "model": use_model,
-                    "reason": f"agy -p timed out after {timeout_sec}s.",
-                },
-                1,
-            )
-        except OSError as exc:
-            return (
-                {
-                    "status": "agy_error",
-                    "kind": kind,
-                    "provider": "agy",
-                    "model": use_model,
-                    "reason": f"Failed to execute agy CLI: {exc}",
-                },
-                1,
-            )
 
-        if res.returncode != 0 or not (res.stdout or "").strip():
-            return (
-                {
-                    "status": "agy_error",
-                    "kind": kind,
-                    "provider": "agy",
-                    "model": use_model,
-                    "exitCode": res.returncode,
-                    "reason": _summarize_cli_failure(res.returncode, res.stderr, res.stdout),
-                },
-                1,
-            )
-        provider_label = "agy-cli"
-        report_text = res.stdout.strip()
+    if kind == "pre-pr":
+        return _run_pre_pr_external_review(
+            workspace=workspace,
+            provider=provider,
+            use_model=use_model,
+            use_effort=use_effort,
+            targets=targets,
+            auto_stamp=auto_stamp,
+            plan=plan,
+            allowed_files=allowed_files,
+            reset_rounds=reset_rounds,
+            timeout_sec=timeout_sec,
+        )
+
+    pre_sha = compute_code_tree_sha(workspace)
+    prompt_text = _build_external_review_prompt(workspace, kind, targets=targets)
+
+    ok_cli, provider_label, report_text, err_payload, cli_rc = _invoke_external_review_cli(
+        workspace=workspace,
+        kind=kind,
+        provider=provider,
+        use_model=use_model,
+        use_effort=use_effort,
+        prompt_text=prompt_text,
+        profile=profile,
+        timeout_sec=timeout_sec,
+    )
+    if not ok_cli:
+        assert err_payload is not None
+        return err_payload, cli_rc
 
     state_dir = get_state_dir(workspace)
     with locked_state_file(state_dir, f"{kind}-review"):
@@ -11116,7 +11979,32 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_rev.add_argument("--model", default="")
     p_rev.add_argument("--effort", default="")
     p_rev.add_argument("--target", action="append", default=[])
+    p_rev.add_argument("--plan", default="")
+    p_rev.add_argument("--allow-file", action="append", default=[], dest="allow_files")
+    p_rev.add_argument("--reset-rounds", action="store_true")
     p_rev.add_argument("--auto-stamp", action="store_true")
+
+    p_track = sub.add_parser("track-register")
+    p_track.add_argument("--workspace", default=".")
+    p_track.add_argument("--class", required=True, dest="track_class")
+    p_track.add_argument("--confidence", default=None)
+
+    p_pr_rev = sub.add_parser("pr-review-stamp")
+    p_pr_rev.add_argument("--workspace", default=".")
+    p_pr_rev.add_argument("--verdict", required=True)
+    p_pr_rev.add_argument("--critical", type=int, required=True)
+    p_pr_rev.add_argument("--important", type=int, required=True)
+    p_pr_rev.add_argument("--provider", required=True)
+    p_pr_rev.add_argument("--model", required=True)
+    p_pr_rev.add_argument("--effort", default="")
+    p_pr_rev.add_argument("--plan", default="")
+    p_pr_rev.add_argument("--allow-file", action="append", default=[], dest="allow_files")
+    p_pr_rev.add_argument("--round", type=int, default=1, dest="round_num")
+    p_pr_rev.add_argument("--circuit-breaker-override", action="store_true")
+    p_pr_rev.add_argument("--reason", default="", dest="override_reason")
+
+    p_pr_reset = sub.add_parser("pr-review-reset")
+    p_pr_reset.add_argument("--workspace", default=".")
 
     p_vpr = sub.add_parser("verify-pr-stamps")
     p_vpr.add_argument("--workspace", default=".")
@@ -11256,9 +12144,58 @@ def main(argv: Optional[list[str]] = None) -> int:
             effort=args.effort,
             targets=args.target or None,
             auto_stamp=args.auto_stamp,
+            plan=args.plan,
+            allowed_files=args.allow_files or None,
+            reset_rounds=args.reset_rounds,
         )
         print(json.dumps(res, ensure_ascii=False))
         return rc
+
+    if args.subcommand == "track-register":
+        conf_val: Optional[float] = None
+        if args.confidence is not None and str(args.confidence).strip() != "":
+            try:
+                conf_val = float(str(args.confidence).strip())
+            except ValueError:
+                print(
+                    f"Error: track --confidence must be a finite number in [0.0, 1.0] (got '{args.confidence}')",
+                    file=sys.stderr,
+                )
+                return 1
+        ok, err, rc = track_register(
+            Path(args.workspace),
+            track_class=args.track_class,
+            confidence=conf_val,
+        )
+        if not ok:
+            print(err, file=sys.stderr)
+            return rc
+        return 0
+
+    if args.subcommand == "pr-review-stamp":
+        ok, err, rc = pr_review_stamp_register(
+            Path(args.workspace),
+            verdict=args.verdict,
+            critical=args.critical,
+            important=args.important,
+            provider=args.provider,
+            model=args.model,
+            effort=args.effort,
+            plan=args.plan,
+            allowed_files=args.allow_files or None,
+            round_num=args.round_num,
+            circuit_breaker_override=args.circuit_breaker_override,
+            override_reason=args.override_reason,
+        )
+        if not ok:
+            print(err, file=sys.stderr)
+            return rc
+        return 0
+
+    if args.subcommand == "pr-review-reset":
+        reset_res = reset_pre_pr_rounds(Path(args.workspace))
+        print(json.dumps(reset_res, ensure_ascii=False))
+        return 0
 
     if args.subcommand == "verify-pr-stamps":
         ok, err = verify_pr_stamps(Path(args.workspace))

@@ -1955,4 +1955,507 @@ EOF
   assert_json_field "$("$STAMP_GATE" security-scope --workspace "$orphan_repo")" ".reason" "merge_base_unavailable"
 }
 
+test_track_and_quick_fix_stamp_registration() {
+  [ -x "$COMMON_SH" ] || { echo "common.sh missing or not executable" >&2; return 1; }
+  [ -x "$STAMP_GATE" ] || { echo "stamp-gate.sh missing or not executable" >&2; return 1; }
+  # shellcheck source=/dev/null
+  source "$COMMON_SH"
+
+  local unborn_repo
+  unborn_repo=$(make_temp_repo)
+  git -C "$unborn_repo" checkout -b "feat/unborn-qf" --quiet 2>/dev/null || git -C "$unborn_repo" symbolic-ref HEAD refs/heads/feat/unborn-qf
+  "$STAMP_GATE" quick-fix --confidence 0.91 --workspace "$unborn_repo"
+  local unborn_state
+  unborn_state=$(harness_state_dir "$unborn_repo")
+  assert_json_field "$unborn_state/track.json" ".track" "quick_fix"
+  assert_json_field "$unborn_state/track.json" ".recordedHeadOid" "UNBORN"
+  local unborn_track
+  unborn_track=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.get_branch_track(Path(sys.argv[2])))' "$REPO_ROOT/scripts/lib" "$unborn_repo")
+  assert_eq "quick_fix" "$unborn_track" "UNBORN recordedHeadOid must resolve valid track"
+
+  local repo
+  repo=$(make_temp_repo)
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" checkout -b "feat/track-test" --quiet
+
+  echo "v1" > "$repo/app.py"
+  git -C "$repo" add app.py
+  git -C "$repo" commit -m "feat: c1" --quiet
+  local c1_oid state_dir
+  c1_oid=$(git -C "$repo" rev-parse HEAD)
+  state_dir=$(harness_state_dir "$repo")
+
+  # 1. quick-fix shortcut with confidence
+  "$STAMP_GATE" quick-fix --confidence 0.95 --workspace "$repo"
+  [ -f "$state_dir/track.json" ] || { echo "Expected track.json after quick-fix" >&2; return 1; }
+  assert_json_field "$state_dir/track.json" ".track" "quick_fix"
+  assert_json_field "$state_dir/track.json" ".confidence" "0.95"
+  assert_json_field "$state_dir/track.json" ".branch" "feat/track-test"
+  assert_json_field "$state_dir/track.json" ".recordedHeadOid" "$c1_oid"
+
+  # Ancestor commit keeps track valid
+  echo "v2" > "$repo/app.py"
+  git -C "$repo" add app.py
+  git -C "$repo" commit -m "feat: c2" --quiet
+  local c2_oid track_val
+  c2_oid=$(git -C "$repo" rev-parse HEAD)
+  track_val=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.get_branch_track(Path(sys.argv[2])))' "$REPO_ROOT/scripts/lib" "$repo")
+  assert_eq "quick_fix" "$track_val" "Descendant commit must preserve ancestor track.json"
+
+  # 2. track --class small_change without confidence
+  "$STAMP_GATE" track --class small_change --workspace "$repo"
+  assert_json_field "$state_dir/track.json" ".track" "small_change"
+  assert_json_field "$state_dir/track.json" ".confidence" "null"
+  assert_json_field "$state_dir/track.json" ".recordedHeadOid" "$c2_oid"
+  track_val=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(harness_core.get_branch_track(Path(sys.argv[2])))' "$REPO_ROOT/scripts/lib" "$repo")
+  assert_eq "small_change" "$track_val"
+
+  # 3. Invalid --class bogus and invalid confidence values must exit 1 and preserve valid track.json
+  local snap_track rc_bad=0
+  snap_track=$(cat "$state_dir/track.json")
+  "$STAMP_GATE" track --class bogus --workspace "$repo" >/dev/null 2>&1 || rc_bad=$?
+  assert_eq "1" "$rc_bad" "Invalid track --class bogus must exit 1"
+  rc_bad=0
+  "$STAMP_GATE" quick-fix --confidence 1.5 --workspace "$repo" >/dev/null 2>&1 || rc_bad=$?
+  assert_eq "1" "$rc_bad" "Out-of-range confidence > 1.0 must exit 1"
+  rc_bad=0
+  "$STAMP_GATE" quick-fix --confidence -0.1 --workspace "$repo" >/dev/null 2>&1 || rc_bad=$?
+  assert_eq "1" "$rc_bad" "Negative confidence must exit 1"
+  rc_bad=0
+  "$STAMP_GATE" quick-fix --confidence abc --workspace "$repo" >/dev/null 2>&1 || rc_bad=$?
+  assert_eq "1" "$rc_bad" "Non-numeric confidence must exit 1"
+  assert_eq "$snap_track" "$(cat "$state_dir/track.json")" "Failed track calls must preserve existing track.json"
+
+  # 4. Reused branch slug with non-ancestor recordedHeadOid must cause get_branch_track to ignore stale track.json
+  git -C "$repo" checkout main --quiet
+  git -C "$repo" branch -D "feat/track-test" --quiet
+  git -C "$repo" checkout -b "feat/track-test" --quiet
+  echo "fresh" > "$repo/fresh.py"
+  git -C "$repo" add fresh.py
+  git -C "$repo" commit -m "feat: fresh branch same name" --quiet
+  track_val=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print(repr(harness_core.get_branch_track(Path(sys.argv[2]))))' "$REPO_ROOT/scripts/lib" "$repo")
+  assert_eq "''" "$track_val" "Non-ancestor recordedHeadOid on reused branch slug must be ignored"
+}
+
+test_pr_review_stamp_validation_and_override() {
+  [ -x "$COMMON_SH" ] || { echo "common.sh missing or not executable" >&2; return 1; }
+  [ -x "$STAMP_GATE" ] || { echo "stamp-gate.sh missing or not executable" >&2; return 1; }
+  # shellcheck source=/dev/null
+  source "$COMMON_SH"
+
+  # 1. UNBORN PASS must fail closed
+  local unborn_repo rc_unborn=0
+  unborn_repo=$(make_temp_repo)
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$unborn_repo" >/dev/null 2>&1 || rc_unborn=$?
+  assert_eq "1" "$rc_unborn" "pr-review PASS on UNBORN repo must exit 1"
+  [ ! -f "$(harness_state_dir "$unborn_repo")/pr-review-pass.json" ] || { echo "UNBORN PASS must not write pr-review-pass.json" >&2; return 1; }
+
+  local repo state_dir
+  repo=$(make_temp_repo)
+  echo "init" > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init" --quiet
+  git -C "$repo" checkout -b "feat/pr-stamp" --quiet
+
+  mkdir -p "$repo/src" "$repo/docs"
+  echo "def a(): return 1" > "$repo/src/a.py"
+  echo "# Plan" > "$repo/docs/p.md"
+  git -C "$repo" add src/a.py docs/p.md
+  git -C "$repo" commit -m "feat: add a" --quiet
+
+  state_dir=$(harness_state_dir "$repo")
+  local head_oid tree_sha
+  head_oid=$(git -C "$repo" rev-parse HEAD)
+  tree_sha=$("$STAMP_GATE" tree-sha --workspace "$repo")
+
+  # 2. Reject PASS with non-zero critical or important
+  local rc_imp=0 rc_crit=0
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 1 --provider claude-cli --model opus --workspace "$repo" >/dev/null 2>&1 || rc_imp=$?
+  assert_eq "1" "$rc_imp" "pr-review PASS with important=1 must fail closed"
+  "$STAMP_GATE" pr-review --verdict PASS --critical 1 --important 0 --provider claude-cli --model opus --workspace "$repo" >/dev/null 2>&1 || rc_crit=$?
+  assert_eq "1" "$rc_crit" "pr-review PASS with critical=1 must fail closed"
+  [ ! -f "$state_dir/pr-review-pass.json" ] || { echo "Rejected PASS must not write pr-review-pass.json" >&2; return 1; }
+
+  # 3. Reject manual PASS without --circuit-breaker-override and non-empty --reason
+  local rc_man=0
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider manual --model human --workspace "$repo" >/dev/null 2>&1 || rc_man=$?
+  assert_eq "1" "$rc_man" "manual PASS without --circuit-breaker-override must fail closed"
+  rc_man=0
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider manual --model human --circuit-breaker-override --workspace "$repo" >/dev/null 2>&1 || rc_man=$?
+  assert_eq "1" "$rc_man" "manual PASS without --reason must fail closed"
+  rc_man=0
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider manual --model human --reason "approved" --workspace "$repo" >/dev/null 2>&1 || rc_man=$?
+  assert_eq "1" "$rc_man" "manual PASS with --reason but without --circuit-breaker-override must fail closed"
+  [ ! -f "$state_dir/pr-review-pass.json" ] || { echo "Rejected manual PASS must not write pr-review-pass.json" >&2; return 1; }
+
+  # 4. Valid claude-cli PASS writes pr-review-pass.json bound to codeTreeSha
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --plan docs/p.md --allow-file ./src/a.py --workspace "$repo"
+  [ -f "$state_dir/pr-review-pass.json" ] || { echo "Expected pr-review-pass.json" >&2; return 1; }
+  assert_json_field "$state_dir/pr-review-pass.json" ".gate" "pr-review"
+  assert_json_field "$state_dir/pr-review-pass.json" ".verdict" "PASS"
+  assert_json_field "$state_dir/pr-review-pass.json" ".criticalCount" "0"
+  assert_json_field "$state_dir/pr-review-pass.json" ".importantCount" "0"
+  assert_json_field "$state_dir/pr-review-pass.json" ".provider" "claude-cli"
+  assert_json_field "$state_dir/pr-review-pass.json" ".model" "opus"
+  assert_json_field "$state_dir/pr-review-pass.json" ".effort" "high"
+  assert_json_field "$state_dir/pr-review-pass.json" ".branch" "feat/pr-stamp"
+  assert_json_field "$state_dir/pr-review-pass.json" ".headOid" "$head_oid"
+  assert_json_field "$state_dir/pr-review-pass.json" ".codeTreeSha" "$tree_sha"
+  assert_json_field "$state_dir/pr-review-pass.json" ".plan" "docs/p.md"
+  assert_json_field "$state_dir/pr-review-pass.json" ".allowedFiles[0]" "src/a.py"
+  assert_json_field "$state_dir/pr-review-pass.json" ".circuitBreakerOverride" "false"
+  assert_json_field "$state_dir/pr-review-pass.json" ".overrideReason" ""
+
+  # 5. Manual PASS with --circuit-breaker-override --reason "approved" clears circuitBreakerTripped and consecutiveErrors in pre-pr-review.json
+  cat << 'EOF' > "$state_dir/pre-pr-review.json"
+{
+  "status": "circuit_breaker_tripped",
+  "kind": "pre-pr",
+  "completedRounds": 2,
+  "maxRounds": 2,
+  "consecutiveErrors": 3,
+  "circuitBreakerTripped": true,
+  "latestVerdict": "FAIL",
+  "plan": "docs/p.md",
+  "allowedFiles": ["src/a.py"],
+  "rounds": []
+}
+EOF
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider manual --model human --plan docs/p.md --allow-file src/a.py --circuit-breaker-override --reason "approved" --workspace "$repo"
+  assert_json_field "$state_dir/pr-review-pass.json" ".provider" "manual"
+  assert_json_field "$state_dir/pr-review-pass.json" ".circuitBreakerOverride" "true"
+  assert_json_field "$state_dir/pr-review-pass.json" ".overrideReason" "approved"
+  assert_json_field "$state_dir/pr-review-pass.json" ".codeTreeSha" "$tree_sha"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "0"
+}
+
+test_unified_pre_pr_two_round_circuit_breaker_and_non_burning_errors() {
+  [ -x "$COMMON_SH" ] || { echo "common.sh missing or not executable" >&2; return 1; }
+  [ -x "$STAMP_GATE" ] || { echo "stamp-gate.sh missing or not executable" >&2; return 1; }
+  # shellcheck source=/dev/null
+  source "$COMMON_SH"
+
+  local repo mock_dir mock_claude mock_agy prompt_log cli_marker state_dir
+  repo=$(make_temp_repo)
+  mock_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-prepr-mocks.XXXXXX")
+  echo "$mock_dir" >> "$_HARNESS_TEMP_TRACKER"
+  mock_claude="$mock_dir/mock-claude"
+  mock_agy="$mock_dir/mock-agy"
+  prompt_log="$mock_dir/prompt.log"
+  cli_marker="$mock_dir/cli-invoked.marker"
+
+  cat <<'EOF' > "$repo/README.md"
+# Repo
+
+## Teknik Terimler Sözlüğü
+
+| Terim | Açıklama |
+| :--- | :--- |
+| **Test** | Deneme |
+EOF
+  git -C "$repo" add README.md
+  git -C "$repo" commit -m "chore: init main" --quiet
+  git -C "$repo" checkout -b "feat/pre-pr-engine" --quiet
+
+  mkdir -p "$repo/src" "$repo/tests" "$repo/docs"
+  echo "def calc(x): return x + 1" > "$repo/src/a.py"
+  echo "assert True" > "$repo/tests/test_a.py"
+  echo "# Plan" > "$repo/docs/p.md"
+  git -C "$repo" add src/a.py tests/test_a.py docs/p.md
+  git -C "$repo" commit -m "feat: initial implementation" --quiet
+  state_dir=$(harness_state_dir "$repo")
+
+  # 1. Non-burning errors: exit 42 (missing claude) -> malformed output (exit 1) -> 3rd consecutive error trips exit 43
+  local out_e1 rc_e1=0 out_e2 rc_e2=0 out_e3 rc_e3=0 out_e4 rc_e4=0
+  set +e
+  out_e1=$(PATH="/usr/bin:/bin" HARNESS_CLAUDE_BIN="" "$STAMP_GATE" review --kind pre-pr --plan docs/p.md --allow-file src/a.py --workspace "$repo" 2>/dev/null)
+  rc_e1=$?
+  set -e
+  assert_eq "42" "$rc_e1" "1st claude_unavailable must exit 42 for 30s fallback"
+  assert_json_field "$out_e1" ".status" "claude_unavailable"
+  assert_json_field "$out_e1" ".fallbackChoices.agyClaudeModel" "claude-opus-5-5-high"
+  assert_json_field "$out_e1" ".fallbackChoices.agyDefaultModel" "gemini-4-carbon-high"
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "1"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+cat >/dev/null
+echo "Malformed review output without verdict line"
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  set +e
+  out_e2=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --plan docs/p.md --allow-file src/a.py --workspace "$repo" 2>/dev/null)
+  rc_e2=$?
+  set -e
+  assert_eq "1" "$rc_e2" "Malformed output without VERDICT_JSON must exit 1"
+  assert_json_field "$out_e2" ".status" "invalid_verdict_output"
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "2"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+
+  # 3rd consecutive error (e.g. agy_error or claude_unavailable) must trip circuit breaker (exit 43)
+  cat << EOF > "$mock_agy"
+#!/usr/bin/env bash
+echo "agy failed" >&2
+exit 1
+EOF
+  chmod +x "$mock_agy"
+  set +e
+  out_e3=$(HARNESS_AGY_BIN="$mock_agy" "$STAMP_GATE" review --kind pre-pr --provider agy --workspace "$repo" 2>/dev/null)
+  rc_e3=$?
+  set -e
+  assert_eq "43" "$rc_e3" "3rd consecutive error must trip circuit breaker with exit 43"
+  assert_json_field "$out_e3" ".status" "circuit_breaker_tripped"
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "3"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "true"
+
+  # Reset rounds via pr-review --reset-rounds
+  "$STAMP_GATE" pr-review --reset-rounds --workspace "$repo" >/dev/null
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+
+  # 2. Dirty working tree exits 1 without invoking CLI, does not auto-stamp, and does not increment completedRounds
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+touch "$cli_marker"
+cat >/dev/null
+echo 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"ok"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  echo "# dirty uncommitted change" >> "$repo/src/a.py"
+  rm -f "$cli_marker"
+  local out_dirty rc_dirty=0
+  set +e
+  out_dirty=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$repo" 2>/dev/null)
+  rc_dirty=$?
+  set -e
+  assert_eq "1" "$rc_dirty" "Dirty working tree must exit 1"
+  assert_json_field "$out_dirty" ".dirtyWorkingTree" "true"
+  assert_json_field "$out_dirty" ".stamped" "false"
+  [ ! -e "$cli_marker" ] || { echo "Dirty working tree must NOT invoke CLI" >&2; return 1; }
+  [ ! -f "$state_dir/pr-review-pass.json" ] || { echo "Dirty working tree must not write pr-review-pass.json" >&2; return 1; }
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "0"
+  git -C "$repo" checkout -- src/a.py
+
+  # 3. Clean Round 1 FAIL materializes pre-pr-diff.patch before running CLI, exits 0, writes pre-pr-review-round-1.md
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+touch "$cli_marker"
+[ -f "$state_dir/pre-pr-diff.patch" ] || { echo "pre-pr-diff.patch missing before CLI invocation" >&2; exit 9; }
+cat > "$prompt_log"
+echo "Round 1 detailed findings."
+echo 'VERDICT_JSON: {"verdict":"FAIL","criticalCount":0,"importantCount":2,"summary":"r1 issues"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  local sha_1 out_r1 rc_r1=0
+  sha_1=$(git -C "$repo" rev-parse HEAD)
+  out_r1=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --plan docs/p.md --allow-file src/a.py --auto-stamp --workspace "$repo") || rc_r1=$?
+  assert_eq "0" "$rc_r1" "Clean Round 1 FAIL must exit 0 (Round 2 still available)"
+  assert_json_field "$out_r1" ".status" "ok"
+  assert_json_field "$out_r1" ".round" "1"
+  assert_json_field "$out_r1" ".mode" "full"
+  assert_json_field "$out_r1" ".verdict" "FAIL"
+  assert_json_field "$out_r1" ".criticalCount" "0"
+  assert_json_field "$out_r1" ".importantCount" "2"
+  assert_json_field "$out_r1" ".stamped" "false"
+  [ -f "$state_dir/pre-pr-diff.patch" ] || { echo "Expected pre-pr-diff.patch" >&2; return 1; }
+  assert_contains "$(cat "$state_dir/pre-pr-diff.patch")" "src/a.py"
+  [ -f "$state_dir/pre-pr-review-round-1.md" ] || { echo "Expected pre-pr-review-round-1.md" >&2; return 1; }
+  assert_contains "$(cat "$prompt_log")" "pre-pr-diff.patch"
+  assert_contains "$(cat "$prompt_log")" "docs/p.md"
+  assert_contains "$(cat "$prompt_log")" "src/a.py"
+  assert_contains "$(cat "$prompt_log")" "REMEDIATION:"
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "1"
+  assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+  assert_json_field "$state_dir/pre-pr-review.json" ".latestVerdict" "FAIL"
+  assert_json_field "$state_dir/pre-pr-review.json" ".plan" "docs/p.md"
+  assert_json_field "$state_dir/pre-pr-review.json" ".allowedFiles[0]" "src/a.py"
+  assert_json_field "$state_dir/pre-pr-review.json" ".rounds[0].headOid" "$sha_1"
+  [ ! -f "$state_dir/pr-review-pass.json" ] || { echo "Round 1 FAIL must not stamp pr-review-pass.json" >&2; return 1; }
+
+  # 4. Re-running --kind pre-pr on exact same codeTreeSha exits 1 without invoking CLI and keeps completedRounds == 1
+  rm -f "$cli_marker"
+  local rc_same=0
+  set +e
+  HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$repo" >/dev/null 2>&1
+  rc_same=$?
+  set -e
+  assert_eq "1" "$rc_same" "Re-running pre-pr on unchanged codeTreeSha after Round 1 must exit 1"
+  [ ! -e "$cli_marker" ] || { echo "Unchanged codeTreeSha guard must not invoke CLI" >&2; return 1; }
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "1"
+
+  # 5. Commit fix (SHA_2) with --allow-file tests/new_test.py -> Round 2 Regression Mode -> union allowedFiles -> FAIL trips exit 43
+  echo "def calc(x): return x + 2" > "$repo/src/a.py"
+  echo "assert True" > "$repo/tests/new_test.py"
+  git -C "$repo" add src/a.py tests/new_test.py
+  git -C "$repo" commit -m "fix: batch fix for round 1" --quiet
+
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+touch "$cli_marker"
+[ -f "$state_dir/pre-pr-fix-diff.patch" ] || { echo "pre-pr-fix-diff.patch missing before Round 2 CLI" >&2; exit 9; }
+cat > "$prompt_log"
+echo "Round 2 regression check."
+echo 'VERDICT_JSON: {"verdict":"FAIL","criticalCount":0,"importantCount":1,"summary":"r2 remaining issue"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  local out_r2 rc_r2=0
+  set +e
+  out_r2=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --allow-file tests/new_test.py --auto-stamp --workspace "$repo" 2>/dev/null)
+  rc_r2=$?
+  set -e
+  assert_eq "43" "$rc_r2" "Round 2 FAIL must trip circuit breaker with exit 43"
+  assert_json_field "$out_r2" ".status" "circuit_breaker_tripped"
+  assert_json_field "$out_r2" ".round" "2"
+  assert_json_field "$out_r2" ".mode" "regression"
+  assert_json_field "$out_r2" ".circuitBreakerTripped" "true"
+  assert_json_field "$out_r2" ".completedRounds" "2"
+  [ -f "$state_dir/pre-pr-fix-diff.patch" ] || { echo "Expected pre-pr-fix-diff.patch" >&2; return 1; }
+  assert_contains "$(cat "$state_dir/pre-pr-fix-diff.patch")" "tests/new_test.py"
+  [ -f "$state_dir/pre-pr-review-round-2.md" ] || { echo "Expected pre-pr-review-round-2.md" >&2; return 1; }
+  assert_contains "$(cat "$prompt_log")" "pre-pr-review-round-1.md"
+  assert_contains "$(cat "$prompt_log")" "pre-pr-fix-diff.patch"
+  assert_json_field "$state_dir/pre-pr-review.json" ".plan" "docs/p.md"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "true"
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "2"
+  jq -e '.allowedFiles == ["src/a.py", "tests/new_test.py"]' "$state_dir/pre-pr-review.json" >/dev/null || {
+    echo "Expected unioned allowedFiles [src/a.py, tests/new_test.py], got: $(jq -c '.allowedFiles' "$state_dir/pre-pr-review.json")" >&2
+    return 1
+  }
+
+  # 6. Attempting Round 3 immediately exits 43 without invoking HARNESS_CLAUDE_BIN
+  rm -f "$cli_marker"
+  local out_r3 rc_r3=0
+  set +e
+  out_r3=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$repo" 2>/dev/null)
+  rc_r3=$?
+  set -e
+  assert_eq "43" "$rc_r3" "Round 3 attempt after tripped breaker must exit 43"
+  assert_json_field "$out_r3" ".status" "circuit_breaker_tripped"
+  [ ! -e "$cli_marker" ] || { echo "Tripped circuit breaker must NOT invoke HARNESS_CLAUDE_BIN" >&2; return 1; }
+
+  # 7. --reset-rounds + (a) Round 1 PASS -> new commit (SHA_3) starts fresh Round 1 cycle; (b) non-ancestor amend resets to fresh Round 1
+  "$STAMP_GATE" pr-review --reset-rounds --workspace "$repo" >/dev/null
+  assert_json_field "$state_dir/pre-pr-review.json" ".completedRounds" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+cat > "$prompt_log"
+echo 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"clean"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  local out_pass1
+  out_pass1=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --plan docs/p.md --allow-file src/a.py --auto-stamp --workspace "$repo")
+  assert_json_field "$out_pass1" ".stamped" "true"
+  assert_json_field "$out_pass1" ".completedRounds" "1"
+  assert_json_field "$state_dir/pr-review-pass.json" ".codeTreeSha" "$("$STAMP_GATE" tree-sha --workspace "$repo")"
+
+  # 7(a) New commit (SHA_3) after PASS starts a fresh Round 1 cycle (FAIL returns 0 with round=1 mode=full, not Round 2 exit 43)
+  echo "def calc(x): return x + 3" > "$repo/src/a.py"
+  git -C "$repo" add src/a.py
+  git -C "$repo" commit -m "feat: sha3 post-pass commit" --quiet
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+cat > "$prompt_log"
+echo 'VERDICT_JSON: {"verdict":"FAIL","criticalCount":0,"importantCount":1,"summary":"fresh cycle r1 fail"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  local out_sha3 rc_sha3=0
+  out_sha3=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$repo") || rc_sha3=$?
+  assert_eq "0" "$rc_sha3" "Post-PASS new commit must start fresh Round 1 cycle (not Round 2)"
+  assert_json_field "$out_sha3" ".round" "1"
+  assert_json_field "$out_sha3" ".mode" "full"
+  assert_json_field "$out_sha3" ".completedRounds" "1"
+  assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
+
+  # 7(b) Non-ancestor round1.headOid (git commit --amend) resets completedRounds to a fresh Round 1 full review
+  echo "def calc(x): return x + 4" > "$repo/src/a.py"
+  git -C "$repo" add src/a.py
+  git -C "$repo" commit --amend -m "feat: amended sha3" --quiet
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+cat > "$prompt_log"
+echo 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"fresh after amend"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  local out_amend
+  out_amend=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$repo")
+  assert_json_field "$out_amend" ".round" "1"
+  assert_json_field "$out_amend" ".mode" "full"
+  assert_json_field "$out_amend" ".completedRounds" "1"
+  assert_json_field "$out_amend" ".stamped" "true"
+  assert_json_field "$state_dir/pr-review-pass.json" ".codeTreeSha" "$("$STAMP_GATE" tree-sha --workspace "$repo")"
+
+  # 8. --reset-rounds flag on review --kind pre-pr + --provider agy fallback + docs-only N/A TDD + _extract_verdict_json normalization
+  cat << EOF > "$mock_agy"
+#!/usr/bin/env bash
+printf '%s\n' "\$*" > "$prompt_log"
+echo 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"agy fallback pass"}'
+exit 0
+EOF
+  chmod +x "$mock_agy"
+  local out_agy_prepr
+  out_agy_prepr=$(HARNESS_AGY_BIN="$mock_agy" "$STAMP_GATE" review --kind pre-pr --provider agy --reset-rounds --auto-stamp --workspace "$repo")
+  assert_json_field "$out_agy_prepr" ".status" "ok"
+  assert_json_field "$out_agy_prepr" ".provider" "agy-cli"
+  assert_json_field "$out_agy_prepr" ".model" "gemini-4-carbon-high"
+  assert_json_field "$out_agy_prepr" ".round" "1"
+  assert_json_field "$out_agy_prepr" ".stamped" "true"
+  assert_json_field "$state_dir/pr-review-pass.json" ".provider" "agy-cli"
+
+  # Docs-only branch uses N/A for TDD section in pre-pr prompt
+  local docs_repo docs_prompt_log
+  docs_repo=$(make_temp_repo)
+  docs_prompt_log="$mock_dir/docs-prompt.log"
+  echo "# Init" > "$docs_repo/README.md"
+  git -C "$docs_repo" add README.md
+  git -C "$docs_repo" commit -m "init" --quiet
+  git -C "$docs_repo" checkout -b "docs/readme-only" --quiet
+  printf '\nUpdate\n' >> "$docs_repo/README.md"
+  git -C "$docs_repo" add README.md
+  git -C "$docs_repo" commit -m "docs: update readme" --quiet
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+cat > "$docs_prompt_log"
+echo 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"docs ok"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  local out_docs
+  out_docs=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$docs_repo")
+  assert_json_field "$out_docs" ".stamped" "true"
+  assert_contains "$(cat "$docs_prompt_log")" "N/A"
+  assert_contains "$(cat "$docs_prompt_log")" "EXCLUDE Walkthrough"
+
+  # _extract_verdict_json accepts criticalCount/importantCount and criticalGaps/importantGaps and normalizes both
+  python3 -B - "$REPO_ROOT/scripts/lib" << 'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import harness_core
+
+v1 = harness_core._extract_verdict_json('VERDICT_JSON: {"verdict":"FAIL","criticalCount":1,"importantCount":2,"summary":"c"}')
+assert v1 is not None and v1["criticalCount"] == 1 and v1["criticalGaps"] == 1 and v1["importantCount"] == 2 and v1["importantGaps"] == 2
+v2 = harness_core._extract_verdict_json('VERDICT_JSON: {"verdict":"FAIL","criticalGaps":0,"importantGaps":3,"summary":"g"}')
+assert v2 is not None and v2["criticalCount"] == 0 and v2["criticalGaps"] == 0 and v2["importantCount"] == 3 and v2["importantGaps"] == 3
+assert harness_core._extract_verdict_json('VERDICT_JSON: {"verdict":"PASS","criticalCount":1,"importantCount":0,"summary":"bad"}') is None
+PYEOF
+}
+
 run_tests "$@"
