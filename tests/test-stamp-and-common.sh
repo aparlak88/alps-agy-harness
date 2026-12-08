@@ -2130,6 +2130,8 @@ EOF
   assert_json_field "$state_dir/pr-review-pass.json" ".codeTreeSha" "$tree_sha"
   assert_json_field "$state_dir/pre-pr-review.json" ".circuitBreakerTripped" "false"
   assert_json_field "$state_dir/pre-pr-review.json" ".consecutiveErrors" "0"
+  assert_json_field "$state_dir/pre-pr-review.json" ".latestVerdict" "PASS"
+  assert_json_field "$state_dir/pre-pr-review.json" ".codeTreeSha" "$tree_sha"
 }
 
 test_unified_pre_pr_two_round_circuit_breaker_and_non_burning_errors() {
@@ -2443,6 +2445,52 @@ EOF
   assert_json_field "$out_docs" ".stamped" "true"
   assert_contains "$(cat "$docs_prompt_log")" "N/A"
   assert_contains "$(cat "$docs_prompt_log")" "EXCLUDE Walkthrough"
+
+  # 9. Round 2 FAIL (exit 43) -> manual --circuit-breaker-override PASS -> new commit SHA_3 runs fresh Round 1 (not exit 43)
+  local ov_repo ov_state
+  ov_repo=$(make_temp_repo)
+  echo "# Repo" > "$ov_repo/README.md"
+  git -C "$ov_repo" add README.md
+  git -C "$ov_repo" commit -m "init" --quiet
+  git -C "$ov_repo" checkout -b "feat/override-cycle" --quiet
+  mkdir -p "$ov_repo/src"
+  echo "v = 1" > "$ov_repo/src/x.py"
+  git -C "$ov_repo" add src/x.py
+  git -C "$ov_repo" commit -m "feat: r1" --quiet
+  ov_state=$(harness_state_dir "$ov_repo")
+
+  cat << 'EOF' > "$mock_claude"
+#!/usr/bin/env bash
+cat >/dev/null
+echo 'VERDICT_JSON: {"verdict":"FAIL","criticalCount":0,"importantCount":1,"summary":"fail"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+  HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --plan docs/p.md --allow-file src/x.py --workspace "$ov_repo" >/dev/null
+  echo "v = 2" > "$ov_repo/src/x.py"
+  git -C "$ov_repo" add src/x.py
+  git -C "$ov_repo" commit -m "fix: r2" --quiet
+  local rc_ov_r2=0
+  set +e
+  HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$ov_repo" >/dev/null 2>&1
+  rc_ov_r2=$?
+  set -e
+  assert_eq "43" "$rc_ov_r2" "Round 2 FAIL before override must exit 43"
+
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider manual --model human --plan docs/p.md --allow-file src/x.py --circuit-breaker-override --reason "approved" --workspace "$ov_repo"
+  assert_json_field "$ov_state/pre-pr-review.json" ".circuitBreakerTripped" "false"
+  assert_json_field "$ov_state/pre-pr-review.json" ".latestVerdict" "PASS"
+
+  echo "v = 3" > "$ov_repo/src/x.py"
+  git -C "$ov_repo" add src/x.py
+  git -C "$ov_repo" commit -m "feat: sha3 after manual override" --quiet
+  local out_after_ov rc_after_ov=0
+  out_after_ov=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --workspace "$ov_repo") || rc_after_ov=$?
+  assert_eq "0" "$rc_after_ov" "New commit after manual override PASS must start fresh Round 1 instead of exiting 43"
+  assert_json_field "$out_after_ov" ".round" "1"
+  assert_json_field "$out_after_ov" ".mode" "full"
+  assert_json_field "$out_after_ov" ".completedRounds" "1"
+  assert_json_field "$ov_state/pre-pr-review.json" ".circuitBreakerTripped" "false"
 
   # _extract_verdict_json accepts criticalCount/importantCount and criticalGaps/importantGaps and normalizes both
   python3 -B - "$REPO_ROOT/scripts/lib" << 'PYEOF'

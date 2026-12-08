@@ -9445,6 +9445,7 @@ def _pre_pr_default_state(merge_base_oid: str = "", plan: str = "", allowed_file
         "status": "ok",
         "kind": "pre-pr",
         "mergeBaseOid": merge_base_oid,
+        "codeTreeSha": "",
         "completedRounds": 0,
         "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
         "consecutiveErrors": 0,
@@ -9548,6 +9549,8 @@ def pr_review_stamp_register(
             if isinstance(pre_data, dict):
                 pre_data["circuitBreakerTripped"] = False
                 pre_data["consecutiveErrors"] = 0
+                pre_data["latestVerdict"] = "PASS"
+                pre_data["codeTreeSha"] = code_sha
                 pre_data["timestamp"] = utc_now_iso()
                 atomic_write_json(state_dir, "pre-pr-review.json", pre_data)
 
@@ -9989,6 +9992,7 @@ def _record_pre_pr_consecutive_error(
             "status": "circuit_breaker_tripped" if tripped else underlying_status,
             "kind": "pre-pr",
             "mergeBaseOid": str(base_state.get("mergeBaseOid") or cur.get("mergeBaseOid") or ""),
+            "codeTreeSha": str(base_state.get("codeTreeSha") or ""),
             "completedRounds": completed_rounds,
             "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
             "consecutiveErrors": new_errors,
@@ -10073,8 +10077,9 @@ def _run_pre_pr_external_review(
         effective_allowed = sorted(set(prev_allowed) | set(clean_allowed))
 
         lifecycle_reset = False
+        last_pass_sha = str(raw_state.get("codeTreeSha") or (rounds[-1].get("codeTreeSha") if rounds else "") or "")
         # 1. Post-PASS new commit automatically opens a fresh 2-round cycle.
-        if latest_verdict == "PASS" and rounds and pre_sha != str(rounds[-1].get("codeTreeSha") or ""):
+        if latest_verdict == "PASS" and last_pass_sha and pre_sha != last_pass_sha:
             completed_rounds = 0
             consecutive_errors = 0
             breaker_tripped = False
@@ -10144,6 +10149,7 @@ def _run_pre_pr_external_review(
             "status": "ok",
             "kind": "pre-pr",
             "mergeBaseOid": merge_base_oid or str(raw_state.get("mergeBaseOid") or ""),
+            "codeTreeSha": "" if lifecycle_reset else str(raw_state.get("codeTreeSha") or ""),
             "completedRounds": completed_rounds,
             "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
             "consecutiveErrors": consecutive_errors,
@@ -10362,6 +10368,7 @@ def _run_pre_pr_external_review(
         "status": top_status,
         "kind": "pre-pr",
         "mergeBaseOid": merge_base_oid or str(base_state.get("mergeBaseOid") or ""),
+        "codeTreeSha": pre_sha,
         "completedRounds": next_round,
         "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
         "consecutiveErrors": 0,
