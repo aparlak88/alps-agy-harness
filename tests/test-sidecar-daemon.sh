@@ -2084,7 +2084,7 @@ test_faz2_bypass_and_virtual_branch_daemon_parity() {
   _TD_DIRS+=("$parent_dir" "$bare_remote" "$sock_dir" "$data_dir")
   sock_path="$sock_dir/d.sock"
 
-  git init --bare --quiet "$bare_remote"
+  git init --bare --quiet -b main "$bare_remote"
   repo="$parent_dir/repo"
   git init --quiet -b main "$repo" 2>/dev/null || (git init --quiet "$repo" && git -C "$repo" checkout -b main --quiet)
   git -C "$repo" config user.name "Harness Test"

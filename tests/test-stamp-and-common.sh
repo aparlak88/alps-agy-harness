@@ -1534,7 +1534,7 @@ test_security_tree_sha_ignores_tests_and_docs_but_invalidates_on_runtime_surface
   parent_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-secsha.XXXXXX")
   echo "$parent_dir" >> "$_HARNESS_TEMP_TRACKER"
   bare_remote="$parent_dir/remote.git"
-  git init --bare --quiet "$bare_remote"
+  git init --bare --quiet -b main "$bare_remote"
 
   repo=$(make_temp_repo)
   git -C "$repo" remote add origin "$bare_remote"
@@ -1711,7 +1711,7 @@ test_security_incremental_audit_scope_and_rebase_fallback() {
   echo "$parent_dir" >> "$_HARNESS_TEMP_TRACKER"
   bare_remote="$parent_dir/remote.git"
   clone_dir="$parent_dir/main-clone"
-  git init --bare --quiet "$bare_remote"
+  git init --bare --quiet -b main "$bare_remote"
 
   repo=$(make_temp_repo)
   git -C "$repo" remote add origin "$bare_remote"

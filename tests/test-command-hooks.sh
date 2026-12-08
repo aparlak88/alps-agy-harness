@@ -2124,7 +2124,7 @@ test_shell_wrapper_and_api_bypass_vectors_denied() {
   local bare_remote repo main_repo
   bare_remote=$(mktemp -d "${TMPDIR:-/tmp}/harness-bare-bypass.XXXXXX")
   echo "$bare_remote" >> "$_HARNESS_TEMP_TRACKER"
-  git init --bare --quiet "$bare_remote"
+  git init --bare --quiet -b main "$bare_remote"
 
   repo=$(make_temp_repo)
   echo "init" > "$repo/README.md"
@@ -2829,7 +2829,7 @@ test_virtual_branch_and_pushd_state_tracking() {
   echo "$parent_dir" >> "$_HARNESS_TEMP_TRACKER"
 
   bare_remote="$parent_dir/remote.git"
-  git init --bare --quiet "$bare_remote"
+  git init --bare --quiet -b main "$bare_remote"
 
   repo="$parent_dir/repo"
   mkdir -p "$repo"
@@ -3002,7 +3002,7 @@ test_reference_transaction_git_hook_blocks_local_main_and_chains_user_hook() {
   echo "$root_dir" >> "$_HARNESS_TEMP_TRACKER"
 
   bare_remote="$root_dir/remote.git"
-  git init --bare --quiet "$bare_remote"
+  git init --bare --quiet -b main "$bare_remote"
 
   repo="$root_dir/repo"
   git init --quiet -b main "$repo" 2>/dev/null || (git init --quiet "$repo" && git -C "$repo" checkout -b main --quiet)
