@@ -67,7 +67,7 @@ Domain Canon (`glossary`, `flows`, `lessons`), Clean Architecture + İngilizce `
      ```
    - **1. Tur `PASS` (`criticalCount == 0`, `importantCount == 0`):** `--auto-stamp` doğrudan `pr-review-pass.json` damgasını yazar. Doğrudan **Adım 4**'e geçin.
 2. **1. Tur `FAIL` -> Tek Toplu Düzeltme (*Batch Fix*) + 2. Tur Regresyon Modu:**
-   - Raporlanan tüm `Critical` ve `Important` bulguları **tek bir toplu düzeltme diliminde** giderin, testleri yeniden `run-quiet.sh` ile doğrulayın ve tüm değişiklikleri **tek commit olarak kaydedin**; UI dosyaları değiştiyse ve `impeccable` kuruluysa yeni `HEAD` üzerinde **commit sonrasında** Adım 2 (`stamp-gate.sh ui`) damgasını tazeleyin (`ui-pass.json`, `HEAD`'in `codeTreeSha` özetine bağlandığı için commit öncesinde basılan damga commit ile bayatlar).
+   - Raporlanan tüm `Critical` ve `Important` bulguları **tek bir toplu düzeltme diliminde** giderin, testleri yeniden `run-quiet.sh` ile doğrulayın ve tüm değişiklikleri **tek commit olarak kaydedin**; dal farkında (`<base>..HEAD`) UI dosyası varsa ve `impeccable` kuruluysa yeni `HEAD` üzerinde **commit sonrasında** Adım 2 (`stamp-gate.sh ui`) damgasını tazeleyin (`ui-pass.json`, `HEAD`'in `codeTreeSha` özetine bağlandığı için commit öncesinde basılan damga commit ile bayatlar).
    - Ardından `./scripts/stamp-gate.sh review --kind pre-pr --auto-stamp` komutunu ikinci kez çalıştırın (varsa yeni test dosyalarını `--allow-file` ile ekleyin; motor 1. tur kümesiyle otomatik birleştirir).
    - 2. tur otomatik olarak **Yalnızca Regresyon Modunda** çalışır: yalnızca 1. tur bulgularının kapanışını ve `<round1HeadOid>..HEAD` düzeltme farkının yeni hata sokmadığını denetler; dokunulmamış kod için yeni stil veya spekülatif istek üretmez.
 3. **Devre Kesici (`exit 43`):**
@@ -97,7 +97,8 @@ Domain Canon (`glossary`, `flows`, `lessons`), Clean Architecture + İngilizce `
    - **Kenar Durumlar, Somut Doğrulama Kanıtları ve Sözlük:** `pr-review-pass.json` (+ varsa `ui-pass.json`) sonuçları, çalıştırılan komutlar, kapsam dışı notlar ve doküman sonunda boş olmayan `## Teknik Terimler Sözlüğü`.
 4. **Rehberi Commit Edin (veya `.gitignore` İstisnası):**
    ```bash
-   git add docs/walkthroughs/ docs/parking-lot.md
+   git add docs/walkthroughs/
+   [ -e docs/parking-lot.md ] && git add docs/parking-lot.md || true
    git commit -m "docs: add post-freeze PR engineering walkthrough"
    ```
    *(Depoda `docs/walkthroughs/*` bilerek `.gitignore` altındaysa `git add -f` yapmayın; `pre-command-guard.sh` yerel `.md` dosyasını aynı `Ne`/`Neden` ve sözlük kuralıyla otomatik doğrular.)*

@@ -103,6 +103,8 @@ test_all_eleven_skills_frontmatter_and_folder_match() {
   assert_contains "$pre_pr_content" "review --kind pre-pr --auto-stamp" "pre-pr-readiness must invoke unified stamp-gate.sh review --kind pre-pr --auto-stamp"
   assert_contains "$pre_pr_content" "exit 43" "pre-pr-readiness must document 2-round circuit breaker exit 43"
   assert_contains "$pre_pr_content" "verify-pr-stamps" "pre-pr-readiness must verify stamps before gh pr create"
+  assert_contains "$pre_pr_content" "dal farkında (\`<base>..HEAD\`) UI dosyası varsa" "pre-pr-readiness Round 2 fix note must scope UI stamp refresh to branch diff"
+  assert_contains "$pre_pr_content" "[ -e docs/parking-lot.md ] && git add docs/parking-lot.md || true" "pre-pr-readiness must guard optional docs/parking-lot.md git add"
   assert_not_contains "$pre_pr_content" "Swarm Entegrasyon Dalı Kuralı" "pre-pr-readiness must remove legacy Swarm integration branch rule"
   assert_not_contains "$pre_pr_content" "integrator" "pre-pr-readiness must remove legacy Swarm integrator references"
 
@@ -130,6 +132,12 @@ test_all_eleven_skills_frontmatter_and_folder_match() {
   assert_contains "$entropy_content" "stale check" "entropy-sweep must perform stale check before jev_score"
   assert_contains "$entropy_content" "jev_score" "entropy-sweep must score surviving entries with jev_score"
   assert_contains "$entropy_content" "mikro-PR" "entropy-sweep must remove stale entries without opening mikro-PR"
+  assert_contains "$entropy_content" "pre-pr-readiness" "entropy-sweep must reference pre-pr-readiness post-freeze ordering"
+  assert_contains "$entropy_content" "pr-review-pass.json" "entropy-sweep must reference unified pr-review-pass.json stamp"
+  assert_contains "$entropy_content" "review --kind pre-pr --auto-stamp" "entropy-sweep must reference stamp-gate.sh review --kind pre-pr --auto-stamp"
+  assert_contains "$entropy_content" "verify-pr-stamps" "entropy-sweep must verify stamps via verify-pr-stamps"
+  assert_not_contains "$entropy_content" '`canon` ve `security` damgaları' "entropy-sweep must remove retired canon and security stamp requirement"
+  assert_not_contains "$entropy_content" "canon ve security damgaları" "entropy-sweep must remove retired canon and security stamp requirement"
 
   # 4. Verify total tracked/staged/working plugin bundle file count (excluding project lifecycle docs)
   local bundle_count

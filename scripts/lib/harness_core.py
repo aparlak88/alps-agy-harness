@@ -18,6 +18,7 @@ import ast
 import contextlib
 import fcntl
 import fnmatch
+import functools
 import glob
 import http.client
 import json
@@ -6387,7 +6388,9 @@ def compute_tree_and_stamp_state(workspace: Path, existing_cache: Optional[dict[
     )
     ui_status, ui_sha = _evaluate_ui_stamp_status(ui_data, code_sha)
     active_track = get_branch_track(workspace, state_dir=state_dir) if state_dir.is_dir() else ""
-    pre_pr_tripped = bool(pre_pr_data.get("circuitBreakerTripped")) if isinstance(pre_pr_data, dict) else False
+    pre_pr_tripped = (
+        pre_pr_data.get("circuitBreakerTripped") is True if isinstance(pre_pr_data, dict) else False
+    )
 
     return {
         "schemaVersion": CACHE_SCHEMA_VERSION,
@@ -7089,6 +7092,7 @@ def _extract_stamp_gate_or_core_invocation(seg: list[str]) -> Optional[tuple[str
         return None
 
     if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", exe_base):
+        _py_bool_opts = frozenset("bBdEhiIOPqsStuvVx?")
         i = 1
         n = len(seg)
         while i < n:
@@ -7097,26 +7101,62 @@ def _extract_stamp_gate_or_core_invocation(seg: list[str]) -> Optional[tuple[str
                 if i + 1 < n and os.path.basename(seg[i + 1]) == "harness_core.py":
                     return "harness-core", seg[i + 2 :]
                 break
-            if tok == "-c" or tok.startswith("-c"):
+            if tok == "-":
                 break
-            if tok == "-m":
-                if i + 1 < n and seg[i + 1] in ("harness_core", "scripts.lib.harness_core", "lib.harness_core"):
-                    return "harness-core", seg[i + 2 :]
-                break
-            if tok.startswith("-m") and len(tok) > 2:
-                if tok[2:] in ("harness_core", "scripts.lib.harness_core", "lib.harness_core"):
-                    return "harness-core", seg[i + 1 :]
-                break
-            if tok in ("-W", "-X", "--check-hash-based-pycs"):
+            if tok == "--check-hash-based-pycs":
                 i += 2
                 continue
-            if tok.startswith("-"):
+            if tok.startswith("--"):
                 i += 1
+                continue
+            if tok.startswith("-"):
+                opts = tok[1:]
+                step = 1
+                stop_scan = False
+                for k, ch in enumerate(opts):
+                    if ch == "c":
+                        stop_scan = True
+                        break
+                    if ch == "m":
+                        rest = opts[k + 1 :]
+                        if rest:
+                            mod, mod_args = rest, seg[i + 1 :]
+                        elif i + 1 < n:
+                            mod, mod_args = seg[i + 1], seg[i + 2 :]
+                        else:
+                            mod, mod_args = "", []
+                        if mod in ("harness_core", "scripts.lib.harness_core", "lib.harness_core"):
+                            return "harness-core", mod_args
+                        stop_scan = True
+                        break
+                    if ch in ("W", "X"):
+                        rest = opts[k + 1 :]
+                        step = 1 if rest else 2
+                        break
+                    if ch in _py_bool_opts:
+                        continue
+                    stop_scan = True
+                    break
+                if stop_scan:
+                    break
+                i += step
                 continue
             if os.path.basename(tok) == "harness_core.py":
                 return "harness-core", seg[i + 1 :]
             break
     return None
+
+
+def _match_long_flag(tok: str, full_flag: str, min_prefix: str) -> tuple[bool, Optional[str]]:
+    """Match ``tok`` as an exact or abbreviated prefix (>= ``min_prefix``) of ``full_flag``, returning optional ``=value``."""
+    if "=" in tok:
+        flag_part, val_part = tok.split("=", 1)
+        if flag_part.startswith(min_prefix) and full_flag.startswith(flag_part):
+            return True, val_part
+        return False, None
+    if tok.startswith(min_prefix) and full_flag.startswith(tok):
+        return True, None
+    return False, None
 
 
 def _check_quick_fix_late_registration(target_ws: Path) -> Optional[str]:
@@ -7254,18 +7294,21 @@ def _check_stamp_gate_manipulation_guard(
 
     explicit_ws = ""
     clean_args: list[str] = []
+    ws_min_prefix = "--work" if tool_kind == "harness-core" else "--workspace"
     ai = 0
     an = len(raw_args)
     while ai < an:
         atok = raw_args[ai]
-        if atok == "--workspace" and ai + 1 < an:
-            explicit_ws = raw_args[ai + 1]
-            ai += 2
-            continue
-        if atok.startswith("--workspace="):
-            explicit_ws = atok.split("=", 1)[1]
-            ai += 1
-            continue
+        matched_ws, ws_val = _match_long_flag(atok, "--workspace", ws_min_prefix)
+        if matched_ws:
+            if ws_val is not None:
+                explicit_ws = ws_val
+                ai += 1
+                continue
+            if ai + 1 < an:
+                explicit_ws = raw_args[ai + 1]
+                ai += 2
+                continue
         clean_args.append(atok)
         ai += 1
 
@@ -7281,12 +7324,14 @@ def _check_stamp_gate_manipulation_guard(
         return None
     subcmd = clean_args[0]
 
-    if "--reset-rounds" in clean_args:
+    reset_min_prefix = "--r" if (tool_kind == "harness-core" and subcmd == "external-review") else "--reset-r"
+    if any(_match_long_flag(tok, "--reset-rounds", reset_min_prefix)[0] for tok in clean_args[1:]):
         return {
             "decision": "force_ask",
             "reason": "Resetting Pre-PR circuit breaker rounds (--reset-rounds) requires explicit user confirmation.",
         }
-    if "--circuit-breaker-override" in clean_args:
+    cb_min_prefix = "--ci" if tool_kind == "harness-core" else "--circuit-breaker-override"
+    if any(_match_long_flag(tok, "--circuit-breaker-override", cb_min_prefix)[0] for tok in clean_args[1:]):
         return {
             "decision": "force_ask",
             "reason": "Overriding Pre-PR circuit breaker (--circuit-breaker-override) requires explicit user confirmation.",
@@ -7300,24 +7345,30 @@ def _check_stamp_gate_manipulation_guard(
     if (tool_kind == "stamp-gate" and subcmd == "pr-review") or (
         tool_kind == "harness-core" and subcmd == "pr-review-stamp"
     ):
+        verdict_min_prefix = "--v" if tool_kind == "harness-core" else "--verdict"
         for idx, tok in enumerate(clean_args[1:], start=1):
-            if tok == "--verdict=PASS" or (tok == "--verdict" and idx + 1 < len(clean_args) and clean_args[idx + 1] == "PASS"):
-                return {
-                    "decision": "force_ask",
-                    "reason": "Manual 'pr-review --verdict PASS' stamp registration bypasses automated pre-pr review and requires explicit user confirmation.",
-                }
+            matched_v, v_val = _match_long_flag(tok, "--verdict", verdict_min_prefix)
+            if matched_v:
+                resolved_v = v_val if v_val is not None else (clean_args[idx + 1] if idx + 1 < len(clean_args) else "")
+                if resolved_v == "PASS":
+                    return {
+                        "decision": "force_ask",
+                        "reason": "Manual 'pr-review --verdict PASS' stamp registration bypasses automated pre-pr review and requires explicit user confirmation.",
+                    }
 
     is_quick_fix = tool_kind == "stamp-gate" and subcmd == "quick-fix"
     if not is_quick_fix and (
         (tool_kind == "stamp-gate" and subcmd == "track")
         or (tool_kind == "harness-core" and subcmd == "track-register")
     ):
+        class_min_prefix = "--cl" if tool_kind == "harness-core" else "--class"
         for idx, tok in enumerate(clean_args[1:], start=1):
-            if tok == "--class=quick_fix" or (
-                tok == "--class" and idx + 1 < len(clean_args) and clean_args[idx + 1] == "quick_fix"
-            ):
-                is_quick_fix = True
-                break
+            matched_cls, cls_val = _match_long_flag(tok, "--class", class_min_prefix)
+            if matched_cls:
+                resolved_cls = cls_val if cls_val is not None else (clean_args[idx + 1] if idx + 1 < len(clean_args) else "")
+                if resolved_cls == "quick_fix":
+                    is_quick_fix = True
+                    break
 
     if is_quick_fix:
         late_reason = _check_quick_fix_late_registration(target_ws)
@@ -10534,11 +10585,12 @@ def _run_pre_pr_external_review(
         diff_patch_path = _materialize_pre_pr_diff_patch(workspace, full_diff_range, state_dir, "pre-pr-diff.patch")
         round1_report_path: Optional[Path] = None
         fix_diff_patch_path: Optional[Path] = None
-        if next_round == 2:
+        if next_round == 2 and rounds:
             r1_head = str(rounds[0].get("headOid") or "")
-            fix_diff_patch_path = _materialize_pre_pr_diff_patch(
-                workspace, f"{r1_head}..HEAD", state_dir, "pre-pr-fix-diff.patch"
-            )
+            if r1_head:
+                fix_diff_patch_path = _materialize_pre_pr_diff_patch(
+                    workspace, f"{r1_head}..HEAD", state_dir, "pre-pr-fix-diff.patch"
+                )
             round1_report_path = Path(str(rounds[0].get("reportPath") or (state_dir / "pre-pr-review-round-1.md")))
 
     prompt_text = _build_pre_pr_review_prompt(
@@ -12243,8 +12295,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     """CLI entrypoint shared by fallback hook scripts and utilities."""
     import argparse
 
-    parser = argparse.ArgumentParser(description="Alps AGY Harness shared deterministic core CLI.")
-    sub = parser.add_subparsers(dest="subcommand", required=True)
+    parser = argparse.ArgumentParser(
+        description="Alps AGY Harness shared deterministic core CLI.",
+        allow_abbrev=False,
+    )
+    sub = parser.add_subparsers(
+        dest="subcommand",
+        required=True,
+        parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False),
+    )
 
     p_seg = sub.add_parser("parse-segments")
     p_seg.add_argument("--cmd", default="")

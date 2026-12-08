@@ -1942,11 +1942,31 @@ EOF
     "bash scripts/stamp-gate.sh pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus" \
     "bash -c './scripts/stamp-gate.sh review --kind pre-pr --reset-rounds'" \
     "python3 scripts/lib/harness_core.py pr-review-reset" \
+    "python3 -Bm scripts.lib.harness_core pr-review-reset" \
+    "python3 -Bmscripts.lib.harness_core pr-review-reset" \
+    "python3 -BWignore -Bm harness_core pr-review-reset" \
+    "python3 -B -W ignore -m scripts.lib.harness_core pr-review-reset" \
+    "python3 --check-hash-based-pycs default -Bm scripts.lib.harness_core pr-review-reset" \
     "python3 -B scripts/lib/harness_core.py pr-review-stamp --verdict PASS --critical 0 --important 0 --provider manual --model opus --circuit-breaker-override --reason ok" \
-    "python3 -B scripts/lib/harness_core.py external-review --kind pre-pr --reset-rounds"
+    "python3 scripts/lib/harness_core.py pr-review-stamp --verd PASS --critical 0 --important 0 --provider manual --model opus --circuit-breaker-override --reason ok" \
+    "python3 scripts/lib/harness_core.py pr-review-stamp --verd=PASS --critical 0 --important 0 --provider claude-cli --model opus" \
+    "python3 scripts/lib/harness_core.py pr-review-stamp --verdict FAIL --critical 1 --important 0 --provider manual --model opus --circ --reason ok" \
+    "python3 -B scripts/lib/harness_core.py external-review --kind pre-pr --reset-rounds" \
+    "python3 scripts/lib/harness_core.py external-review --kind pre-pr --reset-r" \
+    "python3 -Bm scripts.lib.harness_core external-review --kind pre-pr --reset-r"
   do
     out_cmd=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' | "$PRE_COMMAND_GUARD")
     assert_json_field "$out_cmd" ".decision" "force_ask" "Tamper-proof guard must return force_ask for: $cmd"
+  done
+
+  # Non-tampering Python module/script commands must remain allowed
+  for cmd in \
+    "python3 -Bm scripts.lib.harness_core pr-review-stamp --verdict FAIL --critical 1 --important 0 --provider claude-cli --model opus --reason ok" \
+    "python3 -Bm scripts.lib.harness_core external-review --kind pre-pr --plan docs/p.md" \
+    "python3 -Bc 'print(\"ok\")'"
+  do
+    out_cmd=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' | "$PRE_COMMAND_GUARD")
+    assert_json_field "$out_cmd" ".decision" "allow" "Non-tampering Python command must remain allowed: $cmd"
   done
 
   # 2. Shell deletion/move/redirection/cp targeting .harness/state / wildcards / protected files -> force_ask, while .harness/logs/* & read-only cp -> allow
@@ -2015,7 +2035,10 @@ EOF
   for cmd in \
     "./scripts/stamp-gate.sh quick-fix" \
     "./scripts/stamp-gate.sh track --class quick_fix" \
-    "python3 scripts/lib/harness_core.py track-register --class quick_fix"
+    "python3 scripts/lib/harness_core.py track-register --class quick_fix" \
+    "python3 scripts/lib/harness_core.py track-register --cl quick_fix" \
+    "python3 scripts/lib/harness_core.py track-register --cl=quick_fix" \
+    "python3 -Bm scripts.lib.harness_core track-register --cl quick_fix"
   do
     out_cmd=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' | "$PRE_COMMAND_GUARD")
     assert_json_field "$out_cmd" ".decision" "force_ask" "Late quick_fix after non-quick_fix track.json must return force_ask: $cmd"
@@ -2048,6 +2071,45 @@ EOF
 
   out_prec2=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "rm -f .harness/state/feat-breaker-guards/pre-pr-review.json && gh pr create --fill"}}}' | "$PRE_COMMAND_GUARD")
   assert_json_field "$out_prec2" ".decision" "deny" "Later deny segment (gh pr create) must win over earlier state-rm force_ask segment"
+
+  # 8. Direct harness_core.py CLI execution must reject abbreviated flags (allow_abbrev=False -> exit 2)
+  local rc_abbr=0
+  set +e
+  python3 "$REPO_ROOT/scripts/lib/harness_core.py" pr-review-stamp --workspace "$repo" --verd PASS --critical 0 --important 0 --provider manual --model opus --circuit-breaker-override --reason ok >/dev/null 2>&1
+  rc_abbr=$?
+  set -e
+  assert_eq "2" "$rc_abbr" "harness_core.py pr-review-stamp --verd PASS must exit 2 under allow_abbrev=False"
+  [ ! -f "$state_dir/pr-review-pass.json" ] || { echo "Rejected --verd PASS must not write pr-review-pass.json" >&2; return 1; }
+
+  rc_abbr=0
+  set +e
+  python3 "$REPO_ROOT/scripts/lib/harness_core.py" pr-review-stamp --workspace "$repo" --verdict FAIL --critical 1 --important 0 --provider manual --model opus --circ --reason ok >/dev/null 2>&1
+  rc_abbr=$?
+  set -e
+  assert_eq "2" "$rc_abbr" "harness_core.py pr-review-stamp --circ must exit 2 under allow_abbrev=False"
+
+  rc_abbr=0
+  set +e
+  python3 "$REPO_ROOT/scripts/lib/harness_core.py" external-review --workspace "$repo" --kind pre-pr --reset-r >/dev/null 2>&1
+  rc_abbr=$?
+  set -e
+  assert_eq "2" "$rc_abbr" "harness_core.py external-review --reset-r must exit 2 under allow_abbrev=False"
+
+  rc_abbr=0
+  set +e
+  python3 "$REPO_ROOT/scripts/lib/harness_core.py" track-register --workspace "$repo" --cl quick_fix >/dev/null 2>&1
+  rc_abbr=$?
+  set -e
+  assert_eq "2" "$rc_abbr" "harness_core.py track-register --cl quick_fix must exit 2 under allow_abbrev=False"
+  [ ! -f "$state_dir/track.json" ] || { echo "Rejected --cl quick_fix must not create track.json" >&2; return 1; }
+
+  rc_abbr=0
+  set +e
+  PYTHONPATH="$REPO_ROOT" python3 -Bm scripts.lib.harness_core pr-review-stamp --workspace "$repo" --verd PASS --critical 0 --important 0 --provider manual --model opus --circuit-breaker-override --reason ok >/dev/null 2>&1
+  rc_abbr=$?
+  set -e
+  assert_eq "2" "$rc_abbr" "harness_core -Bm pr-review-stamp --verd PASS must exit 2 under allow_abbrev=False"
+  [ ! -f "$state_dir/pr-review-pass.json" ] || { echo "Rejected -Bm --verd PASS must not write pr-review-pass.json" >&2; return 1; }
 }
 
 test_shell_wrapper_and_api_bypass_vectors_denied() {

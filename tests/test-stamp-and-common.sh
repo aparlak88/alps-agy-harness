@@ -2178,7 +2178,7 @@ EOF
   state_dir=$(harness_state_dir "$repo")
 
   # 1. Non-burning errors: exit 42 (missing claude) -> malformed output (exit 1) -> 3rd consecutive error trips exit 43
-  local out_e1 rc_e1=0 out_e2 rc_e2=0 out_e3 rc_e3=0 out_e4 rc_e4=0
+  local out_e1 rc_e1=0 out_e2 rc_e2=0 out_e3 rc_e3=0
   set +e
   out_e1=$(PATH="/usr/bin:/bin" HARNESS_CLAUDE_BIN="" "$STAMP_GATE" review --kind pre-pr --plan docs/p.md --allow-file src/a.py --workspace "$repo" 2>/dev/null)
   rc_e1=$?
