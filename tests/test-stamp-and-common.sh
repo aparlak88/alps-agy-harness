@@ -1499,7 +1499,7 @@ EOF
   git -C "$host_repo" commit -m "feat: add app" --quiet
   echo "v2" > "$host_repo/.agents/plugins/alps-agy-harness/plugin.json"
   git -C "$host_repo/.agents/plugins/alps-agy-harness" add plugin.json
-  git -C "$host_repo/.agents/plugins/alps-agy-harness" commit -m "v2" --quiet
+  git -C "$host_repo/.agents/plugins/alps-agy-harness" -c user.name="Harness Test" -c user.email="harness@test.local" commit -m "v2" --quiet
   assert_contains "$(git -C "$host_repo" status --porcelain)" ".agents/plugins/alps-agy-harness"
   dirty_sub_chk=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print("dirty" if harness_core._has_dirty_code_working_tree(Path(sys.argv[2])) else "clean")' "$REPO_ROOT/scripts/lib" "$host_repo")
   assert_eq "clean" "$dirty_sub_chk" "Modified .agents/plugins/... submodule gitlink must be exempt from _has_dirty_code_working_tree"

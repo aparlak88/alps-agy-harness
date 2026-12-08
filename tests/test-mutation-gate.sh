@@ -427,7 +427,7 @@ test_dirty_agents_submodule_gitlink_does_not_block_mutation_gate() {
   # Advance submodule pointer without committing gitlink in host repo (M .agents/plugins/alps-agy-harness)
   echo '{"v":2}' > "$r/.agents/plugins/alps-agy-harness/plugin.json"
   git -C "$r/.agents/plugins/alps-agy-harness" add plugin.json
-  git -C "$r/.agents/plugins/alps-agy-harness" commit -qm "sub v2"
+  git -C "$r/.agents/plugins/alps-agy-harness" -c user.name="Harness Test" -c user.email="harness@test.local" commit -qm "sub v2"
   assert_contains "$(git -C "$r" status --porcelain)" ".agents/plugins/alps-agy-harness"
 
   write_override "$r" "$FIX/stryker.json"
