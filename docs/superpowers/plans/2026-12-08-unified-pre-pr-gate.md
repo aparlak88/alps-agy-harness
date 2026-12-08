@@ -23,10 +23,10 @@
 
 ## Review Focus
 
-1. **`claude -p` veya `agy -p` geçici hatalarının tur hakkı yakmaması:** `exit 42` (`claude_unavailable`), `agy_error`, kirli çalışma ağacı (`dirtyWorkingTree`), inceleme sırasında değişen SHA (`staleDuringReview`) veya bozuk/eksik `VERDICT_JSON` (`verdict == "UNKNOWN"`) durumlarında `completedRounds` kesinlikle artmamalıdır (Task 2 testleriyle sabitlenir).
-2. **Hiç düzeltme commit'i atılmadan 2. turun harcanmaması:** 1. tur `FAIL` döndükten sonra `codeTreeSha` değişmeden `stamp-gate.sh review --kind pre-pr` tekrar çağrılırsa `exit 1` dönmeli ve 2. tur regresyon hakkı tüketilmemelidir (Task 2 testleriyle sabitlenir).
-3. **Devre kesici ve sonradan `quick_fix` suistimalinin `force_ask` ile kilitlenmesi:** Kabuk zinciri (`cd ... && ./scripts/stamp-gate.sh ...` veya `bash scripts/stamp-gate.sh ...`) içinde bile `--reset-rounds`, `--circuit-breaker-override` veya Spec/Plan ya da `pre-pr-review.json` bulunan bir dalda `quick-fix` / `track --class quick_fix` çağrısı `pre-command-guard.sh` tarafından `force_ask` ile yakalanmalıdır (Task 3 testleriyle sabitlenir).
-4. **Yerel `git merge` sırasında bağlı worktree (`linked worktree`) durum dizini keşfi:** Remote olmayan bir depoda `main` dalından özellik dalı merge edilirken hedef dal başka bir worktree'de açıksa `pr-review-pass.json` ve `track.json` hem ana hem bağlı worktree `.harness/state/<target_slug>/` dizininde doğru çözümlenmelidir (Task 3 testleriyle sabitlenir).
+1. **Geçici CLI hatalarının tur yakmaması ama sonsuz döngüye de girmemesi (`consecutiveErrors`):** `exit 42` (`claude_unavailable`), `agy_error`, kirli çalışma ağacı (`dirtyWorkingTree`) veya bozuk/eksik `VERDICT_JSON` (`status: "invalid_verdict_output"`) durumlarında `completedRounds` kesinlikle artmamalı; buna karşın ardışık çalıştırma/ayrıştırma hatası `consecutiveErrors >= 3` olduğunda `exit 43` ile devre kesici açılmalıdır (Task 2 testleriyle sabitlenir).
+2. **Döngü yaşam döngüsü (`PASS` sonrası yeni commit, rebase ve değişmemiş SHA):** 1. tur `FAIL` sonrası `codeTreeSha` değişmeden yeniden çağrı `exit 1` dönüp 2. turu harcamamalı; önceki döngü `latestVerdict == "PASS"` iken yeni commit atıldığında veya `round1.headOid` rebase nedeniyle `HEAD`'in atası olmaktan çıktığında yeni bir 1. Tur tam inceleme başlamalı; 2. tur `--allow-file` değerleri 1. tur `allowedFiles` listesiyle birleşmelidir (union) (Task 2 testleriyle sabitlenir).
+3. **Tamper-proof devre kesici, durum dosyası ve sonradan `quick_fix` kilitleri:** Manuel `pr-review --verdict PASS`, `--reset-rounds`, `--circuit-breaker-override`, korumalı `.harness/state/` dosyalarını silme/yönlendirme (`rm`/`>`) ve dalda farklı `track.json`, `pre-pr-review.json` veya `docs/superpowers/{specs,plans}/*` varken `quick-fix` çağrısı `pre-command-guard.sh` üzerinde `force_ask` (ve `pre-edit-guard.sh` üzerinde `.harness/state/` korumalı dosyalarına doğrudan yazmada `deny`) üretmelidir (Task 3 testleriyle sabitlenir).
+4. **Salt-okunur CLI diff görünürlüğü ve bağlı worktree (`linked worktree`) önceliği:** `run_external_review` tam diff'i `.harness/state/<slug>/pre-pr-diff.patch` (ve 2. turda `pre-pr-fix-diff.patch`) dosyasına yazarak `--tools Read,Grep,Glob` kısıtlı CLI'nin `ARG_MAX` sınırına çarpmadan tüm değişiklikleri okumasını sağlamalı; yerel `git merge` sırasında aktif bağlı worktree (`wt_for_branch`) varsa onun `.harness/state/<target_slug>` dizini ana çalışma alanına göre öncelikli olmalı ve dal adı yeniden kullanımında ata olmayan `track.json` `recordedHeadOid` yok sayılmalıdır (Task 2 ve Task 3 testleriyle sabitlenir).
 5. **`.harness-ignore` çalışma alanlarında Swarm kancasının pasif kalması:** `.harness-ignore` bulunan bir çalışma alanında `pre-subagent-guard.sh` `swarm` aracını engellememeli (`allow`), `.harness-ignore` yokken ise her `swarm` `action` değerini (`status`, `models`, `title`, `add`, `kill`, `model`) tam Türkçe hata metniyle `deny` etmelidir (Task 1 testleriyle sabitlenir).
 
 ---
@@ -122,14 +122,16 @@ git commit -m "refactor(swarm): remove swarm stack and enforce physical swarm ha
   - Constants:
     - `REVIEW_CIRCUIT_BREAKER_EXIT = 43`
     - `MAX_PRE_PR_REVIEW_ROUNDS = 2`
+    - `MAX_PRE_PR_CONSECUTIVE_ERRORS = 3`
+    - `PROTECTED_HARNESS_STATE_FILES = frozenset(("pr-review-pass.json", "pre-pr-review.json", "track.json", "ui-pass.json", "pr-audit-pending.json"))`
     - `VALID_TRACK_CLASSES = frozenset(("quick_fix", "bug_investigation", "small_change", "full_project", "pr_review", "entropy_sweep"))`
     - `VALID_PR_REVIEW_PROVIDERS = frozenset(("claude-cli", "agy-cli", "manual"))`
     - `REVIEW_PROFILES["pre-pr"] = {"claudeModel": "opus", "claudeEffort": "high", "agyClaudeModel": "claude-opus-5-5-high", "agyDefaultModel": "gemini-4-carbon-high", "stateFile": "pre-pr-review.json", "reportFile": "pre-pr-review.md"}`
   - Functions:
     - `track_register(workspace: Path, track_class: str, confidence: Optional[float] = None) -> tuple[bool, str, int]` (writes `.harness/state/<slug>/track.json` with `track`, `confidence`, `branch`, `recordedHeadOid`, `timestamp`)
-    - `get_branch_track(workspace: Path, state_dir: Optional[Path] = None) -> str` (returns validated `track` string from `track.json`, or `""`)
-    - `reset_pre_pr_rounds(workspace: Path) -> dict[str, Any]` (resets `completedRounds=0`, `circuitBreakerTripped=False`, `rounds=[]` in `pre-pr-review.json`)
-    - `pr_review_stamp_register(workspace: Path, verdict: str, critical: int, important: int, provider: str, model: str, effort: str = "", plan: str = "", allowed_files: Optional[list[str]] = None, round_num: int = 1, circuit_breaker_override: bool = False, override_reason: str = "") -> tuple[bool, str, int]` (writes `pr-review-pass.json`; rejects `PASS` if `critical != 0 or important != 0` or `codeTreeSha == "UNBORN"`; requires non-empty `override_reason` when `circuit_breaker_override=True`; clears `circuitBreakerTripped` in `pre-pr-review.json` when writing `PASS` with override)
+    - `get_branch_track(workspace: Path, state_dir: Optional[Path] = None, target_ref: str = "HEAD") -> str` (returns validated `track` string from `track.json` only when `recordedHeadOid` is `"UNBORN"` or an ancestor of `target_ref` via `git merge-base --is-ancestor`, else `""`)
+    - `reset_pre_pr_rounds(workspace: Path) -> dict[str, Any]` (resets `completedRounds=0`, `consecutiveErrors=0`, `circuitBreakerTripped=False`, `latestVerdict=""`, `allowedFiles=[]`, `rounds=[]` in `pre-pr-review.json`)
+    - `pr_review_stamp_register(workspace: Path, verdict: str, critical: int, important: int, provider: str, model: str, effort: str = "", plan: str = "", allowed_files: Optional[list[str]] = None, round_num: int = 1, circuit_breaker_override: bool = False, override_reason: str = "") -> tuple[bool, str, int]` (writes `pr-review-pass.json`; rejects `PASS` if `critical != 0 or important != 0` or `codeTreeSha == "UNBORN"`; when `provider == "manual"` and `verdict == "PASS"`, requires `circuit_breaker_override=True` and non-empty `override_reason`; clears `circuitBreakerTripped` and `consecutiveErrors` in `pre-pr-review.json` when writing `PASS`)
     - Extended `run_external_review(workspace: Path, kind: str, provider: str = "claude", model: str = "", effort: str = "", targets: Optional[list[str]] = None, auto_stamp: bool = False, plan: str = "", allowed_files: Optional[list[str]] = None, reset_rounds: bool = False) -> tuple[dict[str, Any], int]`
 - Produces in `scripts/stamp-gate.sh`:
   - `stamp-gate.sh track --class <class> [--confidence <0.0-1.0>] [--workspace <dir>]`
@@ -139,18 +141,18 @@ git commit -m "refactor(swarm): remove swarm stack and enforce physical swarm ha
 
 - [ ] **Step 1: Write failing unit/CLI tests in `tests/test-stamp-and-common.sh`**
 
-Add tests to `tests/test-stamp-and-common.sh` covering all Spec Section 5.1/5.2 contracts and Review Focus #1 & #2:
-- `test_track_and_quick_fix_stamp_registration`: `stamp-gate.sh quick-fix --confidence 0.95` and `stamp-gate.sh track --class small_change` write valid `track.json`; invalid `--class bogus` exits `1`.
-- `test_pr_review_stamp_validation_and_override`: `stamp-gate.sh pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --plan docs/p.md --allow-file src/a.py` writes `pr-review-pass.json` bound to `codeTreeSha`; `--verdict PASS --important 1` fails closed (`exit 1`); `--circuit-breaker-override` without `--reason` fails closed (`exit 1`), and with `--reason "approved"` clears `circuitBreakerTripped`.
+Add tests to `tests/test-stamp-and-common.sh` covering all Spec Section 5.1/5.2 contracts and Review Focus #1, #2 & #4:
+- `test_track_and_quick_fix_stamp_registration`: `stamp-gate.sh quick-fix --confidence 0.95` and `stamp-gate.sh track --class small_change` write valid `track.json`; invalid `--class bogus` exits `1`; non-ancestor `recordedHeadOid` on reused branch slug causes `get_branch_track` to ignore stale `track.json`.
+- `test_pr_review_stamp_validation_and_override`: `stamp-gate.sh pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --plan docs/p.md --allow-file src/a.py` writes `pr-review-pass.json` bound to `codeTreeSha`; `--verdict PASS --important 1` fails closed (`exit 1`); `--provider manual --verdict PASS` without `--circuit-breaker-override --reason "..."` fails closed (`exit 1`); with `--circuit-breaker-override --reason "approved"` writes `pr-review-pass.json` and clears `circuitBreakerTripped`.
 - `test_unified_pre_pr_two_round_circuit_breaker_and_non_burning_errors`:
   - Using mock `HARNESS_CLAUDE_BIN` / `HARNESS_AGY_BIN`:
-    1. `exit 42` (`claude` missing or nonzero exit) and malformed output without `VERDICT_JSON` (`verdict == "UNKNOWN"`) leave `completedRounds == 0`.
-    2. Dirty working tree does not auto-stamp `pr-review-pass.json` and does not increment `completedRounds`.
-    3. Clean Round 1 `FAIL` (`{"verdict":"FAIL","criticalCount":0,"importantCount":2,"summary":"r1 issues"}`) exits `0`, writes `pre-pr-review-round-1.md`, sets `completedRounds == 1` and `circuitBreakerTripped == false`, and records `--plan` / `--allow-file`.
+    1. `exit 42` (`claude` missing or nonzero exit) and malformed output without `VERDICT_JSON` (`status == "invalid_verdict_output"`, `exit 1`) leave `completedRounds == 0` while incrementing `consecutiveErrors`, and the 3rd consecutive error trips `exit 43` (`circuit_breaker_tripped`).
+    2. Dirty working tree exits `1` without invoking CLI, does not auto-stamp `pr-review-pass.json`, and does not increment `completedRounds`.
+    3. Clean Round 1 `FAIL` (`{"verdict":"FAIL","criticalCount":0,"importantCount":2,"summary":"r1 issues"}`) materializes `.harness/state/<slug>/pre-pr-diff.patch` before running CLI, exits `0`, writes `pre-pr-review-round-1.md`, sets `completedRounds == 1`, `consecutiveErrors == 0`, `circuitBreakerTripped == false`, and records `--plan` / `--allow-file`.
     4. Re-running `--kind pre-pr` on the **exact same `codeTreeSha`** (no fix commit yet) exits `1` and keeps `completedRounds == 1`.
-    5. After committing a fix (`SHA_2`), Round 2 prompt receives Regression-Only instructions + Round 1 report + `<round1Head>..HEAD` delta, inherits `plan` and `allowedFiles`, and when Round 2 returns `FAIL`, exits **`43`** with `status == "circuit_breaker_tripped"` and `circuitBreakerTripped == true`.
+    5. After committing a fix (`SHA_2`) and passing `--allow-file tests/new_test.py`, Round 2 materializes `.harness/state/<slug>/pre-pr-fix-diff.patch`, receives Regression-Only instructions pointing to `pre-pr-review-round-1.md` and `pre-pr-fix-diff.patch`, **unions** `allowedFiles` (`src/a.py` + `tests/new_test.py`), and when Round 2 returns `FAIL`, exits **`43`** with `status == "circuit_breaker_tripped"` and `circuitBreakerTripped == true`.
     6. Attempting Round 3 immediately exits **`43`** without invoking `HARNESS_CLAUDE_BIN`.
-    7. `--reset-rounds` resets `completedRounds == 0` and allows a fresh Round 1 `PASS` (`--auto-stamp`) to write `pr-review-pass.json` with inherited/supplied `allowedFiles` and `round == 1` (plus verify a 2-round `FAIL -> fix -> Round 2 PASS` writes `pr-review-pass.json` with `round == 2`).
+    7. `--reset-rounds` resets `completedRounds == 0`; verify both (a) Round 1 `PASS` -> new commit (`SHA_3`) automatically starts a fresh Round 1 cycle (`completedRounds` resets to `0` -> `1`) instead of regression mode, and (b) non-ancestor `round1.headOid` (simulated rebase/`git commit --amend`) resets `completedRounds` to a fresh Round 1 full review.
 
 - [ ] **Step 2: Run `tests/test-stamp-and-common.sh` to verify RED failure**
 
@@ -160,14 +162,20 @@ Expected: FAIL (`unknown subcommand: quick-fix` / `Unknown review kind 'pre-pr'`
 - [ ] **Step 3: Implement `track`, `pr-review`, and 2-round `pre-pr` review engine in `scripts/lib/harness_core.py` and `scripts/stamp-gate.sh`**
 
 - Update `_extract_verdict_json(output_text)` to accept `criticalCount`/`importantCount` (preferring them when present, falling back to `criticalGaps`/`importantGaps`) and normalize both pairs on the returned dict.
-- Implement `_build_pre_pr_review_prompt(workspace, round_num, targets, plan, allowed_files, round1_entry, round1_report_text)`:
-  - Round 1 (`mode="full"`): unified read-only audit of `<base>..HEAD` across (1) Intent, `allowedFiles` scope lock & Rule of Three, (2) Domain Canon & Clean Architecture + English `REMEDIATION:` + End-of-doc Glossary (explicitly excluding Walkthrough since Walkthrough is generated post-freeze), (3) 7-Surface Security, and (4) TDD Behavioral Rigor (when `requires_tdd_stamp(workspace)[0]` is True; `N/A` on docs-only diffs). Ends with `VERDICT_JSON: {"verdict":"PASS"|"FAIL","criticalCount":<int>,"importantCount":<int>,"summary":"<one sentence>"}`.
-  - Round 2 (`mode="regression"`): embeds `round1_report_text[:16384]` and `round1_entry["headOid"]..HEAD` diff file list/instructions, restricting evaluation strictly to Round 1 blocking finding closure and new Critical/Important regressions introduced by the fix diff.
-- Enforce pre-flight guards in `run_external_review` when `kind == "pre-pr"`:
+- Implement `_build_pre_pr_review_prompt(workspace, round_num, targets, plan, allowed_files, diff_patch_path, round1_report_path, fix_diff_patch_path)`:
+  - Before invoking CLI, write `git diff --name-status <mergeBase>..HEAD` + `git diff <mergeBase>..HEAD` to `.harness/state/<slug>/pre-pr-diff.patch` (and in Round 2 also `git diff --name-status <round1Head>..HEAD` + `git diff <round1Head>..HEAD` to `.harness/state/<slug>/pre-pr-fix-diff.patch`) so read-only `--tools Read,Grep,Glob` reviewers can `Read` full hunks and deleted files without hitting `agy --print=` `ARG_MAX`.
+  - Round 1 (`mode="full"`): instructs reviewer to `Read` `pre-pr-diff.patch` and changed workspace files across (1) Intent, `allowedFiles` scope lock & Rule of Three, (2) Domain Canon & Clean Architecture + English `REMEDIATION:` + End-of-doc Glossary (explicitly excluding Walkthrough since Walkthrough is generated post-freeze), (3) 7-Surface Security, and (4) TDD Behavioral Rigor (when `requires_tdd_stamp(workspace)[0]` is True; `N/A` on docs-only diffs). Ends with `VERDICT_JSON: {"verdict":"PASS"|"FAIL","criticalCount":<int>,"importantCount":<int>,"summary":"<one sentence>"}`.
+  - Round 2 (`mode="regression"`): instructs reviewer to `Read` `pre-pr-review-round-1.md` and `pre-pr-fix-diff.patch` (plus `pre-pr-diff.patch` if context is needed), restricting evaluation strictly to Round 1 blocking finding closure and new Critical/Important regressions introduced by the fix diff.
+- Enforce pre-flight and lifecycle guards in `run_external_review` when `kind == "pre-pr"`:
   - If `reset_rounds` is True, reset round state before evaluation.
-  - Check existing `pre-pr-review.json`: if `circuitBreakerTripped` or `completedRounds >= MAX_PRE_PR_REVIEW_ROUNDS`, return `({"status": "circuit_breaker_tripped", "kind": "pre-pr", "completedRounds": completed_rounds, "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS, "reason": "Pre-PR 2-round circuit breaker tripped; stop automatic retries and ask the user."}, REVIEW_CIRCUIT_BREAKER_EXIT)` immediately before invoking `claude` or `agy`.
+  - Lifecycle cycle check on existing `pre-pr-review.json`:
+    - If `latestVerdict == "PASS"` and `rounds` is non-empty and `pre_sha != rounds[-1]["codeTreeSha"]`, automatically start a fresh 2-round cycle (`completedRounds = 0`, `circuitBreakerTripped = False`, `rounds = []`, keeping inherited `plan`/`allowedFiles` unioned with new args).
+    - If `completedRounds == 1` (`latestVerdict == "FAIL"`) and `rounds[0]["headOid"]` is NOT an ancestor of `HEAD` (`git merge-base --is-ancestor`), reset to Round 1 Full Mode (`completedRounds = 0`, `rounds = []`).
+  - Check breaker: if `circuitBreakerTripped` or `completedRounds >= MAX_PRE_PR_REVIEW_ROUNDS` or `consecutiveErrors >= MAX_PRE_PR_CONSECUTIVE_ERRORS`, return `({"status": "circuit_breaker_tripped", ...}, REVIEW_CIRCUIT_BREAKER_EXIT)` immediately before invoking `claude` or `agy`.
   - Reject dirty working tree (`_has_dirty_code_working_tree(workspace)`) before burning a `pre-pr` round (`exit 1`), and if `completedRounds == 1` with `pre_sha == rounds[0]["codeTreeSha"]`, return `exit 1` instructing to commit batch fixes before Round 2.
-  - Only append a round and increment `completedRounds` when `parsed_verdict is not None` and `not stale_during_review` and `not dirty_working_tree`. If ` parsed_verdict is None`, return `exit 1` (`status: "invalid_verdict_output"`) without incrementing `completedRounds`.
+  - Union `allowedFiles` across rounds (`sorted(set(prev_allowed) | set(clean_allowed))`) and inherit `plan` if omitted in Round 2.
+  - On `claude_unavailable` (`42`), `agy_error` (`1`), or `parsed_verdict is None` (`status: "invalid_verdict_output"`, `1`), increment `consecutiveErrors` in `pre-pr-review.json` without incrementing `completedRounds`; if `consecutiveErrors >= MAX_PRE_PR_CONSECUTIVE_ERRORS`, set `circuitBreakerTripped = True` and return exit `43` (except return `42` on the first `claude_unavailable` if `consecutiveErrors < 3` so the 30s `agy` fallback still runs!).
+  - Only append a round, reset `consecutiveErrors = 0`, and increment `completedRounds` when `parsed_verdict is not None` and `not stale_during_review` and `not dirty_working_tree`.
   - When Round 2 completes with `verdict == "FAIL"`, set `circuitBreakerTripped = True` in `pre-pr-review.json` and return exit code `43`.
 - Wire `track-register`, `pr-review-stamp`, `pr-review-reset`, and extended `external-review` subparsers in `harness_core.py:main()` and corresponding `cmd_track`, `cmd_quick_fix`, `cmd_pr_review`, and `cmd_review` flags in `scripts/stamp-gate.sh`.
 
@@ -185,7 +193,7 @@ git commit -m "feat(pre-pr): add unified pre-pr review engine, 2-round circuit b
 
 ---
 
-### Task 3: PR / Yerel Merge Kancaları, `force_ask` Koruması ve Daemon `tree-state` Entegrasyonu
+### Task 3: PR / Yerel Merge Kancaları, Tamper-Proof `force_ask` Koruması ve Daemon `tree-state` Entegrasyonu
 
 **Files:**
 - Modify: `scripts/lib/harness_core.py`
@@ -193,18 +201,20 @@ git commit -m "feat(pre-pr): add unified pre-pr review engine, 2-round circuit b
 - Modify: `tests/test-command-hooks.sh`
 - Modify: `tests/test-edit-and-session-hooks.sh`
 - Modify: `tests/test-sidecar-daemon.sh`
+- Modify: `tests/test-plugin-bundle.sh`
 
 **Interfaces:**
-- Consumes from Task 2: `get_branch_track(workspace: Path, state_dir: Optional[Path] = None) -> str`, `pr-review-pass.json`, `pre-pr-review.json`, `track.json`.
+- Consumes from Task 2: `PROTECTED_HARNESS_STATE_FILES`, `get_branch_track(workspace: Path, state_dir: Optional[Path] = None, target_ref: str = "HEAD") -> str`, `pr-review-pass.json`, `pre-pr-review.json`, `track.json`.
 - Produces:
+  - Updated `evaluate_pre_edit`: denies direct `write_file` / `edit_file` targeting `.harness/state/**/<file>` where `<file>` is in `PROTECTED_HARNESS_STATE_FILES`.
   - Updated `verify_pr_stamps(workspace: Path, diff_files: Optional[list[str]] = None, config_dir: Optional[Path] = None, tdd_diff_files: Optional[list[str]] = None) -> tuple[bool, str]`:
     - Returns `(True, "")` when `get_branch_track(workspace) == "quick_fix"`.
-    - Otherwise verifies `pr-review-pass.json` (`verdict == "PASS"`, `criticalCount == 0`, `importantCount == 0`, `codeTreeSha == current_sha`) + conditional `ui-pass.json`.
+    - Otherwise verifies `pr-review-pass.json` (`verdict == "PASS"`, `criticalCount == 0`, `importantCount == 0`, `codeTreeSha == current_sha`) + conditional `ui-pass.json` (`canon-pass.json`, `security-pass.json`, `tdd-pass.json` removed from gate).
   - Updated `evaluate_pre_command`:
-    - `force_ask` guard on `stamp-gate.sh` (or `harness_core.py` direct invocation!) with `--reset-rounds`, `--circuit-breaker-override`, or `pr-review-reset`! (Catching both `stamp-gate.sh` and direct `python3 .../harness_core.py` prevents direct-Python bypass!)
-    - `force_ask` guard on `stamp-gate.sh quick-fix` / `track --class quick_fix` / `harness_core.py track-register --class quick_fix` when `<base>..HEAD` or working tree has `docs/superpowers/specs/*` or `docs/superpowers/plans/*` changes OR `.harness/state/<slug>/pre-pr-review.json` already exists.
-    - Updated `gh pr create` and remote-less local `git merge` into `main`/`master` using `pr-review-pass.json` (`allowedFiles` read from `pr-review-pass.json`) and `track.json == "quick_fix"` full Pre-PR + Walkthrough exemption (resolving linked worktree state dir on local `git merge`).
-  - Updated `compute_tree_and_stamp_state`, `build_session_start_payload`, and `daemon.py` `state_mtimes` (`prReviewStampStatus`, `prReviewStampValid`, `prReviewStampSha`, `track`, `prePrCircuitBreakerTripped`).
+    - `force_ask` guard on `stamp-gate.sh` or `harness_core.py` invocations with `pr-review` / `pr-review-stamp` (`--verdict PASS`), `--reset-rounds`, `--circuit-breaker-override`, or `pr-review-reset`, AND on shell deletion/move (`rm`, `unlink`, `mv`) or output redirection targeting `.harness/state` / `PROTECTED_HARNESS_STATE_FILES`.
+    - `force_ask` guard on `stamp-gate.sh quick-fix` / `track --class quick_fix` / `harness_core.py track-register --class quick_fix` when (1) existing `track.json` has a non-`quick_fix` track, (2) `pre-pr-review.json` already exists, or (3) `<base>..HEAD` or `git status --porcelain` has `docs/superpowers/specs/*` or `docs/superpowers/plans/*` changes.
+    - Updated `gh pr create` and remote-less local `git merge` into `main`/`master` using `pr-review-pass.json` (`allowedFiles` read from `pr-review-pass.json`) and `track.json == "quick_fix"` full Pre-PR + Walkthrough exemption (on local `git merge`, when active linked worktree `wt_for_branch` exists, `wt_for_branch/.harness/state/<target_slug>` takes strict precedence over `seg_ws/.harness/state/<target_slug>`).
+  - Updated `compute_tree_and_stamp_state`, `build_session_start_payload`, and `daemon.py` `state_mtimes` (removing `canonStamp*`, `securityStamp*`, `tddStamp*` from `tree-state.json`, `SessionStart` stale notices, and `state_mtimes`; adding `prReviewStampStatus`, `prReviewStampValid`, `prReviewStampSha`, `track`, `prePrCircuitBreakerTripped`).
 
 - [ ] **Step 1: Write failing hook and daemon tests in `tests/test-command-hooks.sh`, `tests/test-edit-and-session-hooks.sh`, and `tests/test-sidecar-daemon.sh`**
 
@@ -212,9 +222,12 @@ Update existing PR/merge stamp tests and add new tests covering Review Focus #3 
 - In `tests/test-command-hooks.sh`:
   - Update existing `gh pr create` and local `git merge` tests from `canon-pass` + `security-pass` + `tdd-pass` to `pr-review-pass.json` (+ conditional `ui-pass.json`).
   - Add `test_quick_fix_track_exempts_pr_stamps_and_walkthrough_on_pr_and_local_merge` (including linked worktree local merge and UI repo without `ui-pass.json`, while verifying dirty working tree and `main` branch are still denied and edited `.md` docs still require Technical Glossary).
-  - Add `test_circuit_breaker_and_late_quick_fix_force_ask_guards` verifying `decision == "force_ask"` for `--reset-rounds`, `--circuit-breaker-override`, direct `python3 scripts/lib/harness_core.py pr-review-reset`, and `stamp-gate.sh quick-fix` when a Spec/Plan file or `pre-pr-review.json` exists on the branch (and `decision == "allow"` on a clean `quick_fix` branch without Spec/Plan/`pre-pr-review.json`).
+  - Add `test_circuit_breaker_and_late_quick_fix_force_ask_guards` verifying `decision == "force_ask"` for manual `stamp-gate.sh pr-review --verdict PASS ...`, `--reset-rounds`, `--circuit-breaker-override`, direct `python3 scripts/lib/harness_core.py pr-review-reset`, `rm .harness/state/.../pre-pr-review.json`, and `stamp-gate.sh quick-fix` when a non-`quick_fix` `track.json`, a Spec/Plan file, or `pre-pr-review.json` exists on the branch (and `decision == "allow"` on a clean `quick_fix` branch).
 - In `tests/test-edit-and-session-hooks.sh` and `tests/test-sidecar-daemon.sh`:
+  - Add direct-edit tamper check in `tests/test-edit-and-session-hooks.sh` verifying `write_file` to `.harness/state/feat-x/pr-review-pass.json` or `track.json` returns `decision == "deny"` while `.harness/logs/last.log` remains `allow`.
   - Update stale-stamp `SessionStart` and daemon `tree-state.json` tests to assert `prReviewStampStatus` (`fresh` -> `stale` after code commit, untouched after Walkthrough commit), `track` propagation, suppression of stale notices when `track == "quick_fix"`, and `[PRE-PR CIRCUIT BREAKER]` notice when `circuitBreakerTripped == true`.
+- In `tests/test-plugin-bundle.sh`:
+  - Update the stamp step inside `test_end_to_end_simulated_feature_lifecycle` to use `pr-review-pass.json` (`stamp-gate.sh review --kind pre-pr --auto-stamp`) so all 9 suites remain green at the end of Task 3.
 
 - [ ] **Step 2: Run affected suites to verify RED failure**
 
@@ -235,27 +248,32 @@ Run:
 ./scripts/run-quiet.sh task3-cmd -- bash tests/test-command-hooks.sh
 ./scripts/run-quiet.sh task3-edit -- bash tests/test-edit-and-session-hooks.sh
 ./scripts/run-quiet.sh task3-daemon -- bash tests/test-sidecar-daemon.sh
+./scripts/run-quiet.sh task3-bundle -- bash tests/test-plugin-bundle.sh
 ```
-Expected: All 3 suites PASS.
+Expected: All 4 suites PASS.
 
 - [ ] **Step 5: Commit Task 3**
 
 ```bash
 git add scripts/lib/harness_core.py sidecars/harness-daemon/daemon.py \
-  tests/test-command-hooks.sh tests/test-edit-and-session-hooks.sh tests/test-sidecar-daemon.sh
+  tests/test-command-hooks.sh tests/test-edit-and-session-hooks.sh \
+  tests/test-sidecar-daemon.sh tests/test-plugin-bundle.sh
 git commit -m "feat(hooks,daemon): wire pr-review-pass gate, quick_fix exemption, and force_ask breaker guards"
 ```
 
 ---
 
-### Task 4: Kurallar, Skill'ler, `pr-auditor`, Dokümantasyon ve Uçtan Uca Paket Doğrulaması
+### Task 4: Kurallar, Skill'ler, Uzman Ajanlar, Şablonlar, Dokümantasyon ve Tam Paket Doğrulaması
 
 **Files:**
 - Modify: `rules/AGENTS.md`
 - Modify: `skills/harness-orchestrator/SKILL.md`
 - Modify: `skills/pre-pr-readiness/SKILL.md`
+- Modify: `skills/pre-pr-readiness/templates/walkthrough-template.md`
 - Modify: `skills/review-pr/SKILL.md`
 - Modify: `skills/domain-canon/SKILL.md`
+- Modify: `agents/canon-auditor.md`
+- Modify: `agents/security-reviewer.md`
 - Modify: `agents/pr-auditor.md`
 - Modify: `README.md`
 - Modify: `tests/test-rules-and-agents.sh`
@@ -286,7 +304,10 @@ Expected: FAIL (`AGENTS.md` still has old Section 10/11 text).
   - Replace Section 11 with Swarm Hard-Deny Policy: `/swarm` and `swarm` tool calls are unsupported and physically blocked with `"Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."`; all tasks execute through Section 1 (`jev_classify`).
 - `skills/pre-pr-readiness/SKILL.md`: rewrite steps into the exact post-freeze order (Step 0 `quick_fix` exemption check, Step 1 silent build/test, Step 2 conditional `stamp-gate.sh ui`, Step 3 unified 2-round `stamp-gate.sh review --kind pre-pr --auto-stamp` with batch fix & `exit 43` breaker, Step 4 `docs/parking-lot.md` resolved-item cleanup + `docs/walkthroughs/*.md` creation & commit, Step 5 `verify-pr-stamps` & `gh pr create`); remove Swarm rule box; preserve `## Teknik Terimler Sözlüğü` if present or valid frontmatter `< 24000` bytes.
 - `skills/harness-orchestrator/SKILL.md`: update route matrix (`quick_fix` uses `stamp-gate.sh quick-fix` and skips Pre-PR/Walkthrough, running automatic single-pass Post-PR `pr-auditor`), lifecycle completion section, external review section (`spec-plan` + 2-round `pre-pr`), and replace Section 8 Swarm orchestration with the Swarm unsupported rule.
-- `skills/review-pr/SKILL.md` & `agents/pr-auditor.md`: document single-pass Post-PR rule (at most 1 remediation commit + `git push` after `clear-pr-audit`, never re-entering a review loop) and `track.json == "quick_fix"` Dimension 7 Walkthrough `N/A (quick_fix exempt)` rule.
+- `skills/review-pr/SKILL.md`, `agents/pr-auditor.md`, `agents/canon-auditor.md`, `agents/security-reviewer.md`, `skills/pre-pr-readiness/templates/walkthrough-template.md`:
+  - Document single-pass Post-PR rule (at most 1 remediation commit + `git push` after `clear-pr-audit`, never re-entering a review loop) and `track.json == "quick_fix"` Dimension 7 Walkthrough `N/A (quick_fix exempt)` rule in `review-pr/SKILL.md` and `agents/pr-auditor.md`.
+  - Update `agents/canon-auditor.md` and `agents/security-reviewer.md` intro/gate descriptions to state they operate as **on-demand specialist subagents** (preserving all rubric/surface contract tokens and exact 6-field YAML frontmatter).
+  - Update `skills/pre-pr-readiness/templates/walkthrough-template.md` verification checklist to reference `pr-review-pass.json` (`stamp-gate.sh review --kind pre-pr --auto-stamp`) instead of mandatory `canon-pass.json` / `security-pass.json`.
 - `skills/domain-canon/SKILL.md` & `README.md`: align Pre-PR unified gate, `quick_fix` exemption, on-demand specialist agents, and Swarm unsupported policy (preserving `README.md` Mermaid diagrams and `## Teknik Terimler Sözlüğü`).
 
 - [ ] **Step 4: Run full 9-suite test runner to verify 100% GREEN**
@@ -298,7 +319,9 @@ Expected: `Overall Result: 9 passed, 0 failed, 9 total` (exit `0`).
 
 ```bash
 git add rules/AGENTS.md skills/harness-orchestrator/SKILL.md skills/pre-pr-readiness/SKILL.md \
-  skills/review-pr/SKILL.md skills/domain-canon/SKILL.md agents/pr-auditor.md README.md \
+  skills/pre-pr-readiness/templates/walkthrough-template.md \
+  skills/review-pr/SKILL.md skills/domain-canon/SKILL.md \
+  agents/canon-auditor.md agents/security-reviewer.md agents/pr-auditor.md README.md \
   tests/test-rules-and-agents.sh tests/test-plugin-bundle.sh
 git commit -m "docs(rules,skills): align unified pre-pr gate, quick_fix exemption, and swarm hard-deny"
 ```
