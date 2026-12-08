@@ -2,73 +2,207 @@
 # by scripts/lib/harness_core.py (see _load_parts). Not importable on its own.
 from __future__ import annotations
 
-def _run_doctor_checks_section2(add_check, cfg_dir, h_root, workspace):
-    # 2. Plugin Dependencies
-    def _plugin_entry_allows(plugin_name: str, include_only: Any, exclude: Any) -> bool:
-        def _pat_match(pat: str, target: str) -> bool:
-            if pat == target:
-                return True
-            try:
-                return bool(re.fullmatch(pat, target))
-            except re.error:
-                return False
+DOCTOR_PLUGIN_DEPS: tuple[dict[str, str], ...] = (
+    {
+        "name": "superpowers",
+        "description": "superpowers framework plugin",
+        "kind": "git",
+        "repo_url": "https://github.com/obra/superpowers.git",
+        "fix": "git clone https://github.com/obra/superpowers.git ~/.gemini/config/plugins/superpowers",
+    },
+    {
+        "name": "chrome-devtools-plugin",
+        "description": "chrome-devtools-plugin marketplace plugin",
+        "kind": "marketplace",
+        "target": "chrome-devtools-plugin@antigravity-plugins-official",
+        "catalog_id": "antigravity-plugins-official/plugin/chrome-devtools-plugin",
+        "fix": "agy plugin install chrome-devtools-plugin@antigravity-plugins-official",
+    },
+    {
+        "name": "firebase",
+        "description": "firebase marketplace plugin",
+        "kind": "marketplace",
+        "target": "firebase@antigravity-plugins-official",
+        "catalog_id": "antigravity-plugins-official/plugin/firebase",
+        "fix": "agy plugin install firebase@antigravity-plugins-official",
+    },
+    {
+        "name": "postman",
+        "description": "postman marketplace plugin",
+        "kind": "marketplace",
+        "target": "postman@antigravity-plugins-partners",
+        "catalog_id": "antigravity-plugins-partners/plugin/postman",
+        "fix": "agy plugin install postman@antigravity-plugins-partners",
+    },
+)
 
-        if isinstance(include_only, list) and include_only:
-            if not any(isinstance(p, str) and _pat_match(p, plugin_name) for p in include_only):
-                return False
-        if isinstance(exclude, list):
-            if any(isinstance(p, str) and _pat_match(p, plugin_name) for p in exclude):
-                return False
+
+def _resolve_doctor_bin(cmd: str) -> Optional[str]:
+    """Resolve an executable path from a command name or explicit absolute path."""
+    if not cmd:
+        return None
+    if os.path.isabs(cmd):
+        return cmd if os.path.isfile(cmd) and os.access(cmd, os.X_OK) else None
+    return shutil.which(cmd)
+
+
+def _normalize_plugin_identifier(raw: str) -> set[str]:
+    """Extract normalized plugin names from bare names, plugin@marketplace, catalog IDs, or paths."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return set()
+    names: set[str] = {cleaned}
+    if "@" in cleaned:
+        base = cleaned.split("@", 1)[0].strip()
+        if base:
+            names.add(base)
+    if "/" in cleaned:
+        tail = cleaned.rstrip("/").rsplit("/", 1)[-1].strip()
+        if tail:
+            names.add(tail)
+            if "@" in tail:
+                tail_base = tail.split("@", 1)[0].strip()
+                if tail_base:
+                    names.add(tail_base)
+    return names
+
+
+def _list_agy_installed_plugins(
+    agy_cmd: str = "agy",
+    cmd_runner: Optional[Callable[..., Any]] = None,
+) -> set[str]:
+    """Query ``agy plugin list --json`` and return normalized installed plugin identifiers.
+
+    Silently returns an empty set if ``agy`` is missing, fails, times out, or emits invalid JSON.
+    """
+    agy_path = _resolve_doctor_bin(agy_cmd)
+    if not agy_path:
+        return set()
+    if cmd_runner is not None:
+        res = cmd_runner([agy_path, "plugin", "list", "--json"])
+    else:
+        try:
+            res = subprocess.run([agy_path, "plugin", "list", "--json"], capture_output=True, text=True, timeout=10.0)
+        except Exception:
+            return set()
+    if res is None or res.returncode != 0:
+        return set()
+    raw_out = (res.stdout or "").strip()
+    if not raw_out:
+        return set()
+    try:
+        parsed = json.loads(raw_out)
+    except Exception:
+        return set()
+
+    entries: list[Any] = []
+    if isinstance(parsed, list):
+        entries = parsed
+    elif isinstance(parsed, dict) and isinstance(parsed.get("plugins"), list):
+        entries = parsed["plugins"]
+    else:
+        return set()
+
+    found: set[str] = set()
+    for item in entries:
+        if isinstance(item, str):
+            found.update(_normalize_plugin_identifier(item))
+        elif isinstance(item, dict):
+            if item.get("installed") is False:
+                continue
+            for key in ("name", "id", "pluginId", "catalogId", "catalog_id", "target", "dir", "path"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    found.update(_normalize_plugin_identifier(val))
+    return found
+
+
+def _plugin_entry_allows(plugin_name: str, include_only: Any, exclude: Any) -> bool:
+    def _pat_match(pat: str, target: str) -> bool:
+        if pat == target:
+            return True
+        try:
+            return bool(re.fullmatch(pat, target))
+        except re.error:
+            return False
+
+    if isinstance(include_only, list) and include_only:
+        if not any(isinstance(p, str) and _pat_match(p, plugin_name) for p in include_only):
+            return False
+    if isinstance(exclude, list):
+        if any(isinstance(p, str) and _pat_match(p, plugin_name) for p in exclude):
+            return False
+    return True
+
+
+def _is_plugin_installed(
+    name: str,
+    cfg_dir: Path,
+    workspace: Path,
+    agy_plugins: Optional[set[str]] = None,
+) -> bool:
+    """Detect whether a plugin is installed via directories, config/plugins.json, or agy CLI."""
+    if (cfg_dir / "plugins" / name).is_dir() or (workspace / ".agents" / "plugins" / name).is_dir():
         return True
+    if agy_plugins and name in agy_plugins:
+        return True
+    for base in (cfg_dir, workspace / ".agents"):
+        for fn in ("plugins.json", "config.json"):
+            fp = base / fn
+            if fp.is_file():
+                try:
+                    data = json.loads(fp.read_text(errors="replace"))
+                    if isinstance(data, dict):
+                        plugins_val = data.get("plugins")
+                        if isinstance(plugins_val, dict) and name in plugins_val:
+                            return True
+                        if isinstance(plugins_val, list):
+                            for p in plugins_val:
+                                if (isinstance(p, dict) and p.get("name") == name) or p == name:
+                                    return True
+                        entries_val = data.get("entries")
+                        if isinstance(entries_val, list):
+                            for entry in entries_val:
+                                if not isinstance(entry, dict):
+                                    continue
+                                raw_path = entry.get("path")
+                                if not isinstance(raw_path, str) or not raw_path.strip():
+                                    continue
+                                if not _plugin_entry_allows(name, entry.get("include_only"), entry.get("exclude")):
+                                    continue
+                                expanded_p = os.path.expanduser(raw_path.strip())
+                                if os.path.isabs(expanded_p):
+                                    cand_dirs = [Path(expanded_p)]
+                                else:
+                                    cand_dirs = [base.parent / expanded_p, base / expanded_p, workspace / expanded_p]
+                                for cdir in cand_dirs:
+                                    if (cdir / name).is_dir() or (cdir.name == name and cdir.is_dir()):
+                                        return True
+                    elif isinstance(data, list) and name in data:
+                        return True
+                except Exception:
+                    pass
+    return False
+
+
+def _run_doctor_checks_section2(
+    add_check,
+    cfg_dir,
+    h_root,
+    workspace,
+    _safe_cmd_run: Optional[Callable[..., Any]] = None,
+    agy_cmd: str = "agy",
+):
+    # 2. Plugin Dependencies
+    agy_plugins = _list_agy_installed_plugins(agy_cmd=agy_cmd, cmd_runner=_safe_cmd_run)
 
     def check_plugin(name: str) -> bool:
-        if (cfg_dir / "plugins" / name).is_dir() or (workspace / ".agents" / "plugins" / name).is_dir():
-            return True
-        for base in (cfg_dir, workspace / ".agents"):
-            for fn in ("plugins.json", "config.json"):
-                fp = base / fn
-                if fp.is_file():
-                    try:
-                        data = json.loads(fp.read_text(errors="replace"))
-                        if isinstance(data, dict):
-                            plugins_val = data.get("plugins")
-                            if isinstance(plugins_val, dict) and name in plugins_val:
-                                return True
-                            if isinstance(plugins_val, list):
-                                for p in plugins_val:
-                                    if (isinstance(p, dict) and p.get("name") == name) or p == name:
-                                        return True
-                            entries_val = data.get("entries")
-                            if isinstance(entries_val, list):
-                                for entry in entries_val:
-                                    if not isinstance(entry, dict):
-                                        continue
-                                    raw_path = entry.get("path")
-                                    if not isinstance(raw_path, str) or not raw_path.strip():
-                                        continue
-                                    if not _plugin_entry_allows(name, entry.get("include_only"), entry.get("exclude")):
-                                        continue
-                                    expanded_p = os.path.expanduser(raw_path.strip())
-                                    if os.path.isabs(expanded_p):
-                                        cand_dirs = [Path(expanded_p)]
-                                    else:
-                                        cand_dirs = [base.parent / expanded_p, base / expanded_p, workspace / expanded_p]
-                                    for cdir in cand_dirs:
-                                        if (cdir / name).is_dir() or (cdir.name == name and cdir.is_dir()):
-                                            return True
-                        elif isinstance(data, list) and name in data:
-                            return True
-                    except Exception:
-                        pass
-        return False
+        return _is_plugin_installed(name, cfg_dir=cfg_dir, workspace=workspace, agy_plugins=agy_plugins)
 
-    plugins_to_check = [
-        ("superpowers", "superpowers framework plugin", "git clone https://github.com/obra/superpowers.git ~/.gemini/config/plugins/superpowers"),
-        ("firebase", "firebase marketplace plugin", "agy plugin install firebase"),
-        ("postman", "postman marketplace plugin", "agy plugin install postman"),
-        ("chrome-devtools-plugin", "chrome-devtools-plugin marketplace plugin", "agy plugin install chrome-devtools-plugin"),
-    ]
-    for p_name, p_desc, p_fix in plugins_to_check:
+    for dep in DOCTOR_PLUGIN_DEPS:
+        p_name = dep["name"]
+        p_desc = dep["description"]
+        p_fix = dep["fix"]
         if check_plugin(p_name):
             add_check(p_name, "plugins", "OK", f"Plugin {p_name} is installed")
         else:

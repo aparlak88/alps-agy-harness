@@ -80,13 +80,14 @@ Harness kurulumundan önce geliştirme makinenizde aşağıdaki araçların kuru
    - POSIX `bash`, `jq`, `git`, `python3`, `uv`, `node` (`>= 20`).
    - GitHub CLI: `gh` (ve `gh auth status` ile doğrulanmış oturum).
 2. **Superpowers Eklentisi:**
-   - `agy plugin install https://github.com/obra/superpowers` (en az sürüm `v7.0.0`).
-3. **Marketplace Eklentileri:**
-   - **Chrome DevTools (Zorunlu):** `antigravity-plugins-official/plugin/chrome-devtools-plugin`
-   - **Firebase:** `antigravity-plugins-official/plugin/firebase`
-   - **Postman:** `antigravity-plugins-partners/plugin/postman`
-   - **Android CLI (Önerilen):** `antigravity-plugins-official/plugin/android-cli-plugin`
+   - `git clone https://github.com/obra/superpowers.git ~/.gemini/config/plugins/superpowers` (en az sürüm `v7.0.0`).
+3. **Marketplace Eklentileri (`agy plugin install <plugin>@<marketplace>`):**
+   - **Chrome DevTools (Zorunlu):** `agy plugin install chrome-devtools-plugin@antigravity-plugins-official`
+   - **Firebase:** `agy plugin install firebase@antigravity-plugins-official`
+   - **Postman:** `agy plugin install postman@antigravity-plugins-partners`
+   - **Android CLI (Önerilen):** `agy plugin install android-cli-plugin@antigravity-plugins-official`
    - **Impeccable (Opsiyonel — UI/Frontend Projeleri İçin Önerilen):** `npx impeccable install --scope=global` (kuruluysa ve dalda UI dosyası değişirse `ui-pass.json` sert PR/merge kapısı otomatik devreye girer; saf backend projelerinde tamamen pasiftir).
+   - > **Tek Komutla Otomatik Kurulum:** Eksik `superpowers` ve Marketplace eklentilerini idempotent biçimde kurmak için `./scripts/harness-doctor.sh --fix --only plugins --dry-run` ile önizleme yapıp `./scripts/harness-doctor.sh --fix --only plugins --yes` çalıştırabilirsiniz.
 
 ---
 
@@ -180,7 +181,19 @@ Makine tarafından okunabilir JSON çıktısı için:
 ./scripts/harness-doctor.sh --json
 ```
 
-Herhangi bir eksiklik olduğunda `harness-doctor` doğrudan kopyala-yapıştır hazır düzeltme komutları sunar.
+Eksik eklenti bağımlılıklarını (`superpowers`, `chrome-devtools-plugin`, `firebase`, `postman`) otomatik ve idempotent biçimde kurmak için:
+```bash
+# Yalnızca çalıştırılacak komutları önizle (değişiklik yapmaz)
+./scripts/harness-doctor.sh --fix --only plugins --dry-run
+
+# Onay sormadan eksik eklentileri kur ve doktor özetini yenile
+./scripts/harness-doctor.sh --fix --only plugins --yes
+
+# Eşdeğer alt komut kullanımı
+./scripts/harness-doctor.sh setup-deps --yes
+```
+
+Herhangi bir eksiklik olduğunda `harness-doctor` doğrudan kopyala-yapıştır hazır düzeltme komutları sunar; `--fix` mevcut kurulu eklentileri atlar, kullanıcı yapılandırmasını/gizli anahtarları asla ezmez ve oturum/UI onayı gereken bir Marketplace eklentisi CLI üzerinden kurulamazsa manuel kurulum yönlendirmesi verir.
 
 ---
 

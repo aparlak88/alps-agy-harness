@@ -854,6 +854,7 @@ EOF
   excl_json=$(TYPESAFE_API_KEY="test_key" \
               HARNESS_CONFIG_DIR="$mock_cfg" \
               HARNESS_GH_BIN="$mock_bin_dir/gh" \
+              HARNESS_AGY_BIN="$mock_bin_dir/no-agy" \
               PATH="$mock_bin_dir:$PATH" \
               "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json)
   local rc_excl=$?
@@ -1156,6 +1157,280 @@ EOF
   assert_eq "0" "$rc_ng" "Doctor must exit 0 on non-git workspace"
   assert_json_field "$non_git_json" '.checks[] | select(.name=="git_hooks") | .status' "INFO"
   assert_contains "$(printf '%s' "$non_git_json" | jq -r '.checks[] | select(.name=="git_hooks") | .message')" "Not a git repository"
+}
+
+test_harness_doctor_agy_plugin_list_json_detection() {
+  local tmp_repo mock_cfg mock_bin_dir
+  tmp_repo=$(make_temp_repo)
+  mock_cfg="$tmp_repo/mock-config"
+  mock_bin_dir="$tmp_repo/mock-bin"
+  mkdir -p "$mock_cfg/plugins/superpowers" "$mock_bin_dir"
+
+  cat <<'EOF' > "$mock_cfg/mcp_config.json"
+{
+  "mcpServers": {
+    "jev": {"command": "jev-mcp-keychain"},
+    "context7": {"command": "npx"},
+    "csharp-lsp": {"command": "csharp-lsp"},
+    "typescript-lsp": {"command": "ts"},
+    "playwright": {"command": "pw"},
+    "graphify": {"command": "graphify"},
+    "revenuecat": {"command": "rc"},
+    "filesystem": {"command": "fs"}
+  }
+}
+EOF
+  cat <<'EOF' > "$mock_bin_dir/gh"
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$mock_bin_dir/gh"
+  _write_mock_uv "$mock_bin_dir"
+
+  # 1. Mock agy returning Marketplace plugins via `agy plugin list --json`
+  cat <<'EOF' > "$mock_bin_dir/agy"
+#!/usr/bin/env bash
+if [ "$1" = "plugin" ] && [ "$2" = "list" ] && [ "$3" = "--json" ]; then
+  cat <<'JSON'
+[
+  {"name": "chrome-devtools-plugin@antigravity-plugins-official", "enabled": true},
+  {"id": "antigravity-plugins-official/plugin/firebase"},
+  {"name": "postman"}
+]
+JSON
+  exit 0
+fi
+exit 1
+EOF
+  chmod +x "$mock_bin_dir/agy"
+
+  local ok_json rc_ok=0
+  ok_json=$(TYPESAFE_API_KEY="test_key" \
+            HARNESS_CONFIG_DIR="$mock_cfg" \
+            HARNESS_GH_BIN="$mock_bin_dir/gh" \
+            HARNESS_AGY_BIN="$mock_bin_dir/agy" \
+            PATH="$mock_bin_dir:$PATH" \
+            "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json) || rc_ok=$?
+  assert_eq "0" "$rc_ok" "Doctor must detect Marketplace plugins from agy plugin list --json"
+  assert_json_field "$ok_json" '.checks[] | select(.name=="superpowers") | .status' "OK"
+  assert_json_field "$ok_json" '.checks[] | select(.name=="chrome-devtools-plugin") | .status' "OK"
+  assert_json_field "$ok_json" '.checks[] | select(.name=="firebase") | .status' "OK"
+  assert_json_field "$ok_json" '.checks[] | select(.name=="postman") | .status' "OK"
+
+  # 2. Broken agy (non-zero exit / invalid JSON) silently falls back to directory/config checks and emits verified Fix hints
+  cat <<'EOF' > "$mock_bin_dir/agy-broken"
+#!/usr/bin/env bash
+echo "not-json"
+exit 1
+EOF
+  chmod +x "$mock_bin_dir/agy-broken"
+
+  local fb_json rc_fb=0
+  fb_json=$(TYPESAFE_API_KEY="test_key" \
+            HARNESS_CONFIG_DIR="$mock_cfg" \
+            HARNESS_GH_BIN="$mock_bin_dir/gh" \
+            HARNESS_AGY_BIN="$mock_bin_dir/agy-broken" \
+            PATH="$mock_bin_dir:$PATH" \
+            "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --json) || rc_fb=$?
+  assert_eq "1" "$rc_fb" "Doctor must fall back cleanly when agy plugin list --json fails"
+  assert_json_field "$fb_json" '.checks[] | select(.name=="superpowers") | .status' "OK"
+  assert_json_field "$fb_json" '.checks[] | select(.name=="chrome-devtools-plugin") | .status' "FAIL"
+  assert_json_field "$fb_json" '.checks[] | select(.name=="chrome-devtools-plugin") | .fix' "Fix: agy plugin install chrome-devtools-plugin@antigravity-plugins-official"
+  assert_json_field "$fb_json" '.checks[] | select(.name=="firebase") | .fix' "Fix: agy plugin install firebase@antigravity-plugins-official"
+  assert_json_field "$fb_json" '.checks[] | select(.name=="postman") | .fix' "Fix: agy plugin install postman@antigravity-plugins-partners"
+}
+
+test_harness_doctor_fix_dry_run_idempotency_and_partial_failure() {
+  local tmp_repo mock_cfg mock_bin_dir call_log agy_state secret_key
+  tmp_repo=$(make_temp_repo)
+  mock_cfg="$tmp_repo/mock-config"
+  mock_bin_dir="$tmp_repo/mock-bin"
+  call_log="$tmp_repo/mock-calls.log"
+  agy_state="$tmp_repo/mock-agy-plugins.txt"
+  secret_key="ts_live_fix_secret_4242"
+  mkdir -p "$mock_cfg" "$mock_bin_dir"
+  mock_cfg="$(cd "$mock_cfg" && pwd)"
+  : > "$call_log"
+  : > "$agy_state"
+
+  # Existing user config that MUST NEVER be overwritten
+  cat <<'EOF' > "$mock_cfg/config.json"
+{"userSettings":{"theme":"dark"},"customSentinel":"keep-me-intact"}
+EOF
+  local orig_config
+  orig_config=$(cat "$mock_cfg/config.json")
+
+  cat <<'EOF' > "$mock_cfg/mcp_config.json"
+{
+  "mcpServers": {
+    "jev": {"command": "jev-mcp-keychain"},
+    "context7": {"command": "npx"},
+    "csharp-lsp": {"command": "csharp-lsp"},
+    "typescript-lsp": {"command": "ts"},
+    "playwright": {"command": "pw"},
+    "graphify": {"command": "graphify"},
+    "revenuecat": {"command": "rc"},
+    "filesystem": {"command": "fs"}
+  }
+}
+EOF
+  cat <<'EOF' > "$mock_bin_dir/gh"
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$mock_bin_dir/gh"
+  _write_mock_uv "$mock_bin_dir"
+
+  cat <<EOF > "$mock_bin_dir/mock-git"
+#!/usr/bin/env bash
+echo "git \$*" >> "$call_log"
+if [ "\$1" = "clone" ]; then
+  target="\$3"
+  if [ "\${MOCK_GIT_FAIL_CLONE:-0}" = "1" ]; then
+    mkdir -p "\$target"
+    echo "partial" > "\$target/partial.tmp"
+    echo "fatal: repository unavailable" >&2
+    exit 128
+  fi
+  mkdir -p "\$target"
+  exit 0
+fi
+exit 0
+EOF
+  chmod +x "$mock_bin_dir/mock-git"
+
+  cat <<EOF > "$mock_bin_dir/mock-agy"
+#!/usr/bin/env bash
+if [ "\$1" = "plugin" ] && [ "\$2" = "list" ] && [ "\$3" = "--json" ]; then
+  python3 -c '
+import json, sys
+items = [line.strip() for line in open(sys.argv[1]) if line.strip()]
+print(json.dumps([{"name": x} for x in items]))
+' "$agy_state"
+  exit 0
+fi
+if [ "\$1" = "plugin" ] && [ "\$2" = "install" ]; then
+  echo "agy \$*" >> "$call_log"
+  target="\$3"
+  if [ -n "\${MOCK_AGY_FAIL_TARGET:-}" ] && [ "\$target" = "\$MOCK_AGY_FAIL_TARGET" ]; then
+    echo "Error: login required in Antigravity IDE for \$target" >&2
+    exit 1
+  fi
+  echo "\$target" >> "$agy_state"
+  exit 0
+fi
+exit 1
+EOF
+  chmod +x "$mock_bin_dir/mock-agy"
+
+  # 1. --fix --dry-run --only plugins -> plans all 4, executes nothing, leaks no secrets
+  local dry_json rc_dry=0
+  dry_json=$(TYPESAFE_API_KEY="$secret_key" \
+             HARNESS_CONFIG_DIR="$mock_cfg" \
+             HARNESS_GH_BIN="$mock_bin_dir/gh" \
+             HARNESS_AGY_BIN="$mock_bin_dir/mock-agy" \
+             HARNESS_GIT_BIN="$mock_bin_dir/mock-git" \
+             PATH="$mock_bin_dir:$PATH" \
+             "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --fix --dry-run --only plugins --json) || rc_dry=$?
+  assert_eq "0" "$rc_dry" "Doctor --fix --dry-run must exit 0"
+  assert_json_field "$dry_json" ".mode" "dry-run"
+  assert_json_field "$dry_json" ".fixSummary.planned" "4"
+  assert_json_field "$dry_json" ".fixSummary.installed" "0"
+  assert_eq "" "$(cat "$call_log")" "Dry-run must not execute git clone or agy plugin install"
+  assert_not_contains "$dry_json" "$secret_key" "Dry-run output must never leak TYPESAFE_API_KEY"
+  [ ! -d "$mock_cfg/plugins/superpowers" ] || { echo "Dry-run must not create superpowers dir" >&2; return 1; }
+
+  # 2. Non-interactive --fix without --yes -> aborts cleanly without mutating
+  local abort_json rc_abort=0
+  abort_json=$(TYPESAFE_API_KEY="$secret_key" \
+               HARNESS_CONFIG_DIR="$mock_cfg" \
+               HARNESS_GH_BIN="$mock_bin_dir/gh" \
+               HARNESS_AGY_BIN="$mock_bin_dir/mock-agy" \
+               HARNESS_GIT_BIN="$mock_bin_dir/mock-git" \
+               PATH="$mock_bin_dir:$PATH" \
+               "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --fix --only plugins --json </dev/null) || rc_abort=$?
+  assert_eq "1" "$rc_abort" "Non-interactive --fix without --yes must exit 1"
+  assert_json_field "$abort_json" ".fixSummary.aborted" "4"
+  assert_eq "" "$(cat "$call_log")" "Aborted --fix must not execute any install commands"
+
+  # 3. --fix --only plugins --yes -> installs all 4, re-runs doctor, leaves config.json intact
+  local fix_json rc_fix=0
+  fix_json=$(TYPESAFE_API_KEY="$secret_key" \
+             HARNESS_CONFIG_DIR="$mock_cfg" \
+             HARNESS_GH_BIN="$mock_bin_dir/gh" \
+             HARNESS_AGY_BIN="$mock_bin_dir/mock-agy" \
+             HARNESS_GIT_BIN="$mock_bin_dir/mock-git" \
+             PATH="$mock_bin_dir:$PATH" \
+             "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --fix --only plugins --yes --json) || rc_fix=$?
+  assert_eq "0" "$rc_fix" "Doctor --fix --only plugins --yes must exit 0 when all plugins install"
+  assert_json_field "$fix_json" ".fixSummary.installed" "4"
+  assert_json_field "$fix_json" ".fixSummary.failed" "0"
+  assert_json_field "$fix_json" ".doctor.healthy" "true"
+  assert_json_field "$fix_json" '.doctor.checks[] | select(.name=="superpowers") | .status' "OK"
+  assert_json_field "$fix_json" '.doctor.checks[] | select(.name=="chrome-devtools-plugin") | .status' "OK"
+  assert_json_field "$fix_json" '.doctor.checks[] | select(.name=="firebase") | .status' "OK"
+  assert_json_field "$fix_json" '.doctor.checks[] | select(.name=="postman") | .status' "OK"
+  assert_not_contains "$fix_json" "$secret_key" "Fix output must never leak TYPESAFE_API_KEY"
+  assert_eq "$orig_config" "$(cat "$mock_cfg/config.json")" "User config.json must remain completely untouched"
+
+  local logged_calls
+  logged_calls=$(cat "$call_log")
+  assert_contains "$logged_calls" "git clone https://github.com/obra/superpowers.git $mock_cfg/plugins/superpowers"
+  assert_contains "$logged_calls" "agy plugin install chrome-devtools-plugin@antigravity-plugins-official"
+  assert_contains "$logged_calls" "agy plugin install firebase@antigravity-plugins-official"
+  assert_contains "$logged_calls" "agy plugin install postman@antigravity-plugins-partners"
+
+  # 4. Idempotency: re-running setup-deps --yes skips all 4 and executes zero install commands
+  : > "$call_log"
+  local idem_json rc_idem=0
+  idem_json=$(TYPESAFE_API_KEY="$secret_key" \
+              HARNESS_CONFIG_DIR="$mock_cfg" \
+              HARNESS_GH_BIN="$mock_bin_dir/gh" \
+              HARNESS_AGY_BIN="$mock_bin_dir/mock-agy" \
+              HARNESS_GIT_BIN="$mock_bin_dir/mock-git" \
+              PATH="$mock_bin_dir:$PATH" \
+              "$REPO_ROOT/scripts/harness-doctor.sh" setup-deps --workspace "$tmp_repo" --yes --json) || rc_idem=$?
+  assert_eq "0" "$rc_idem" "Idempotent setup-deps re-run must exit 0"
+  assert_json_field "$idem_json" ".fixSummary.installed" "0"
+  assert_json_field "$idem_json" ".fixSummary.skipped" "4"
+  assert_json_field "$idem_json" ".fixSummary.failed" "0"
+  assert_eq "" "$(cat "$call_log")" "Idempotent re-run must not invoke git clone or agy plugin install"
+
+  # 5. Partial failure: postman fails (UI login needed) and git clone fails (no half-state left)
+  local mock_cfg2="$tmp_repo/mock-config-partial"
+  mkdir -p "$mock_cfg2"
+  cp "$mock_cfg/mcp_config.json" "$mock_cfg2/mcp_config.json"
+  : > "$agy_state"
+  : > "$call_log"
+
+  local partial_json rc_partial=0
+  partial_json=$(TYPESAFE_API_KEY="$secret_key" \
+                 HARNESS_CONFIG_DIR="$mock_cfg2" \
+                 HARNESS_GH_BIN="$mock_bin_dir/gh" \
+                 HARNESS_AGY_BIN="$mock_bin_dir/mock-agy" \
+                 HARNESS_GIT_BIN="$mock_bin_dir/mock-git" \
+                 MOCK_GIT_FAIL_CLONE=1 \
+                 MOCK_AGY_FAIL_TARGET="postman@antigravity-plugins-partners" \
+                 PATH="$mock_bin_dir:$PATH" \
+                 "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --fix --only plugins --yes --json) || rc_partial=$?
+  assert_eq "1" "$rc_partial" "Partial failure must exit 1"
+  assert_json_field "$partial_json" ".fixSummary.installed" "2"
+  assert_json_field "$partial_json" ".fixSummary.failed" "2"
+  assert_json_field "$partial_json" '.actions[] | select(.name=="chrome-devtools-plugin") | .status' "installed"
+  assert_json_field "$partial_json" '.actions[] | select(.name=="firebase") | .status' "installed"
+  assert_json_field "$partial_json" '.actions[] | select(.name=="postman") | .status' "failed"
+  assert_json_field "$partial_json" '.actions[] | select(.name=="superpowers") | .status' "failed"
+  assert_contains "$(printf '%s' "$partial_json" | jq -r '.actions[] | select(.name=="postman") | .manualHint')" "antigravity-plugins-partners/plugin/postman"
+  assert_json_field "$partial_json" '.doctor.checks[] | select(.name=="chrome-devtools-plugin") | .status' "OK"
+  assert_json_field "$partial_json" '.doctor.checks[] | select(.name=="firebase") | .status' "OK"
+  assert_json_field "$partial_json" '.doctor.checks[] | select(.name=="postman") | .status' "FAIL"
+  assert_json_field "$partial_json" '.doctor.checks[] | select(.name=="superpowers") | .status' "FAIL"
+  [ ! -e "$mock_cfg2/plugins/superpowers" ] || { echo "Failed git clone must clean up partial superpowers directory" >&2; return 1; }
+
+  # 6. Invalid --only group -> exit 2
+  local bad_only_rc=0
+  "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$tmp_repo" --fix --only invalid-group --yes >/dev/null 2>&1 || bad_only_rc=$?
+  assert_eq "2" "$bad_only_rc" "Invalid --only group must exit 2"
 }
 
 run_tests "${1:-test_}"
