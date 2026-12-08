@@ -224,6 +224,33 @@ def _draft_profile_suggestions(records: list[dict[str, Any]]) -> list[dict[str, 
     return drafts
 
 
+def validate_retro_out_path(workspace: Path, raw_out: str) -> tuple[Optional[Path], str]:
+    """Validate ``retro --out`` path. Rejects ``.harness/state/<subdir>/``, ``.git/``, and ``.harness/mutation.json``."""
+    out_path = Path(raw_out) if raw_out else RETRO_DEFAULT_OUT
+    if not out_path.is_absolute():
+        out_path = workspace / out_path
+    try:
+        real_ws = Path(os.path.realpath(str(workspace)))
+        real_out = Path(os.path.realpath(str(out_path)))
+    except OSError as exc:
+        return None, f"Error: cannot resolve retro --out path: {exc}"
+    try:
+        rel_parts = [p.lower() for p in real_out.relative_to(real_ws).parts]
+    except ValueError:
+        rel_parts = []
+    if rel_parts:
+        if rel_parts[0] == ".git":
+            return None, f"Error: retro --out cannot target protected git path '{out_path}'"
+        if rel_parts[:2] == [".harness", "mutation.json"]:
+            return None, f"Error: retro --out cannot target protected config '{out_path}'"
+        if rel_parts[:2] == [".harness", "state"]:
+            if len(rel_parts) >= 4:
+                return None, f"Error: retro --out cannot write inside branch state directory '{out_path}'"
+            if len(rel_parts) == 3 and rel_parts[2] in PROTECTED_HARNESS_STATE_FILES:
+                return None, f"Error: retro --out cannot overwrite protected state file '{out_path}'"
+    return out_path, ""
+
+
 def retro_report(workspace: Path, last: int = 0) -> str:
     """Build the Markdown retro report from metrics. Pure text; writes nothing."""
     records = read_metrics(workspace)

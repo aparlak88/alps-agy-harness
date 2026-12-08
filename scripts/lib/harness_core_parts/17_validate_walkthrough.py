@@ -452,6 +452,8 @@ def compute_tree_and_stamp_state(workspace: Path, existing_cache: Optional[dict[
         mut_status = "missing"
     elif mut_data.get("status") not in ("pass", "skipped"):
         mut_status = "fail"
+    elif mut_data.get("status") == "skipped" and not str(mut_data.get("reason") or "").strip():
+        mut_status = "fail"
     else:
         mut_status = "fresh" if mut_sha and mut_sha == code_sha else "stale"
     active_track = get_branch_track(workspace, state_dir=state_dir) if state_dir.is_dir() else ""

@@ -19,7 +19,11 @@ TOTAL_JOBS="${HARNESS_TEST_JOBS:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     -j|--jobs)
-      TOTAL_JOBS="${2:-}"
+      if [ $# -lt 2 ]; then
+        echo "Option $1 requires a numeric argument" >&2
+        exit 2
+      fi
+      TOTAL_JOBS="$2"
       shift 2
       ;;
     --serial)

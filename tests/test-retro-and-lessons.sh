@@ -72,6 +72,16 @@ print(hc.compute_tree_and_stamp_state(ws)["mutationStampStatus"])
 EOF
 )"
   assert_eq "stale" "$out" "tree changed after stamp -> stale"
+
+  # skipped stamp without reason must report fail, not fresh
+  stamp_mutation_pass "$r"
+  jq 'del(.reason)' "$r/.harness/state/feat/mutation.json" > "$r/.harness/state/feat/mutation.json.new"
+  mv "$r/.harness/state/feat/mutation.json.new" "$r/.harness/state/feat/mutation.json"
+  out="$(hc_py "$r" <<'EOF'
+print(hc.compute_tree_and_stamp_state(ws)["mutationStampStatus"])
+EOF
+)"
+  assert_eq "fail" "$out" "skipped stamp without reason -> fail"
 }
 
 test_session_start_notice_names_stale_mutation_stamp() {
@@ -171,6 +181,23 @@ test_retro_rejects_bad_args() {
   rc=0
   "$STAMP_GATE" retro --workspace "$r" --bogus >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || { echo "unknown flag must fail" >&2; return 1; }
+}
+
+test_retro_rejects_protected_out_paths() {
+  local r; r="$(make_repo)"
+  mkdir -p "$r/.harness/state/feat"
+  printf '{"circuitBreakerTripped":true}\n' > "$r/.harness/state/feat/mutation-rounds.json"
+  local rc=0
+  "$STAMP_GATE" retro --workspace "$r" --out "$r/.harness/state/feat/mutation-rounds.json" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || { echo "retro --out into branch state dir must fail" >&2; return 1; }
+  assert_json_field "$r/.harness/state/feat/mutation-rounds.json" .circuitBreakerTripped true
+  rc=0
+  "$STAMP_GATE" retro --workspace "$r" --out "$r/.git/HEAD" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || { echo "retro --out into .git must fail" >&2; return 1; }
+  rc=0
+  "$STAMP_GATE" retro --workspace "$r" --out "$r/.harness/mutation.json" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || { echo "retro --out into .harness/mutation.json must fail" >&2; return 1; }
+  [ ! -e "$r/.harness/mutation.json" ] || { echo ".harness/mutation.json must not be created" >&2; return 1; }
 }
 
 test_retro_never_touches_protection_layers() {

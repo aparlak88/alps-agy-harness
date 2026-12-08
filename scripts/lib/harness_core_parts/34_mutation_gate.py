@@ -4,6 +4,7 @@ from __future__ import annotations
 
 MAX_MUTATION_ROUNDS = 2
 MAX_MUTATION_CONSECUTIVE_ERRORS = 3
+MIN_MUTATION_THRESHOLD = 70
 MUTATION_STAMP_FILE = "mutation.json"
 MUTATION_ROUNDS_FILE = "mutation-rounds.json"
 METRICS_FILENAME = "metrics.jsonl"
@@ -13,12 +14,13 @@ MAX_METRIC_SURVIVED = 20
 def append_metric(workspace: Path, record: dict[str, Any]) -> None:
     """Append one JSON line to ``.harness/metrics.jsonl`` (git-excluded). Best effort: never raises."""
     try:
-        state_dir = get_state_dir(workspace)  # also ensures .harness is git-excluded
+        get_state_dir(workspace)  # also ensures .harness is git-excluded
+        harness_dir = workspace / ".harness"
         line = json.dumps({**record, "ts": utc_now_iso()}, ensure_ascii=False, sort_keys=True)
-        with locked_state_file(state_dir, "metrics"):
-            with open(workspace / ".harness" / METRICS_FILENAME, "a", encoding="utf-8") as fh:
+        with locked_state_file(harness_dir, "metrics"):
+            with open(harness_dir / METRICS_FILENAME, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
-    except OSError:
+    except Exception:  # noqa: BLE001 - telemetry must never fail a gate
         pass
 
 
@@ -41,7 +43,16 @@ def read_metrics(workspace: Path) -> list[dict[str, Any]]:
 
 
 def _mutation_rounds_state(state_dir: Path) -> dict[str, Any]:
-    raw = read_json_file(state_dir / MUTATION_ROUNDS_FILE) or {}
+    rounds_path = state_dir / MUTATION_ROUNDS_FILE
+    exists_on_disk = os.path.exists(rounds_path) or os.path.islink(rounds_path)
+    raw = read_json_file(rounds_path)
+    if exists_on_disk and not isinstance(raw, dict):
+        return {
+            "completedRounds": MAX_MUTATION_ROUNDS,
+            "consecutiveErrors": MAX_MUTATION_CONSECUTIVE_ERRORS,
+            "circuitBreakerTripped": True,
+        }
+    raw = raw or {}
 
     def _nn(key: str) -> int:
         val = raw.get(key)
@@ -210,7 +221,7 @@ def mutation_gate_run(
 
 
 def _validate_mutation_stamp_data(mut_file: Path, expected_sha: str, prefix: str) -> tuple[bool, str]:
-    """Validate ``mutation.json``: status pass, or skipped with a non-empty reason, bound to ``codeTreeSha``."""
+    """Validate ``mutation.json``: status pass (score >= threshold >= 70), or skipped with reason, bound to ``codeTreeSha``."""
     if not mut_file.is_file():
         return (
             False,
@@ -222,6 +233,16 @@ def _validate_mutation_stamp_data(mut_file: Path, expected_sha: str, prefix: str
         return False, f"{prefix}: mutation.json status is '{status}' (expected pass or skipped)"
     if status == "skipped" and not str(data.get("reason") or "").strip():
         return False, f"{prefix}: mutation.json skipped stamp has no reason"
+    if status == "pass":
+        thresh = data.get("threshold")
+        score = data.get("score")
+        if not (isinstance(thresh, (int, float)) and not isinstance(thresh, bool) and thresh >= MIN_MUTATION_THRESHOLD):
+            return (
+                False,
+                f"{prefix}: mutation.json threshold ({thresh}) must be numeric and >= {MIN_MUTATION_THRESHOLD}",
+            )
+        if not (isinstance(score, (int, float)) and not isinstance(score, bool) and score >= thresh):
+            return False, f"{prefix}: mutation.json score ({score}) must be numeric and >= threshold ({thresh})"
     sha = str(data.get("codeTreeSha", ""))
     if sha != expected_sha:
         return (

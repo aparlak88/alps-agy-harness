@@ -148,6 +148,37 @@ def _check_stamp_gate_manipulation_guard(
                         "reason": "Manual 'pr-review --verdict PASS' stamp registration bypasses automated pre-pr review and requires explicit user confirmation.",
                     }
 
+    if (tool_kind == "stamp-gate" and subcmd == "mutation") or (
+        tool_kind == "harness-core" and subcmd == "mutation-gate"
+    ):
+        thresh_min_prefix = "--th" if tool_kind == "harness-core" else "--threshold"
+        llm_min_prefix = "--llm-r" if tool_kind == "harness-core" else "--llm-report"
+        for idx, tok in enumerate(clean_args[1:], start=1):
+            matched_llm, _llm_val = _match_long_flag(tok, "--llm-report", llm_min_prefix)
+            if matched_llm:
+                return {
+                    "decision": "force_ask",
+                    "reason": (
+                        "Self-attested mutation report (--llm-report) bypasses automated mutation tooling "
+                        "and requires explicit user confirmation."
+                    ),
+                }
+            matched_t, t_val = _match_long_flag(tok, "--threshold", thresh_min_prefix)
+            if matched_t:
+                resolved_t = t_val if t_val is not None else (clean_args[idx + 1] if idx + 1 < len(clean_args) else "")
+                try:
+                    t_num = float(resolved_t)
+                except ValueError:
+                    t_num = float("nan")
+                if not (t_num >= 70):
+                    return {
+                        "decision": "force_ask",
+                        "reason": (
+                            f"Lowering mutation gate threshold below 70 (--threshold {resolved_t}) "
+                            "requires explicit user confirmation."
+                        ),
+                    }
+
     is_quick_fix = tool_kind == "stamp-gate" and subcmd == "quick-fix"
     if not is_quick_fix and (
         (tool_kind == "stamp-gate" and subcmd == "track")

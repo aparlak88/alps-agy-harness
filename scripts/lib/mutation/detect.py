@@ -34,15 +34,23 @@ def _override(workspace, profiles):
     try:
         with open(path) as f:
             ov = json.load(f)
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError) as exc:
+        return {"_error": "malformed .harness/mutation.json: %s" % exc}
     if not isinstance(ov, dict):
-        return None
-    base = profiles.get(ov.get("profile") or ov.get("id") or "", {})
+        return {"_error": ".harness/mutation.json must be a JSON object"}
+    prof_name = ov.get("profile")
+    if prof_name is not None and not isinstance(prof_name, str):
+        return {"_error": ".harness/mutation.json 'profile' must be a string"}
+    ov_id = ov.get("id")
+    if ov_id is not None and not isinstance(ov_id, str):
+        return {"_error": ".harness/mutation.json 'id' must be a string"}
+    key = prof_name or ov_id or ""
+    base = profiles.get(key, {})
     merged = dict(base)
     merged.update({k: v for k, v in ov.items() if k != "profile"})
-    if "run" not in merged or "parser" not in merged or "report" not in merged:
-        return None
+    for req in ("run", "parser", "report"):
+        if not isinstance(merged.get(req), str) or not merged[req].strip():
+            return {"_error": ".harness/mutation.json missing or invalid required field '%s'" % req}
     merged.setdefault("id", "custom")
     merged.setdefault("check", "true")
     merged["_root"] = workspace

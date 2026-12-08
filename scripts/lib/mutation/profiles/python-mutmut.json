@@ -1,1 +1,1 @@
-{"id":"python-mutmut","detect":["pyproject.toml","setup.py","requirements.txt"],"check":"command -v mutmut","run":"mutmut run --paths-to-mutate {changed_files}; mutmut results > mutmut-report.txt","report":"mutmut-report.txt","parser":"mutmut"}
+{"id":"python-mutmut","detect":["pyproject.toml","setup.py","requirements.txt"],"check":"command -v mutmut","run":"mutmut run; mutmut results --all > mutmut-report.txt","report":"mutmut-report.txt","parser":"mutmut"}

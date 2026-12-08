@@ -252,10 +252,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.last < 0:
             print("Error: retro --last must be >= 0", file=sys.stderr)
             return 1
+        out_path, path_err = validate_retro_out_path(ws, args.out or "")
+        if path_err or out_path is None:
+            print(path_err, file=sys.stderr)
+            return 1
         report = retro_report(ws, args.last)
-        out_path = Path(args.out) if args.out else RETRO_DEFAULT_OUT
-        if not out_path.is_absolute():
-            out_path = ws / out_path
         try:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(report, encoding="utf-8")

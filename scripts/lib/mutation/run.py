@@ -14,22 +14,29 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import detect as detect_mod  # noqa: E402
 import parsers  # noqa: E402
 
-SRC_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cs", ".kt", ".kts", ".java", ".swift", ".py", ".go", ".rs")
-TEST_MARKS = ("/test/", "/tests/", "/__tests__/", ".test.", ".spec.", "test.", "tests.",
-              "spec.", "/androidtest/", "/uitests/")
+SRC_EXT = (
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cs", ".kt", ".kts", ".java",
+    ".swift", ".py", ".go", ".rs",
+    ".rb", ".php", ".dart", ".c", ".cc", ".cpp", ".h", ".hpp",
+    ".scala", ".ex", ".exs", ".sh", ".bash", ".zsh",
+)
+TEST_DIRS = ("/test/", "/tests/", "/__tests__/", "/androidtest/", "/uitests/")
+TEST_NAME_MARKERS = (".test.", ".spec.", "_test.", "_spec.")
 
 
 def is_source(path):
-    p = "/" + path.replace("\\", "/").lower()
-    if not p.endswith(SRC_EXT):
+    norm = "/" + path.replace("\\", "/")
+    low = norm.lower()
+    if not low.endswith(SRC_EXT):
         return False
-    base = p.rsplit("/", 1)[-1]
-    if "/node_modules/" in p or any(m in p for m in TEST_MARKS[:3] + TEST_MARKS[5:]):
+    if "/node_modules/" in low or any(d in low for d in TEST_DIRS):
         return False
-    if ".test." in base or ".spec." in base or base.startswith("test_"):
+    base_orig = norm.rsplit("/", 1)[-1]
+    base_low = base_orig.lower()
+    if base_low.startswith("test_") or any(m in base_low for m in TEST_NAME_MARKERS):
         return False
-    stem = base.rsplit(".", 1)[0]
-    return not (stem.endswith("test") or stem.endswith("tests") or stem.endswith("spec"))
+    stem_orig = base_orig.rsplit(".", 1)[0]
+    return not stem_orig.endswith(("Test", "Tests", "Spec"))
 
 
 def changed_files(ws, base):
@@ -79,7 +86,7 @@ _REPEAT_RE = re.compile(r"\{repeat:([^}]+)\}")
 
 def render_command(template, rel_files):
     quoted = [shlex.quote(f) for f in rel_files]
-    cmd = template.replace("{changed_files}", ",".join(rel_files))
+    cmd = template.replace("{changed_files}", shlex.quote(",".join(rel_files)))
     cmd = cmd.replace("{changed_files_space}", " ".join(quoted))
 
     def _expand_repeat(match):
@@ -124,12 +131,36 @@ def main(argv=None):
     ap.add_argument("--llm-fallback", action="store_true")
     ap.add_argument("--llm-report")
     args = ap.parse_args(argv)
+    if not (1 <= args.threshold <= 100):
+        return finish(
+            base_result(args, status="error", mode="error",
+                        reason="threshold must be between 1 and 100 (got %s)" % args.threshold),
+            args,
+            2,
+        )
     if args.threshold == int(args.threshold):
         args.threshold = int(args.threshold)
     ws = os.path.abspath(args.workspace)
 
     if args.llm_report:
         res = base_result(args, mode="llm", tool="llm")
+        files, _err = changed_files(ws, args.base)
+        if files is not None:
+            res["changedFiles"] = files
+        prof = detect_mod.detect(ws)
+        if isinstance(prof, dict) and "_error" in prof:
+            res.update(status="error", mode="error", reason=prof["_error"])
+            return finish(res, args, 2)
+        if prof is not None:
+            chk = subprocess.run(prof.get("check", "true"), shell=True, cwd=prof["_root"],
+                                 capture_output=True, text=True)
+            if chk.returncode == 0:
+                res.update(
+                    status="error",
+                    reason="real mutation tool is available (%s); --llm-report is only allowed when no tool is installed"
+                    % prof["id"],
+                )
+                return finish(res, args, 2)
         try:
             with open(args.llm_report) as f:
                 parsed = parsers.parse_llm(f.read())
@@ -139,11 +170,21 @@ def main(argv=None):
 
     files, err = changed_files(ws, args.base)
     if files is None:
-        return finish(base_result(args, reason="cannot compute changed files: " + err), args, 0)
+        return finish(
+            base_result(args, status="error", mode="error", reason="cannot compute changed files: " + err),
+            args,
+            2,
+        )
     if not files:
         return finish(base_result(args, reason="no changed source files", changedFiles=[]), args, 0)
 
     prof = detect_mod.detect(ws)
+    if isinstance(prof, dict) and "_error" in prof:
+        return finish(
+            base_result(args, status="error", mode="error", reason=prof["_error"], changedFiles=files),
+            args,
+            2,
+        )
     reason = None
     if prof is None:
         reason = "no mutation profile matched"

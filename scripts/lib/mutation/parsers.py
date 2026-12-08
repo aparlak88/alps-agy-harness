@@ -87,13 +87,25 @@ def parse_llm(text_or_obj):
     """Agent-provided {killed:int|list, survived:[{file,line,mutator}|...]}."""
     try:
         data = json.loads(text_or_obj) if isinstance(text_or_obj, str) else text_or_obj
+        if not isinstance(data, dict):
+            raise ValueError("expected JSON object")
         k = data["killed"]
+        if isinstance(k, bool):
+            raise ValueError("killed must be an integer or list")
         killed = len(k) if isinstance(k, list) else int(k)
+        if killed < 0:
+            return {"error": "llm report killed count must be >= 0", "tool": "llm"}
+        raw_survived = data.get("survived", [])
+        if not isinstance(raw_survived, list):
+            raise ValueError("survived must be a list")
         survived = []
-        for s in data.get("survived", []):
+        for s in raw_survived:
             s = s if isinstance(s, dict) else {"mutator": str(s)}
             survived.append({"file": s.get("file", ""), "line": int(s.get("line", 0)),
                              "mutator": s.get("mutator", "llm")})
+        total = killed + len(survived)
+        if 0 < total < 5:
+            return {"error": "llm report requires at least 5 mutants (got %d)" % total, "tool": "llm"}
         r = _result("llm", killed, survived, 0)
         if "score" in r:
             r["mode"] = "llm"

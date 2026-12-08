@@ -2,6 +2,7 @@
 # Alps AGY Harness - Mutation core tests (test-mutation-core.sh)
 set -euo pipefail
 
+# shellcheck source=/dev/null
 source "$(dirname "${BASH_SOURCE[0]}")/test-helpers.sh"
 
 MUT="$REPO_ROOT/scripts/lib/mutation"
@@ -158,9 +159,12 @@ test_run_source_extensions_and_test_exclusions() {
 import sys
 sys.path.insert(0, sys.argv[1])
 import run
-for ok in ("src/calc.py", "pkg/calc.go", "src/lib.rs"):
+for ok in ("src/calc.py", "pkg/calc.go", "src/lib.rs", "src/latest.ts", "src/contest.py", "src/inspec.ts", "app.rb"):
     assert run.is_source(ok), f"expected source: {ok}"
-for bad in ("src/test_calc.py", "src/calc_test.py", "pkg/calc_test.go", "tests/integration.rs", "tests/helper.py"):
+for bad in (
+    "src/test_calc.py", "src/calc_test.py", "pkg/calc_test.go", "tests/integration.rs",
+    "tests/helper.py", "src/foo.test.ts", "src/test_foo.py", "pkg/foo_test.go", "Tests/FooTests.swift", "FooTests.swift",
+):
     assert not run.is_source(bad), f"expected test excluded: {bad}"
 P
 }
@@ -250,6 +254,217 @@ test_run_llm_report_ingestion() {
   rc=0
   out="$(python3 "$MUT/run.py" --workspace "$r" --llm-report "$FIX/malformed.json")" || rc=$?
   assert_eq 2 "$rc"
+  # Negative killed count rejected
+  printf '{"killed":-3,"survived":[{"file":"src/a.ts","line":1,"mutator":"x"},{"file":"src/a.ts","line":2,"mutator":"y"}]}\n' > "$r/neg.json"
+  rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --llm-report "$r/neg.json")" || rc=$?
+  assert_eq 2 "$rc" "negative killed must return error"
+  assert_json_field "$out" .status error
+  # Fewer than 5 mutants rejected
+  printf '{"killed":3,"survived":[{"file":"src/a.ts","line":1,"mutator":"x"}]}\n' > "$r/small.json"
+  rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --llm-report "$r/small.json")" || rc=$?
+  assert_eq 2 "$rc" "< 5 mutants must return error"
+  assert_json_field "$out" .status error
+  assert_contains "$out" "at least 5"
+  # Rejected when a real mutation tool is available
+  write_override "$r" "$FIX/stryker.json" "true"
+  rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --llm-report "$FIX/llm-report.json")" || rc=$?
+  assert_eq 2 "$rc" "--llm-report must be rejected when real tool is available"
+  assert_json_field "$out" .status error
+  assert_contains "$out" "real mutation tool is available"
+}
+
+test_run_quotes_changed_files_against_shell_injection() {
+  local r; r="$(make_temp_repo)"
+  (
+    cd "$r"
+    mkdir -p src
+    echo 'export const x = 1;' > src/init.ts
+    git add -A && git commit -qm init
+    git checkout -qb feat
+    # shellcheck disable=SC2016
+    echo 'export const y = 2;' > 'src/a $(touch pwned).ts'
+    git add -A && git commit -qm inject
+  )
+  mkdir -p "$r/.harness"
+  jq -n --arg run "echo {changed_files} > seen.txt && mkdir -p reports/mutation && cp $FIX/stryker.json reports/mutation/mutation.json" \
+    '{profile:"ts-stryker",check:"true",run:$run}' > "$r/.harness/mutation.json"
+  local out rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main)" || rc=$?
+  assert_eq 0 "$rc" "quoted filename must run cleanly"
+  [ ! -e "$r/pwned" ] || { echo "shell injection occurred: pwned created" >&2; return 1; }
+  # shellcheck disable=SC2016
+  assert_contains "$(cat "$r/seen.txt")" 'src/a $(touch pwned).ts'
+}
+
+test_run_git_diff_failure_returns_error() {
+  local r; r="$(make_mut_repo)"
+  local out rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base nonexistent-base-ref)" || rc=$?
+  assert_eq 2 "$rc" "git diff failure must exit 2"
+  assert_json_field "$out" .status error
+}
+
+test_run_rejects_invalid_threshold() {
+  local r; r="$(make_mut_repo)"
+  local t out rc
+  for t in 0 -1 101; do
+    rc=0
+    out="$(python3 "$MUT/run.py" --workspace "$r" --base main --threshold "$t")" || rc=$?
+    assert_eq 2 "$rc" "threshold $t must exit 2"
+    assert_json_field "$out" .status error
+  done
+}
+
+test_run_malformed_override_fails_closed() {
+  local r; r="$(make_mut_repo)"
+  touch "$r/package.json"
+  mkdir -p "$r/.harness"
+  printf '{not valid json' > "$r/.harness/mutation.json"
+  local out rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main)" || rc=$?
+  assert_eq 2 "$rc" "malformed override must fail closed"
+  assert_json_field "$out" .status error
+  printf '{"profile":123}\n' > "$r/.harness/mutation.json"
+  rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main)" || rc=$?
+  assert_eq 2 "$rc" "non-string profile must fail closed"
+  assert_json_field "$out" .status error
+}
+
+test_parser_mutmut_text_v2_v3_and_malformed() {
+  python3 - "$MUT" <<'P'
+import sys
+sys.path.insert(0, sys.argv[1])
+import parsers
+
+v2 = """
+Killed
+----
+src/calc.py: 1, 2
+
+Survived
+----
+src/calc.py: 3
+
+Timeout
+----
+src/calc.py: 4
+"""
+r2 = parsers.parse_mutmut(v2)
+assert r2["score"] == 75 and r2["killed"] == 2 and r2["timeout"] == 1 and len(r2["survived"]) == 1, r2
+assert r2["survived"][0]["file"] == "src/calc.py", r2
+
+v3 = """
+calc.x_add__mutmut_1: killed
+calc.x_add__mutmut_2: killed
+calc.x_add__mutmut_3: survived
+calc.x_add__mutmut_4: timeout
+"""
+r3 = parsers.parse_mutmut(v3)
+assert r3["score"] == 75 and r3["killed"] == 2 and r3["timeout"] == 1 and len(r3["survived"]) == 1, r3
+
+bad = parsers.parse_mutmut("not a mutmut report at all")
+assert "error" in bad, bad
+P
+}
+
+test_render_command_all_placeholders() {
+  python3 - "$MUT" <<'P'
+import sys
+sys.path.insert(0, sys.argv[1])
+import run
+
+files = ["src/a b.ts", "src/c.ts"]
+assert run.render_command("tool --m {changed_files}", files) == "tool --m 'src/a b.ts,src/c.ts'"
+assert run.render_command("tool {changed_files_space}", files) == "tool 'src/a b.ts' src/c.ts"
+assert run.render_command("tool {repeat:--file}", files) == "tool --file 'src/a b.ts' --file src/c.ts"
+P
+}
+
+test_clean_stale_reports_and_resolve_report_path() {
+  local r; r="$(make_mut_repo)"
+  mkdir -p "$r/reports/mutation"
+  cp "$FIX/stryker.json" "$r/reports/mutation/mutation.json"
+  mkdir -p "$r/.harness"
+  # Run command does NOT produce a report; stale report must be cleaned before run -> error
+  jq -n '{profile:"ts-stryker",check:"true",run:"true"}' > "$r/.harness/mutation.json"
+  local out rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main)" || rc=$?
+  assert_eq 2 "$rc" "stale report must be deleted before run"
+  assert_json_field "$out" .status error
+
+  # resolve_report_path glob picks newest file
+  python3 - "$MUT" "$r" <<'P'
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+import run
+root = sys.argv[2]
+d = os.path.join(root, "globtest")
+os.makedirs(d, exist_ok=True)
+f1 = os.path.join(d, "old.json")
+f2 = os.path.join(d, "new.json")
+open(f1, "w").write("{}")
+os.utime(f1, (1000, 1000))
+open(f2, "w").write("{}")
+os.utime(f2, (2000, 2000))
+assert run.resolve_report_path(root, "globtest/*.json") == f2
+P
+}
+
+test_run_tool_timeout_returns_error() {
+  local r; r="$(make_mut_repo)"
+  mkdir -p "$r/.harness"
+  jq -n '{profile:"ts-stryker",check:"true",run:"sleep 5",timeout:1}' > "$r/.harness/mutation.json"
+  local out rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main)" || rc=$?
+  assert_eq 2 "$rc" "timeout must exit 2"
+  assert_json_field "$out" .status error
+  assert_contains "$out" "timed out"
+}
+
+test_parser_go_mutesting_tmp_prefix_and_hunk_line() {
+  python3 - "$MUT" <<'P'
+import sys
+sys.path.insert(0, sys.argv[1])
+import parsers
+
+txt = '''
+PASS "/tmp/go-mutesting-999/pkg/calc.go.0" (branch/if)
+FAIL "/tmp/go-mutesting-999/pkg/calc.go.1" (arithmetic/base)
+@@ -42,3 +42,3 @@
+-  return a + b
++  return a - b
+'''
+r = parsers.parse_go_mutesting(txt)
+assert r["killed"] == 1 and len(r["survived"]) == 1, r
+assert r["survived"][0]["file"] == "pkg/calc.go", r
+assert r["survived"][0]["line"] == 42, r
+P
+}
+
+test_parsers_no_coverage_counted_as_survived() {
+  python3 - "$MUT" <<'P'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import parsers
+
+stryker = json.dumps({"files": {"src/a.ts": {"mutants": [
+    {"status": "Killed", "mutatorName": "M1", "location": {"start": {"line": 1}}},
+    {"status": "NoCoverage", "mutatorName": "M2", "location": {"start": {"line": 5}}},
+]}}})
+rs = parsers.parse_stryker(stryker)
+assert rs["killed"] == 1 and len(rs["survived"]) == 1 and rs["score"] == 50, rs
+
+pit = """<mutations>
+  <mutation status="KILLED"><sourceFile>A.kt</sourceFile><lineNumber>1</lineNumber><mutator>p.M1</mutator></mutation>
+  <mutation status="NO_COVERAGE"><sourceFile>A.kt</sourceFile><lineNumber>9</lineNumber><mutator>p.M2</mutator></mutation>
+</mutations>"""
+rp = parsers.parse_pit(pit)
+assert rp["killed"] == 1 and len(rp["survived"]) == 1 and rp["score"] == 50, rp
+P
 }
 
 run_tests

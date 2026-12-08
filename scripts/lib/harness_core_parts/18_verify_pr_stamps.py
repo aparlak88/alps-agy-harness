@@ -280,6 +280,14 @@ def evaluate_pre_edit(
                     "Use scripts/stamp-gate.sh to manage gate stamps and track state."
                 ),
             }
+        if rel_lower == ".harness/mutation.json":
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Direct write/edit to protected harness config file '{rel_path}' is blocked. "
+                    "Ask the user to review and apply any .harness/mutation.json changes."
+                ),
+            }
         return {"decision": "allow"}
 
     if rel_path == ".superpowers" or rel_path.startswith(".superpowers/"):

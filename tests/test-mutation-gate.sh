@@ -4,9 +4,11 @@ set -euo pipefail
 
 # shellcheck source=/dev/null
 source "$(dirname "${BASH_SOURCE[0]}")/test-helpers.sh"
+export HARNESS_DISABLE_DAEMON=1
 
 STAMP_GATE="$REPO_ROOT/scripts/stamp-gate.sh"
 PRE_EDIT_GUARD="$REPO_ROOT/scripts/hooks/pre-edit-guard.sh"
+PRE_CMD_GUARD="$REPO_ROOT/scripts/hooks/pre-command-guard.sh"
 FIX="$REPO_ROOT/tests/fixtures/mutation"
 
 # Repo: main + feat branch changing src/a.ts (source) and a test file.
@@ -130,8 +132,12 @@ test_pass_after_one_fail_stamps_and_resets_rounds() {
   local rc=0
   gate "$r" --auto-stamp --threshold 80 >/dev/null || rc=$?
   assert_eq 1 "$rc"
+  # Round 2 passes by strengthening tests (100% score), NOT by lowering threshold
+  local strong="$r/strong-stryker.json"
+  jq '.files["src/a.ts"].mutants |= map(.status = "Killed")' "$FIX/stryker.json" > "$strong"
+  write_override "$r" "$strong"
   rc=0
-  gate "$r" --auto-stamp --threshold 70 >/dev/null || rc=$?
+  gate "$r" --auto-stamp --threshold 80 >/dev/null || rc=$?
   assert_eq 0 "$rc"
   assert_json_field "$(stamp_file "$r")" .status pass
   assert_json_field "$r/.harness/state/feat/mutation-rounds.json" .completedRounds 0
@@ -235,6 +241,14 @@ test_pre_edit_guard_protects_mutation_state_files() {
       | "$PRE_EDIT_GUARD")
     assert_json_field "$out" .decision deny "write to $fn must be denied"
   done
+  out=$(jq -nc --arg ws "$r" \
+    '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: ".harness/mutation.json", Content: "{}"}}}' \
+    | "$PRE_EDIT_GUARD")
+  assert_json_field "$out" .decision deny "write to .harness/mutation.json must be denied"
+  out=$(jq -nc --arg ws "$r" \
+    '{workspacePaths: [$ws], toolCall: {name: "edit_file", args: {Path: ".harness/mutation.json", Target: "a", Replacement: "b"}}}' \
+    | "$PRE_EDIT_GUARD")
+  assert_json_field "$out" .decision deny "edit of .harness/mutation.json must be denied"
 }
 
 test_metrics_line_appended_and_ignored() {
@@ -277,6 +291,83 @@ test_lessons_suggest_without_metrics_is_graceful() {
   out="$("$STAMP_GATE" lessons-suggest --workspace "$r")" || rc=$?
   assert_eq 0 "$rc"
   assert_contains "$out" "No metrics"
+}
+
+test_git_diff_failure_returns_error_and_never_stamps() {
+  local r; r="$(make_temp_repo)"
+  (
+    cd "$r"
+    git checkout -qb develop
+    mkdir -p src
+    echo 'export const a = 1;' > src/a.ts
+    git add -A && git commit -qm init
+    git branch -D main 2>/dev/null || true
+    git branch -D master 2>/dev/null || true
+    git checkout -qb feat
+    echo 'export const a = 2;' > src/a.ts
+    git add -A && git commit -qm change
+  )
+  local out rc=0
+  out="$(gate "$r" --auto-stamp)" || rc=$?
+  assert_eq 2 "$rc" "missing base branch must exit 2"
+  assert_json_field "$out" .status error
+  [ ! -f "$(stamp_file "$r")" ] || { echo "git diff error must never stamp" >&2; return 1; }
+}
+
+test_invalid_threshold_and_tampered_stamp_rejected() {
+  local r; r="$(make_gate_repo)"
+  write_override "$r" "$FIX/stryker.json"
+  local t rc
+  for t in 0 -1; do
+    rc=0; gate "$r" --auto-stamp --threshold "$t" >/dev/null || rc=$?
+    assert_eq 2 "$rc" "threshold $t must exit 2"
+    [ ! -f "$(stamp_file "$r")" ] || { echo "invalid threshold must never stamp" >&2; return 1; }
+  done
+  # Valid stamp then tamper threshold below 70 -> verify-pr-stamps rejects
+  gate "$r" --auto-stamp >/dev/null
+  pr_review_pass "$r"
+  local f; f="$(stamp_file "$r")"
+  jq '.threshold = 50' "$f" > "$f.new" && mv "$f.new" "$f"
+  rc=0
+  "$STAMP_GATE" verify-pr-stamps --workspace "$r" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || { echo "threshold < 70 in stamp must be rejected" >&2; return 1; }
+  # Tamper score < threshold -> verify-pr-stamps rejects
+  jq '.threshold = 80 | .score = 75' "$f" > "$f.new" && mv "$f.new" "$f"
+  rc=0
+  "$STAMP_GATE" verify-pr-stamps --workspace "$r" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || { echo "score < threshold in stamp must be rejected" >&2; return 1; }
+}
+
+test_pre_command_guard_force_asks_low_threshold_and_llm_report() {
+  local r; r="$(make_gate_repo)"
+  local out
+  out=$(jq -nc --arg ws "$r" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "./scripts/stamp-gate.sh mutation --auto-stamp --threshold 50"}}}' \
+    | "$PRE_CMD_GUARD")
+  assert_json_field "$out" .decision force_ask "low threshold must force_ask"
+  out=$(jq -nc --arg ws "$r" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "./scripts/stamp-gate.sh mutation --auto-stamp --threshold abc"}}}' \
+    | "$PRE_CMD_GUARD")
+  assert_json_field "$out" .decision force_ask "non-numeric threshold must force_ask"
+  out=$(jq -nc --arg ws "$r" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "./scripts/stamp-gate.sh mutation --auto-stamp --llm-report report.json"}}}' \
+    | "$PRE_CMD_GUARD")
+  assert_json_field "$out" .decision force_ask "--llm-report must force_ask"
+  out=$(jq -nc --arg ws "$r" \
+    '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "./scripts/stamp-gate.sh mutation --auto-stamp --threshold 75"}}}' \
+    | "$PRE_CMD_GUARD")
+  assert_json_field "$out" .decision allow "threshold >= 70 without --llm-report must allow"
+}
+
+test_corrupt_rounds_file_fails_closed_with_43() {
+  local r; r="$(make_gate_repo)"
+  write_override "$r" "$FIX/stryker.json"
+  mkdir -p "$r/.harness/state/feat"
+  printf 'not valid json\n' > "$r/.harness/state/feat/mutation-rounds.json"
+  local rc=0
+  gate "$r" --auto-stamp >/dev/null 2>&1 || rc=$?
+  assert_eq 43 "$rc" "corrupt mutation-rounds.json must fail closed with 43"
+  [ ! -f "$(stamp_file "$r")" ] || { echo "corrupt rounds file must never stamp" >&2; return 1; }
 }
 
 run_tests
