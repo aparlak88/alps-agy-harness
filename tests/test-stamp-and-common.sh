@@ -83,9 +83,8 @@ test_code_tree_sha_ignores_walkthrough_and_parking_lot_but_changes_on_src_and_le
     return 1
   fi
 
-  # Stamp canon and security PASS
-  "$STAMP_GATE" canon --verdict PASS --plan "docs/plans/plan.md" --allow-file "src/app.ts" --workspace "$repo"
-  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+  # Stamp pr-review PASS
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --plan "docs/plans/plan.md" --allow-file "src/app.ts" --workspace "$repo"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
   # Commit walkthrough -> tree-sha stays identical and verify-pr-stamps stays valid
@@ -121,8 +120,7 @@ test_code_tree_sha_ignores_walkthrough_and_parking_lot_but_changes_on_src_and_le
   assert_contains "$err_out" "codeTreeSha" "Failure stderr should mention stale codeTreeSha"
 
   # Re-stamp, then modify docs/canon/lessons.md -> tree-sha changes and verify-pr-stamps fails
-  "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
-  "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --workspace "$repo"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
   mkdir -p "$repo/docs/canon"
@@ -579,82 +577,92 @@ test_verify_pr_stamps_missing_and_fail_verdicts() {
   git -C "$repo" add main.ts
   git -C "$repo" commit -m "init" --quiet
 
-  # Missing both stamps -> fail
+  # Missing pr-review-pass.json -> fail
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must fail when stamps are missing" >&2
+    echo "verify-pr-stamps must fail when pr-review-pass.json is missing" >&2
     return 1
   fi
 
-  # Only canon PASS -> still missing security -> fail
+  # Legacy canon/security/tdd stamps alone must NOT satisfy verify-pr-stamps
   "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
-  if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must fail when security-pass.json is missing" >&2
-    return 1
-  fi
-
-  # Security FAIL -> fail
-  "$STAMP_GATE" security --verdict FAIL --critical 0 --important 1 --workspace "$repo"
-  if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must fail when security verdict is FAIL" >&2
-    return 1
-  fi
-
-  # Security PASS, Canon FAIL -> fail
   "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
-  "$STAMP_GATE" canon --verdict FAIL --workspace "$repo"
+  "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --workspace "$repo"
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must fail when canon verdict is FAIL" >&2
+    echo "verify-pr-stamps must fail when pr-review-pass.json is missing even if legacy stamps exist" >&2
     return 1
   fi
 
-  # Both PASS -> pass
-  "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
-  "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+  # pr-review FAIL -> fail
+  "$STAMP_GATE" pr-review --verdict FAIL --critical 0 --important 1 --provider claude-cli --model opus --workspace "$repo"
+  if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
+    echo "verify-pr-stamps must fail when pr-review-pass.json verdict is FAIL" >&2
+    return 1
+  fi
 
-  # TDD-C1: Forged security-pass.json variations MUST all be rejected by verify-pr-stamps
+  # Remove legacy stamps and stamp pr-review PASS -> pass
   local state_dir forged_err
   state_dir=$(harness_state_dir "$repo")
-  local valid_sec valid_code_sha
-  valid_sec=$(cat "$state_dir/security-pass.json")
-  valid_code_sha=$("$STAMP_GATE" tree-sha --workspace "$repo")
+  rm -f "$state_dir/canon-pass.json" "$state_dir/security-pass.json" "$state_dir/tdd-pass.json"
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
+  "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
-  # (a) PASS with criticalCount: 1
-  jq -c '.criticalCount = 1' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  # Forged pr-review-pass.json variations MUST all be rejected by verify-pr-stamps
+  local valid_pr
+  valid_pr=$(cat "$state_dir/pr-review-pass.json")
+
+  # (a) FAIL with 0/0 counts
+  jq -c '.verdict = "FAIL" | .criticalCount = 0 | .importantCount = 0' <<<"$valid_pr" > "$state_dir/pr-review-pass.json"
+  if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+    echo "verify-pr-stamps must reject FAIL 0/0 pr-review-pass.json" >&2; return 1
+  fi
+  assert_contains "$forged_err" "pr-review-pass.json verdict"
+
+  # (b) PASS with criticalCount: 1
+  jq -c '.criticalCount = 1' <<<"$valid_pr" > "$state_dir/pr-review-pass.json"
   if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
     echo "verify-pr-stamps must reject forged PASS with criticalCount=1" >&2; return 1
   fi
   assert_contains "$forged_err" "non-zero criticalCount or importantCount" "Expected count error for forged criticalCount=1"
 
-  # (b) PASS with boolean importantCount: true
-  jq -c '.importantCount = true' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  # (c) PASS with boolean importantCount: true
+  jq -c '.importantCount = true' <<<"$valid_pr" > "$state_dir/pr-review-pass.json"
   if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
     echo "verify-pr-stamps must reject forged PASS with boolean importantCount" >&2; return 1
   fi
   assert_contains "$forged_err" "non-zero criticalCount or importantCount" "Expected count error for boolean importantCount"
 
-  # (c) PASS with string criticalCount: "0"
-  jq -c '.criticalCount = "0"' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  # (d) PASS with string criticalCount: "0"
+  jq -c '.criticalCount = "0"' <<<"$valid_pr" > "$state_dir/pr-review-pass.json"
   if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
     echo "verify-pr-stamps must reject forged PASS with string criticalCount" >&2; return 1
   fi
   assert_contains "$forged_err" "non-zero criticalCount or importantCount" "Expected count error for string criticalCount"
 
-  # (d) Legacy stamp containing only codeTreeSha without securityTreeSha
-  jq -c --arg csha "$valid_code_sha" 'del(.securityTreeSha) | .codeTreeSha = $csha' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  # (e) Missing codeTreeSha
+  jq -c 'del(.codeTreeSha)' <<<"$valid_pr" > "$state_dir/pr-review-pass.json"
   if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
-    echo "verify-pr-stamps must reject legacy security-pass.json lacking securityTreeSha" >&2; return 1
+    echo "verify-pr-stamps must reject pr-review-pass.json lacking codeTreeSha" >&2; return 1
   fi
-  assert_contains "$forged_err" "security-pass.json securityTreeSha" "Expected securityTreeSha mismatch for legacy stamp"
+  assert_contains "$forged_err" "pr-review-pass.json codeTreeSha"
 
-  # (e) Wrong securityTreeSha even with matching codeTreeSha
-  jq -c --arg csha "$valid_code_sha" '.securityTreeSha = "0000000000000000000000000000000000000000" | .codeTreeSha = $csha' <<<"$valid_sec" > "$state_dir/security-pass.json"
+  # (f) Wrong codeTreeSha
+  jq -c '.codeTreeSha = "0000000000000000000000000000000000000000"' <<<"$valid_pr" > "$state_dir/pr-review-pass.json"
   if forged_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
-    echo "verify-pr-stamps must reject mismatched securityTreeSha" >&2; return 1
+    echo "verify-pr-stamps must reject mismatched codeTreeSha" >&2; return 1
   fi
-  assert_contains "$forged_err" "security-pass.json securityTreeSha" "Expected securityTreeSha mismatch error"
+  assert_contains "$forged_err" "pr-review-pass.json codeTreeSha"
 
-  # Restore valid stamp -> verify passes again
-  printf '%s\n' "$valid_sec" > "$state_dir/security-pass.json"
+  # (g) quick_fix track exempts missing/stale pr-review-pass.json in verify-pr-stamps, whereas small_change does not
+  "$STAMP_GATE" track --class small_change --workspace "$repo"
+  if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
+    echo "small_change track must still reject stale pr-review-pass.json" >&2; return 1
+  fi
+  "$STAMP_GATE" quick-fix --workspace "$repo"
+  "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+
+  # Restore valid stamp on non-quick_fix track -> verify passes again
+  "$STAMP_GATE" track --class small_change --workspace "$repo"
+  printf '%s\n' "$valid_pr" > "$state_dir/pr-review-pass.json"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 }
 
@@ -939,9 +947,7 @@ test_ui_stamp_web_detect_enforcement_and_native_p0_p1_validation() {
   echo "export class Order {}" > "$repo/src/Order.cs"
   git -C "$repo" add src/Order.cs
   git -C "$repo" commit -m "feat: backend order" --quiet
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Order.cs"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Order.cs"
 
   cat << 'EOF' > "$mock_bin"
 #!/usr/bin/env bash
@@ -957,9 +963,7 @@ EOF
   echo "<section class='hero'><h1>Hello</h1></section>" > "$repo/src/app/Hero.html"
   git -C "$repo" add src/app/Hero.html
   git -C "$repo" commit -m "feat: add Hero.html" --quiet
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Order.cs" --allow-file "src/app/Hero.html"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Order.cs" --allow-file "src/app/Hero.html"
 
   # Without Impeccable installed -> verify-pr-stamps passes without ui-pass.json
   HARNESS_CONFIG_DIR="$mock_cfg" env -u HARNESS_IMPECCABLE_BIN -u HARNESS_IMPECCABLE_SKILL_DIR \
@@ -1038,9 +1042,7 @@ EOF
   echo "<section class='hero'><h1>Updated</h1></section>" > "$repo/src/app/Hero.html"
   git -C "$repo" add src/app/Hero.html
   git -C "$repo" commit -m "feat: update Hero.html" --quiet
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Order.cs" --allow-file "src/app/Hero.html"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Order.cs" --allow-file "src/app/Hero.html"
 
   local stale_err
   if stale_err=$(HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" \
@@ -1049,6 +1051,12 @@ EOF
     return 1
   fi
   assert_contains "$stale_err" "ui-pass.json codeTreeSha"
+
+  # 6b. quick_fix track exempts missing/stale ui-pass.json even when Web UI changed and Impeccable is installed
+  "$STAMP_GATE" quick-fix --workspace "$repo"
+  HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" \
+    "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+  "$STAMP_GATE" track --class small_change --workspace "$repo"
 
   # 7. Native SwiftUI change with SKILL.md only (no web files) requires ui-pass.json and passes without binary detector
   local native_repo native_skill_dir
@@ -1063,9 +1071,7 @@ EOF
   echo "struct PaywallView {}" > "$native_repo/Sources/Features/PaywallView.swift"
   git -C "$native_repo" add Sources/Features/PaywallView.swift
   git -C "$native_repo" commit -m "feat: add PaywallView" --quiet
-  "$STAMP_GATE" canon --workspace "$native_repo" --verdict PASS --allow-file "Sources/Features/PaywallView.swift"
-  "$STAMP_GATE" security --workspace "$native_repo" --verdict PASS --critical 0 --important 0
-  "$STAMP_GATE" tdd --workspace "$native_repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$native_repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "Sources/Features/PaywallView.swift"
 
   if HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_SKILL_DIR="$native_skill_dir" \
       "$STAMP_GATE" verify-pr-stamps --workspace "$native_repo" >/dev/null 2>&1; then
@@ -1271,28 +1277,24 @@ EOF
   fi
   [ ! -f "$state_dir/tdd-pass.json" ] || { echo "Rejected tdd PASS must not write tdd-pass.json" >&2; return 1; }
 
-  # 7. verify-pr-stamps requires fresh tdd-pass.json on code changes; modifying code invalidates it
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Math.ts" --allow-file "tests/Math.test.ts"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
+  # 7. verify-pr-stamps requires fresh pr-review-pass.json (not tdd-pass.json); modifying code invalidates it
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must fail when tdd-pass.json is missing on code branch" >&2
+    echo "verify-pr-stamps must fail when pr-review-pass.json is missing on code branch" >&2
     return 1
   fi
 
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Math.ts" --allow-file "tests/Math.test.ts"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
   echo "export const double = (n: number) => n + n;" > "$repo/src/Math.ts"
   git -C "$repo" add src/Math.ts
   git -C "$repo" commit -m "refactor: double implementation" --quiet
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Math.ts" --allow-file "tests/Math.test.ts"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
-  local stale_tdd_err
-  if stale_tdd_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
-    echo "verify-pr-stamps must reject stale tdd-pass.json after code commit" >&2
+  local stale_pr_err
+  if stale_pr_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+    echo "verify-pr-stamps must reject stale pr-review-pass.json after code commit" >&2
     return 1
   fi
-  assert_contains "$stale_tdd_err" "tdd-pass.json codeTreeSha"
+  assert_contains "$stale_pr_err" "pr-review-pass.json codeTreeSha"
 
   # 8. C1 & I1: --auto-stamp refuses FAIL (even 0/0), PASS with critical/important gaps, boolean gaps, missing/malformed VERDICT_JSON, and mid-review commits
   for bad_output in \
@@ -1353,8 +1355,6 @@ EOF
     echo "review with leading '-' model must fail" >&2
     return 1
   fi
-  "$STAMP_GATE" canon --workspace "$repo" --verdict PASS --allow-file "src/Math.ts" --allow-file "tests/Math.test.ts"
-  "$STAMP_GATE" security --workspace "$repo" --verdict PASS --critical 0 --important 0
   "$STAMP_GATE" tdd --workspace "$repo" --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --file "src/Math.ts" --file "tests/Math.test.ts"
   assert_json_field "$state_dir/tdd-pass.json" ".criticalGaps" "0"
   assert_json_field "$state_dir/tdd-pass.json" ".importantGaps" "0"
@@ -1363,25 +1363,26 @@ EOF
   assert_json_field "$state_dir/tdd-pass.json" ".auditedFiles[1]" "tests/Math.test.ts"
   assert_json_field "$state_dir/tdd-pass.json" ".codeTreeSha" "$("$STAMP_GATE" tree-sha --workspace "$repo")"
 
-  # 10. C2: verify-pr-stamps rejects FAIL 0/0, PASS with importantGaps=1, PASS with boolean gaps, and corrupt JSON (each unmasked)
-  "$STAMP_GATE" tdd --workspace "$repo" --verdict FAIL --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet
+  # 10. C2: verify-pr-stamps rejects FAIL 0/0, PASS with importantCount=1, PASS with boolean criticalCount, and corrupt JSON in pr-review-pass.json
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict FAIL --critical 0 --important 0 --provider claude-cli --model opus
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must reject FAIL 0/0 tdd-pass.json" >&2
+    echo "verify-pr-stamps must reject FAIL 0/0 pr-review-pass.json" >&2
     return 1
   fi
-  jq -c '.verdict = "PASS" | .criticalGaps = 0 | .importantGaps = 1' "$state_dir/tdd-pass.json" > "$state_dir/tdd-pass.json.tmp" && mv "$state_dir/tdd-pass.json.tmp" "$state_dir/tdd-pass.json"
+  "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus
+  jq -c '.verdict = "PASS" | .criticalCount = 0 | .importantCount = 1' "$state_dir/pr-review-pass.json" > "$state_dir/pr-review-pass.json.tmp" && mv "$state_dir/pr-review-pass.json.tmp" "$state_dir/pr-review-pass.json"
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must reject importantGaps=1 in tdd-pass.json" >&2
+    echo "verify-pr-stamps must reject importantCount=1 in pr-review-pass.json" >&2
     return 1
   fi
-  jq -c '.verdict = "PASS" | .criticalGaps = false | .importantGaps = 0' "$state_dir/tdd-pass.json" > "$state_dir/tdd-pass.json.tmp" && mv "$state_dir/tdd-pass.json.tmp" "$state_dir/tdd-pass.json"
+  jq -c '.verdict = "PASS" | .criticalCount = false | .importantCount = 0' "$state_dir/pr-review-pass.json" > "$state_dir/pr-review-pass.json.tmp" && mv "$state_dir/pr-review-pass.json.tmp" "$state_dir/pr-review-pass.json"
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must reject boolean criticalGaps in tdd-pass.json" >&2
+    echo "verify-pr-stamps must reject boolean criticalCount in pr-review-pass.json" >&2
     return 1
   fi
-  printf '{corrupt-json\n' > "$state_dir/tdd-pass.json"
+  printf '{corrupt-json\n' > "$state_dir/pr-review-pass.json"
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-    echo "verify-pr-stamps must reject corrupt tdd-pass.json" >&2
+    echo "verify-pr-stamps must reject corrupt pr-review-pass.json" >&2
     return 1
   fi
 
@@ -1470,7 +1471,7 @@ EOF
   assert_eq "1" "$(printf '%s\n' "$dot_chk" | jq '.files | length')" "Only .github/workflows/ci.yml should remain non-exempt"
   assert_json_field "$dot_chk" ".files[0]" ".github/workflows/ci.yml" "Dotfile prefix must be preserved intact"
 
-  local del_repo
+  local del_repo del_tdd_chk
   del_repo=$(make_temp_repo)
   mkdir -p "$del_repo/src"
   echo "export const x = 1;" > "$del_repo/src/Old.ts"
@@ -1479,12 +1480,15 @@ EOF
   git -C "$del_repo" checkout -b "feat/delete-only" --quiet
   git -C "$del_repo" rm -f src/Old.ts --quiet
   git -C "$del_repo" commit -m "refactor: delete Old.ts" --quiet
-  "$STAMP_GATE" canon --workspace "$del_repo" --verdict PASS --allow-file "src/Old.ts"
-  "$STAMP_GATE" security --workspace "$del_repo" --verdict PASS --critical 0 --important 0
+  del_tdd_chk=$(python3 -B -c 'import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; req, files = harness_core.requires_tdd_stamp(Path(sys.argv[2])); print(json.dumps({"req": req, "files": files}))' "$REPO_ROOT/scripts/lib" "$del_repo")
+  assert_json_field "$del_tdd_chk" ".req" "true" "Deletion-only code branch must still require TDD evaluation inside pre-pr review"
+  assert_json_field "$del_tdd_chk" ".files[0]" "src/Old.ts"
   if "$STAMP_GATE" verify-pr-stamps --workspace "$del_repo" >/dev/null 2>&1; then
-    echo "Deletion-only code branch must still require tdd-pass.json" >&2
+    echo "Deletion-only code branch must require pr-review-pass.json in verify-pr-stamps" >&2
     return 1
   fi
+  "$STAMP_GATE" pr-review --workspace "$del_repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --allow-file "src/Old.ts"
+  "$STAMP_GATE" verify-pr-stamps --workspace "$del_repo"
 }
 
 test_stamp_gate_removed_swarm_cli_subcommands() {
@@ -1574,9 +1578,8 @@ EOF
   git -C "$repo" add scripts sidecars rules agents hooks src
   git -C "$repo" commit -m "feat: add runtime surfaces" --quiet
 
-  "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
   "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
-  "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
 
   local state_dir sec_sha_initial code_sha_initial
   state_dir=$(harness_state_dir "$repo")
@@ -1584,6 +1587,7 @@ EOF
   code_sha_initial=$("$STAMP_GATE" tree-sha --workspace "$repo")
   assert_eq "$sec_sha_initial" "$(harness_security_tree_sha "$repo")" "CLI security-tree-sha must match common.sh helper"
   assert_json_field "$state_dir/security-pass.json" ".securityTreeSha" "$sec_sha_initial" "security-pass.json must bind securityTreeSha"
+  assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "true"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
   # 3. Modify/add ONLY excluded paths -> codeTreeSha changes, securityTreeSha stays identical!
@@ -1603,21 +1607,22 @@ EOF
     echo "tests/* and docs/superpowers/* edits MUST still alter codeTreeSha" >&2
     return 1
   fi
+  assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "true"
 
-  # Before re-stamping canon/tdd, verify-pr-stamps fails ONLY due to canon codeTreeSha
-  local stale_canon_err=""
-  if stale_canon_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
-    echo "verify-pr-stamps must fail when canon codeTreeSha is stale" >&2
+  # Before re-stamping pr-review, verify-pr-stamps fails due to pr-review-pass.json codeTreeSha
+  local stale_pr_err=""
+  if stale_pr_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+    echo "verify-pr-stamps must fail when pr-review-pass.json codeTreeSha is stale" >&2
     return 1
   fi
-  assert_contains "$stale_canon_err" "canon-pass.json codeTreeSha" "Expected stale canon-pass.json error after test/doc commit"
+  assert_contains "$stale_pr_err" "pr-review-pass.json codeTreeSha" "Expected stale pr-review-pass.json error after test/doc commit"
 
-  # Re-stamp ONLY canon & tdd (leaving security-pass.json untouched) -> verify-pr-stamps PASSES!
-  "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
-  "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
+  # Re-stamp ONLY pr-review (leaving security-pass.json untouched) -> verify-pr-stamps and security-scope both stay valid!
+  "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
+  assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "true"
 
-  # 4. Modifying runtime/enforcement files MUST invalidate securityTreeSha and block verify-pr-stamps
+  # 4. Modifying runtime/enforcement files MUST invalidate securityTreeSha (security-scope) and codeTreeSha (verify-pr-stamps)
   local surf
   for surf in "scripts/guard.sh" "sidecars/daemon.py" "rules/AGENTS.md" "agents/security-reviewer.md" "hooks/hooks.json"; do
     printf '# change\n' >> "$repo/$surf"
@@ -1627,15 +1632,16 @@ EOF
       echo "Changing runtime surface $surf must change securityTreeSha" >&2
       return 1
     fi
-    "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
-    "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
-    local sec_err=""
-    if sec_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
-      echo "verify-pr-stamps must fail when runtime surface $surf changed without re-stamping security" >&2
+    assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "false"
+    local pr_err=""
+    if pr_err=$("$STAMP_GATE" verify-pr-stamps --workspace "$repo" 2>&1); then
+      echo "verify-pr-stamps must fail when runtime surface $surf changed without re-stamping pr-review" >&2
       return 1
     fi
-    assert_contains "$sec_err" "security-pass.json securityTreeSha" "Failure must report stale security-pass.json securityTreeSha after touching $surf"
+    assert_contains "$pr_err" "pr-review-pass.json codeTreeSha"
     "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+    "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
+    assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "true"
     "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
     sec_sha_initial=$("$STAMP_GATE" security-tree-sha --workspace "$repo")
   done
@@ -1664,13 +1670,14 @@ EOF
       echo "Near-miss path $nm_file MUST change securityTreeSha" >&2
       return 1
     fi
-    "$STAMP_GATE" canon --verdict PASS --workspace "$repo"
-    "$STAMP_GATE" tdd --verdict PASS --critical-gaps 0 --important-gaps 0 --provider claude-cli --model sonnet --effort high --workspace "$repo"
+    assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "false"
     if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
-      echo "verify-pr-stamps must fail after modifying near-miss $nm_file without re-stamping security" >&2
+      echo "verify-pr-stamps must fail after modifying near-miss $nm_file without re-stamping pr-review" >&2
       return 1
     fi
     "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
+    "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
+    assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "true"
     "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
     sec_sha_initial="$cur_sec_py"
   done
