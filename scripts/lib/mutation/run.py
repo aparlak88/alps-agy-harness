@@ -50,14 +50,21 @@ def changed_files(ws, base):
     return files, ""
 
 
-def filter_profile_files(files, prof):
+def filter_profile_files(ws, files, prof):
+    root_abs = os.path.abspath(prof["_root"])
+    ws_abs = os.path.abspath(ws)
+    in_root = []
+    for f in files:
+        f_abs = os.path.abspath(os.path.join(ws_abs, f))
+        if f_abs == root_abs or f_abs.startswith(root_abs + os.sep):
+            in_root.append(f)
     exts = prof.get("extensions")
     if not isinstance(exts, list) or not exts:
-        return list(files)
+        return in_root
     ext_tuple = tuple(str(e).lower() for e in exts if isinstance(e, str) and e)
     if not ext_tuple:
-        return list(files)
-    return [f for f in files if f.lower().endswith(ext_tuple)]
+        return in_root
+    return [f for f in in_root if f.lower().endswith(ext_tuple)]
 
 
 def finish(res, args, code):
@@ -83,6 +90,11 @@ def judge(res, parsed, args):
     if "error" in parsed:
         res.update(status="error", reason=parsed["error"], tool=parsed.get("tool"))
         return 2
+    if parsed.get("no_mutants"):
+        res.update(status="skipped", mode="skipped", score=None, tool=parsed.get("tool"),
+                   survived=[], killed=0, timeout=0,
+                   reason="no mutatable code in changed files (0 mutants)")
+        return 0
     res.update(score=parsed["score"], tool=parsed["tool"], mode=parsed["mode"],
                survived=parsed["survived"], killed=parsed["killed"], timeout=parsed["timeout"])
     ok = parsed["score"] >= args.threshold
@@ -182,7 +194,7 @@ def main(argv=None):
             res.update(status="error", mode="error", reason=prof["_error"])
             return finish(res, args, 2)
         if prof is not None:
-            tool_files_llm = filter_profile_files(files, prof)
+            tool_files_llm = filter_profile_files(ws, files, prof)
             uncovered_llm = [f for f in files if f not in tool_files_llm]
             if tool_files_llm and not uncovered_llm:
                 try:
@@ -228,7 +240,7 @@ def main(argv=None):
     if prof is None:
         reason = "no mutation profile matched"
     else:
-        tool_files = filter_profile_files(files, prof)
+        tool_files = filter_profile_files(ws, files, prof)
         if not tool_files:
             reason = "no changed files match profile %s extensions" % prof["id"]
         else:
@@ -288,10 +300,19 @@ def main(argv=None):
     res = base_result(args, mode="tool", tool=prof["id"], changedFiles=tool_files)
     try:
         try:
-            subprocess.run(cmd, shell=True, cwd=root, capture_output=True, text=True,
-                           timeout=int(prof.get("timeout", 1800)))
+            proc = subprocess.run(cmd, shell=True, cwd=root, capture_output=True, text=True,
+                                  timeout=int(prof.get("timeout", 1800)))
         except subprocess.TimeoutExpired:
             res.update(status="error", reason="mutation tool timed out")
+            return finish(res, args, 2)
+        allowed_codes = prof.get("allowedExitCodes", [0, 1])
+        if proc.returncode not in allowed_codes:
+            res.update(
+                status="error",
+                mode="error",
+                reason="mutation tool crashed with unexpected exit code %d (allowed: %s)"
+                % (proc.returncode, allowed_codes),
+            )
             return finish(res, args, 2)
         report = resolve_report_path(root, report_pattern)
         if not report:

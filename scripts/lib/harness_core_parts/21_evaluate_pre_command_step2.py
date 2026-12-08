@@ -336,6 +336,19 @@ def _evaluate_pre_command_step2(base_common_dir, branch_pipeline_entry, branch_p
                             )
                             if not ui_ok:
                                 return ("R", ({"decision": "deny", "reason": ui_err}), None)
+
+                        mut_path = (
+                            wt_state_dir / "mutation.json"
+                            if (wt_state_dir is not None and (wt_state_dir / "mutation.json").is_file())
+                            else seg_state_dir / "mutation.json"
+                        )
+                        mut_ok, mut_err = _validate_mutation_stamp_data(
+                            mut_path,
+                            target_tree_sha,
+                            f"Local merge blocked (state .harness/state/{target_slug})",
+                        )
+                        if not mut_ok:
+                            return ("R", ({"decision": "deny", "reason": mut_err}), None)
     return (None, None, {})
 
 

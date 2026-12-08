@@ -6,9 +6,12 @@ import re
 import xml.etree.ElementTree as ET
 
 
-def _result(tool, killed, survived, timeout):
+def _result(tool, killed, survived, timeout, allow_empty=False):
     total = killed + timeout + len(survived)
     if total == 0:
+        if allow_empty:
+            return {"no_mutants": True, "score": None, "killed": 0, "survived": [],
+                    "timeout": 0, "tool": tool, "mode": "tool"}
         return {"error": "report contains no mutants", "tool": tool}
     score = round(100.0 * (killed + timeout) / total, 2)
     if score == int(score):
@@ -34,7 +37,7 @@ def parse_stryker(text):
                     survived.append({"file": fname,
                                      "line": m["location"]["start"]["line"],
                                      "mutator": m.get("mutatorName", "unknown")})
-        return _result("stryker", killed, survived, timeout)
+        return _result("stryker", killed, survived, timeout, allow_empty=True)
     except Exception as e:  # noqa: BLE001 - never crash on bad input
         return {"error": "malformed stryker report: %s" % e, "tool": "stryker"}
 
@@ -110,7 +113,7 @@ def parse_pit(text, changed_files=None):
                 survived.append({"file": src,
                                  "line": int(m.findtext("lineNumber", "0")),
                                  "mutator": (m.findtext("mutator", "") or "").split(".")[-1]})
-        return _result("pit", killed, survived, timeout)
+        return _result("pit", killed, survived, timeout, allow_empty=True)
     except Exception as e:  # noqa: BLE001
         return {"error": "malformed pit report: %s" % e, "tool": "pit"}
 
@@ -132,7 +135,7 @@ def parse_muter(text):
                                      "mutator": mp.get("mutationOperatorId") or op.get("mutationOperatorId", "unknown")})
                 elif out in ("runtimeError", "timeout"):
                     timeout += 1
-        return _result("muter", killed, survived, timeout)
+        return _result("muter", killed, survived, timeout, allow_empty=True)
     except Exception as e:  # noqa: BLE001
         return {"error": "malformed muter report: %s" % e, "tool": "muter"}
 
@@ -348,7 +351,7 @@ def parse_cargo_mutants(text):
                     "line": int(start.get("line") or 0),
                     "mutator": str(mut.get("genre") or mut.get("replacement") or "unknown"),
                 })
-        return _result("cargo-mutants", killed, survived, timeout)
+        return _result("cargo-mutants", killed, survived, timeout, allow_empty=True)
     except Exception as e:  # noqa: BLE001
         return {"error": "malformed cargo-mutants report: %s" % e, "tool": "cargo-mutants"}
 

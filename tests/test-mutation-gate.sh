@@ -390,4 +390,67 @@ test_dirty_working_tree_fails_closed_and_never_stamps() {
   [ ! -f "$r/reports/mutation/mutation.json" ] || { echo "tool report artifact must be cleaned up after parsing" >&2; return 1; }
 }
 
+test_local_git_merge_enforces_mutation_stamp() {
+  local r; r="$(make_temp_repo)"
+  mkdir -p "$r/src" "$r/docs/walkthroughs"
+  echo '.harness/' > "$r/.gitignore"
+  echo 'export const a = 1;' > "$r/src/a.ts"
+  git -C "$r" add -A && git -C "$r" commit -qm init
+  git -C "$r" checkout -qb feat/merge-mut
+  echo 'export const a = 2;' > "$r/src/a.ts"
+  cat > "$r/docs/walkthroughs/feat-merge-mut.md" <<'MD'
+# Walkthrough
+
+## Mimari ve Akış
+```mermaid
+flowchart LR
+  A --> B
+```
+
+```mermaid
+sequenceDiagram
+  U->>S: call
+```
+
+## Dosya Bazlı Değişiklik Analizi
+
+### `src/a.ts`
+- **Ne Değişti:** `a` sabiti `2` olarak güncellendi.
+- **Neden Değişti:** Yerel merge mutasyon damgası testi için.
+
+## Teknik Terimler Sözlüğü
+
+| Terim | Açıklama |
+|---|---|
+| Mutation | Test kalitesi ölçümü |
+MD
+  git -C "$r" add -A && git -C "$r" commit -qm "feat change"
+
+  # Stamp pr-review-pass.json for feat/merge-mut, but NO mutation.json yet
+  local sha slug state_dir
+  sha="$("$REPO_ROOT/scripts/stamp-gate.sh" tree-sha --workspace "$r")"
+  slug="feat-merge-mut"
+  state_dir="$r/.harness/state/$slug"
+  mkdir -p "$state_dir"
+  jq -n --arg sha "$sha" '{verdict:"PASS",codeTreeSha:$sha,criticalCount:0,importantCount:0,provider:"claude-cli",model:"sonnet",allowedFiles:[]}' > "$state_dir/pr-review-pass.json"
+
+  git -C "$r" checkout -q main
+  local guard="$REPO_ROOT/scripts/hooks/pre-command-guard.sh"
+  local out
+  # 1. Missing mutation.json -> deny
+  out=$(jq -nc --arg ws "$r" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "git merge feat/merge-mut"}}}' | HARNESS_DISABLE_DAEMON=1 "$guard")
+  assert_json_field "$out" .decision deny "local merge without mutation.json must be denied"
+  assert_contains "$out" "mutation"
+
+  # 2. Stale mutation.json -> deny
+  jq -n '{status:"pass",codeTreeSha:"deadbeef",score:90,threshold:70,mode:"tool",tool:"ts-stryker"}' > "$state_dir/mutation.json"
+  out=$(jq -nc --arg ws "$r" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "git merge feat/merge-mut"}}}' | HARNESS_DISABLE_DAEMON=1 "$guard")
+  assert_json_field "$out" .decision deny "local merge with stale mutation.json must be denied"
+
+  # 3. Valid mutation.json matching target tree SHA -> allow
+  jq -n --arg sha "$sha" '{status:"pass",codeTreeSha:$sha,score:90,threshold:70,mode:"tool",tool:"ts-stryker"}' > "$state_dir/mutation.json"
+  out=$(jq -nc --arg ws "$r" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: "git merge feat/merge-mut"}}}' | HARNESS_DISABLE_DAEMON=1 "$guard")
+  assert_json_field "$out" .decision allow "local merge with valid mutation.json must be allowed"
+}
+
 run_tests

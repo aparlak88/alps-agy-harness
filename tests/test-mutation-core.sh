@@ -629,4 +629,45 @@ test_cleanup_artifact_dirs_keeps_tree_clean() {
   assert_eq "" "$(git -C "$r" status --porcelain)" "working tree must remain clean after tool run"
 }
 
+test_crashed_tool_exit_code_fails_closed() {
+  local r; r="$(make_mut_repo)"
+  mkdir -p "$r/.harness"
+  printf '{"id":"crash-tool","check":"true","run":"cp %s rep.json && exit 137","report":"rep.json","parser":"stryker"}\n' "$FIX/stryker.json" > "$r/.harness/mutation.json"
+  local out rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main --threshold 70)" || rc=$?
+  assert_eq 2 "$rc" "crashed tool exit 137 must fail closed with exit 2"
+  assert_json_field "$out" .status error
+  assert_contains "$out" "unexpected exit code 137"
+}
+
+test_zero_mutants_valid_report_skips() {
+  local r; r="$(make_mut_repo)"
+  mkdir -p "$r/.harness"
+  printf '{"files":{"src/a.ts":{"mutants":[]}}}\n' > "$r/.harness/zero.json"
+  printf '{"id":"zero-tool","check":"true","run":"cp %s/.harness/zero.json rep.json","report":"rep.json","parser":"stryker"}\n' "$r" > "$r/.harness/mutation.json"
+  local out rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main --threshold 70)" || rc=$?
+  assert_eq 0 "$rc" "valid 0-mutant tool report must skip cleanly"
+  assert_json_field "$out" .status skipped
+  assert_contains "$out" "0 mutants"
+}
+
+test_out_of_subproject_files_marked_uncovered() {
+  local r; r="$(make_temp_repo)"
+  mkdir -p "$r/app-a" "$r/app-b"
+  echo '{}' > "$r/app-a/package.json"
+  echo 'export const a = 1;' > "$r/app-a/x.ts"
+  echo 'export const b = 1;' > "$r/app-b/y.ts"
+  git -C "$r" add -A && git -C "$r" commit -qm init
+  git -C "$r" checkout -qb feat/two-apps
+  echo 'export const a = 2;' > "$r/app-a/x.ts"
+  echo 'export const b = 2;' > "$r/app-b/y.ts"
+  git -C "$r" add -A && git -C "$r" commit -qm "touch both"
+  local out rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main --llm-fallback)" || rc=$?
+  assert_eq 0 "$rc"
+  assert_json_field "$out" .status needs_llm
+  assert_json_field "$out" '.uncoveredFiles[0]' app-b/y.ts
+}
+
 run_tests
