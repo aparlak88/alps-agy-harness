@@ -24,6 +24,15 @@ Geliştirici ortamını test etmek için çalışma alanı kökünde `harness-do
 
 # Belirli bir çalışma alanını hedeflemek için
 ./scripts/harness-doctor.sh --workspace /yol/proje
+
+# Eksik eklenti bağımlılıklarını önizle (değişiklik yapmaz)
+./scripts/harness-doctor.sh --fix --only plugins --dry-run
+
+# Eksik eklenti bağımlılıklarını onay sormadan otomatik kur ve doktor kontrolünü yenile
+./scripts/harness-doctor.sh --fix --only plugins --yes
+
+# Eşdeğer setup-deps alt komutu
+./scripts/harness-doctor.sh setup-deps --yes
 ```
 
 ---
@@ -78,9 +87,17 @@ Geliştirici ortamını test etmek için çalışma alanı kökünde `harness-do
   ```bash
   uv tool install graphifyy
   ```
-- **Eksik Chrome DevTools Eklentisi:**
+- **Eksik Eklenti Bağımlılıkları (Otomatik veya Manuel):**
   ```bash
-  agy plugin install antigravity-plugins-official/plugin/chrome-devtools-plugin
+  # Tek komutla idempotent otomatik onarım (önerilen)
+  ./scripts/harness-doctor.sh --fix --only plugins --yes
+
+  # Manuel kurulum komutları
+  git clone https://github.com/obra/superpowers.git ~/.gemini/config/plugins/superpowers
+  agy plugin install chrome-devtools-plugin@antigravity-plugins-official
+  agy plugin install firebase@antigravity-plugins-official
+  agy plugin install postman@antigravity-plugins-partners
   ```
+  > Bir Marketplace eklentisi oturum veya UI onayı gerektirdiği için CLI üzerinden kurulamazsa Antigravity IDE **Plugins Manager** üzerinden ilgili katalog ID'si (`antigravity-plugins-official/plugin/chrome-devtools-plugin`, `antigravity-plugins-official/plugin/firebase`, `antigravity-plugins-partners/plugin/postman`) ile manuel kurun.
 
 Tüm düzeltmeleri uyguladıktan sonra `./scripts/harness-doctor.sh` komutunu yeniden çalıştırarak çıkış kodunun `0` olduğunu doğrulayın.

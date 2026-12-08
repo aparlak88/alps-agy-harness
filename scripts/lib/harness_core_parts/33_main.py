@@ -137,6 +137,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_doc = sub.add_parser("doctor")
     p_doc.add_argument("--workspace", default=".")
     p_doc.add_argument("--json", action="store_true")
+    p_doc.add_argument("--fix", action="store_true")
+    p_doc.add_argument("--dry-run", action="store_true")
+    p_doc.add_argument("--yes", "-y", action="store_true")
+    p_doc.add_argument("--only", default="")
+
+    p_deps = sub.add_parser("setup-deps")
+    p_deps.add_argument("--workspace", default=".")
+    p_deps.add_argument("--json", action="store_true")
+    p_deps.add_argument("--dry-run", action="store_true")
+    p_deps.add_argument("--yes", "-y", action="store_true")
+    p_deps.add_argument("--only", default="plugins")
 
     p_ios = sub.add_parser("parse-ios-crash")
     p_ios.add_argument("--diag-dir", required=True)
@@ -378,15 +389,37 @@ def main(argv: Optional[list[str]] = None) -> int:
         clear_pr_audit(Path(args.workspace))
         return 0
 
-    if args.subcommand == "doctor":
+    if args.subcommand in ("doctor", "setup-deps"):
         ws = Path(args.workspace)
         cfg_dir = Path(os.environ.get("HARNESS_CONFIG_DIR") or (Path.home() / ".gemini" / "config"))
-        res = run_doctor_checks(ws, config_dir=cfg_dir)
+        is_fix_mode = (args.subcommand == "setup-deps") or bool(getattr(args, "fix", False)) or bool(args.dry_run)
+        if not is_fix_mode:
+            if args.only:
+                print("Error: --only requires --fix or --dry-run", file=sys.stderr)
+                return 2
+            res = run_doctor_checks(ws, config_dir=cfg_dir)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(format_doctor_text(res, ws, cfg_dir))
+            return 0 if res.get("healthy") else 1
+
+        fix_res, rc = run_doctor_fix(
+            ws,
+            config_dir=cfg_dir,
+            dry_run=bool(args.dry_run),
+            assume_yes=bool(args.yes),
+            only=args.only or None,
+        )
         if args.json:
-            print(json.dumps(res, indent=2))
+            print(json.dumps(fix_res, indent=2))
         else:
-            print(format_doctor_text(res, ws, cfg_dir))
-        return 0 if res.get("healthy") else 1
+            out_text = format_doctor_fix_text(fix_res, ws, cfg_dir)
+            if fix_res.get("error"):
+                print(out_text, file=sys.stderr)
+            else:
+                print(out_text)
+        return rc
 
     if args.subcommand == "parse-ios-crash":
         res = parse_ios_crash_report(Path(args.diag_dir), bundle_id=args.bundle_id, allow_unmatched_fallback=True)
