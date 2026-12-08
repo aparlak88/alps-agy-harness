@@ -217,11 +217,39 @@ def compute_security_audit_scope(workspace: Path) -> dict[str, Any]:
     }
 
 
-def _build_external_review_prompt(workspace: Path, kind: str, targets: Optional[list[str]] = None) -> str:
+def _build_external_review_prompt(
+    workspace: Path,
+    kind: str,
+    targets: Optional[list[str]] = None,
+    round_num: int = 1,
+    round1_report_path: Optional[Path] = None,
+) -> str:
     """Build a focused, read-only review prompt for ``claude -p`` or ``agy -p``."""
     clean_targets = [_normalize_rel_path(t) for t in (targets or []) if _normalize_rel_path(t)]
     if kind == "spec-plan":
         target_block = "\n".join(f"- {t}" for t in clean_targets) if clean_targets else "- (Inspect docs/superpowers/specs/ and docs/superpowers/plans/)"
+        verdict_footer = (
+            "Report concrete file:line findings grouped by Critical, Important, and Minor.\n"
+            "End your response with a single final line in exact JSON format:\n"
+            'VERDICT_JSON: {"verdict":"PASS"|"FAIL","criticalGaps":<int>,"importantGaps":<int>,"summary":"<one sentence>"}\n'
+            "(Use verdict PASS only when criticalGaps == 0 and importantGaps == 0.)\n"
+        )
+        if round_num >= 2:
+            r1_str = str(round1_report_path) if round1_report_path else "(round 1 report unavailable)"
+            return (
+                "You are performing a read-only Spec & Implementation Plan Review in REGRESSION-ONLY MODE (Round 2 of 2).\n"
+                f"Workspace: {workspace}\n"
+                "Target document(s):\n"
+                f"{target_block}\n"
+                f"Round 1 findings report (Read this first): {r1_str}\n\n"
+                "Use your read-only tools (Read, Grep, Glob) to inspect the Round 1 findings report and the updated target document(s).\n"
+                "Evaluate STRICTLY under Regression-Only rules:\n"
+                "1. Closure Check: Verify whether every Critical and Important finding from Round 1 is resolved.\n"
+                "2. Revision Regression Check: Verify whether the revisions introduce any NEW Critical or Important contradiction, Clean Architecture violation, or canon conflict.\n"
+                "3. STRICTLY PROHIBITED: Do NOT invent new speculative edge cases, style preferences, or additional scope requests beyond Round 1 findings.\n"
+                "(Glossary note: `## Teknik Terimler Sözlüğü` / `## Technical Glossary` applies ONLY to `README.md` and `docs/**/*.md` excluding `docs/canon/glossary.md`, `docs/parking-lot.md`, and `docs/walkthroughs/*`; `PRODUCT.md`, `DESIGN.md`, and `.impeccable/**` are exempt.)\n\n"
+                f"{verdict_footer}"
+            )
         return (
             "You are performing a read-only Spec & Implementation Plan Review for this repository.\n"
             f"Workspace: {workspace}\n"
@@ -231,11 +259,8 @@ def _build_external_review_prompt(workspace: Path, kind: str, targets: Optional[
             "Evaluate:\n"
             "1. Ambiguities, contradictions, or missing edge cases/failure modes.\n"
             "2. Clean Architecture boundaries, YAGNI / Rule of Three (reject speculative bloat).\n"
-            "3. Alignment with docs/canon/ (if present) and testable acceptance criteria.\n"
-            "Report concrete file:line findings grouped by Critical, Important, and Minor.\n"
-            "End your response with a single final line in exact JSON format:\n"
-            'VERDICT_JSON: {"verdict":"PASS"|"FAIL","criticalGaps":<int>,"importantGaps":<int>,"summary":"<one sentence>"}\n'
-            "(Use verdict PASS only when criticalGaps == 0 and importantGaps == 0.)\n"
+            "3. Alignment with docs/canon/ (if present), testable acceptance criteria, and end-of-doc glossary (`## Teknik Terimler Sözlüğü` or `## Technical Glossary`) ONLY on `README.md` and `docs/**/*.md` (excluding `docs/canon/glossary.md`, `docs/parking-lot.md`, and `docs/walkthroughs/*`; `PRODUCT.md`, `DESIGN.md`, and `.impeccable/**` are explicitly exempt).\n"
+            f"{verdict_footer}"
         )
 
     _, code_files = requires_tdd_stamp(workspace)

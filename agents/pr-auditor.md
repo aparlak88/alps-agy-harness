@@ -67,7 +67,7 @@ Evaluate the PR systematically across **all 7 numbered dimensions**:
   - Otherwise, cross-check `git diff --name-status <base>..HEAD` against `## Dosya Bazlı Değişiklik Analizi` (or `## File-by-File Change Analysis`) in the PR Walkthrough:
     - Every added, modified, or deleted file (`docs/walkthroughs/*` and `docs/parking-lot.md` exempt) MUST be documented with concrete technical **Ne** (*what changed/was created/deleted: classes, signatures, logic*) and **Neden** (*why the business rule, Clean Architecture boundary, or root cause required it*) analysis, `>= 2` real-component `mermaid` diagrams, and concrete command/test verification evidence.
     - Flag any omitted diff file, generic template placeholder, vague *"all tests passed"* hand-waving, or shallow 1-line summary bullets as a PR-blocking **`Important`** finding.
-- Verify all changed Markdown docs (and non-exempt `docs/walkthroughs/*.md`) end with a non-empty **`## Teknik Terimler Sözlüğü`** (or **`## Technical Glossary`**) table.
+- Verify all changed `README.md` and `docs/**/*.md` files (excluding `docs/canon/glossary.md` and `docs/parking-lot.md`; `PRODUCT.md`, `DESIGN.md`, and `.impeccable/**` are exempt) end with a non-empty **`## Teknik Terimler Sözlüğü`** (or **`## Technical Glossary`**) table.
 
 ### Step 4: `jev_check` Speculative Comment Filter (`< 0.70` Discarded)
 - Pass **every** candidate finding through `jev_check` (`ServerName: "jev"`, `ToolName: "jev_check"`, `yes_at_or_above: 0.70`) asking whether the finding is grounded in a concrete bug, contract break, security/silent-failure flaw, canon alias violation, doc defect, or Clean Architecture boundary breach (`yes`) versus a speculative style/extensibility preference (`no`).

@@ -387,7 +387,7 @@ REVIEW_PROFILES: dict[str, dict[str, str]] = {
         "reportFile": "tdd-review.md",
     },
 }
-TDD_EXEMPT_PREFIXES = ("docs/", "assets/", "medium-kit/", ".impeccable/", ".superpowers/", ".harness/")
+TDD_EXEMPT_PREFIXES = ("docs/", "assets/", "medium-kit/", ".impeccable/", ".superpowers/", ".harness/", ".agent/", ".agents/")
 TDD_EXEMPT_FILENAMES = frozenset(
     ("README.md", "PRODUCT.md", "DESIGN.md", "CHANGELOG.md", "LICENSE", ".gitignore", ".harness-ignore")
 )

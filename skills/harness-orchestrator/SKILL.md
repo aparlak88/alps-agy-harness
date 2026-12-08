@@ -106,7 +106,7 @@ UI/Frontend içeren `small_change` veya `full_project` görevlerinde `impeccable
 
 Uygulama tamamlandığında:
 1. `pre-pr-readiness` skill'ini çağırın: (0) `track.json == "quick_fix"` muafiyetini kontrol edin; (1) `run-quiet.sh` testleri (TDD yeşil) ve ardından **mutation kapısı** `stamp-gate.sh mutation --auto-stamp` (`mutation.json`; 2. `FAIL` veya 3 hata → `exit 43`); (2) UI değiştiyse + `impeccable` kuruluysa `stamp-gate.sh ui` (`ui-pass.json`); (3) birleşik 2 turlu `stamp-gate.sh review --kind pre-pr --auto-stamp` (`pr-review-pass.json` veya 2. tur sonunda `exit 43` devre kesici); (4) kod donması sonrası `docs/parking-lot.md` temizliği + `docs/walkthroughs/*.md` commit'i; (5) `stamp-gate.sh verify-pr-stamps`.
-   - **Mutation LLM-Fallback Akışı:** Mutasyon aracı kurulu değilse `stamp-gate.sh mutation` `needs_llm` döner (exit `0`, damga yok). Ajan değişen kaynaklarda 5–10 hedefli mutant üretir (koşulları çevir, sınırları değiştir, çağrıları sil), her biri için ilgili testleri çalıştırır, sonucu JSON rapora yazar ve `stamp-gate.sh mutation --auto-stamp --llm-report <dosya>` ile içeri alır; damga `mode: llm` işaretlenir. Telemetri `.harness/metrics.jsonl`'a yazılır; `stamp-gate.sh lessons-suggest` yalnızca **önerilen** `lessons.md` satırlarını stdout'a basar (insan onayı olmadan yazılmaz).
+   - **Mutation LLM-Fallback (`force_ask`) ve Tek-HTML (`index.html`) Akışı:** Mutasyon aracı kurulu değilse `stamp-gate.sh mutation` `needs_llm` döner (exit `0`, damga yok). Ajan değişen kaynaklarda 5–10 hedefli mutant üretir (koşulları çevir, sınırları değiştir, çağrıları sil), her biri için ilgili testleri çalıştırır, sonucu JSON rapora yazar ve `stamp-gate.sh mutation --auto-stamp --llm-report <dosya>` ile içeri alır (`mode: llm`); kendi kendine beyan edilen `--llm-report` bayrağı `pre-command-guard.sh` üzerinde güvenlik gereği her zaman **`force_ask` kullanıcı onayına** bağlıdır. Tüm üretim JS kodunun satır içi `<script>` olarak tek bir `index.html` içinde yaşadığı projelerde `SRC_EXT` `.html` içermediğinden `mutation.json` doğrudan `status: "skipped"` (`no changed source files`) damgalanır; bu tür tek-HTML teslimatlarında gerçek mutasyon güvencesi için `os.tmpdir()` üzerinde geçici kopya mutasyonları koşturan otomatik bir fitness testi (`tests/mutation-fitness.test.*`) eklenmesi önerilen desendir. Telemetri `.harness/metrics.jsonl`'a yazılır; `stamp-gate.sh lessons-suggest` yalnızca **önerilen** `lessons.md` satırlarını stdout'a basar (insan onayı olmadan yazılmaz).
 2. `gh pr create` komutunu çalıştırın.
 3. `stop-gate.sh` devreye girdiğinde **tek geçişli (`single-pass`)** `review-pr` (`pr-auditor` + `clear-pr-audit`) denetimini tamamlayın (`CHANGES_REQUESTED` varsa en fazla 1 düzeltme commit + `git push`; yeniden denetim döngüsüne girmeyin).
 
@@ -139,7 +139,7 @@ Bu harness'ın kurulu olduğu projelerde (`.harness-ignore` bulunmadığı süre
 Spec/Plan onayı öncesi ve PR öncesi birleşik denetimler birincil olarak yerel salt-okunur `claude -p` (`--permission-mode plan --no-session-persistence --tools Read,Grep,Glob`) üzerinden yürütülür:
 
 ```bash
-# 1. Spec / Plan İncelemesi (opus / medium — kayıt: spec-plan-review.json)
+# 1. Spec / Plan İncelemesi (opus / medium — maks. 2 tur full->regression, kayıt: spec-plan-review.json)
 ./scripts/stamp-gate.sh review --kind spec-plan --target "docs/superpowers/specs/<spec>.md" --target "docs/superpowers/plans/<plan>.md"
 
 # 2. Birleşik Pre-PR İncelemesi (opus / high — maks. 2 tur, temizse pr-review-pass.json damgalar)
@@ -154,8 +154,8 @@ Spec/Plan onayı öncesi ve PR öncesi birleşik denetimler birincil olarak yere
 
 ### 2 Turlu Devre Kesici (`exit 43`) ve `force_ask` Koruması
 - **1. Tur (`full`):** Canon, Clean Architecture, 7-Yüzey Güvenlik ve (kod değiştiyse) TDD davranışsal kapsamını tek geçişte denetler. `FAIL` dönerse tüm bulguları **tek toplu düzeltme (batch fix)** commit'inde giderin.
-- **2. Tur (`regression`):** Yalnızca 1. tur bulgularının kapanışını ve düzeltme farkındaki regresyonları denetler (`--allow-file` listeleri birleştirilir). Hâlâ `FAIL` dönerse (veya ardışık `>= 3` hata oluşursa) **`exit 43`** döner — otomatik döngüyü derhal durdurup bulguları kullanıcıya sunun.
-- Manuel `pr-review --verdict PASS`, `--reset-rounds`, `--circuit-breaker-override` ve korunmuş durum dosyası silme komutları `pre-command-guard.sh` üzerinde `force_ask` kullanıcı onayına bağlıdır.
+- **2. Tur (`regression`):** Hem `pre-pr` hem de aynı hedeflerdeki `spec-plan` incelemesinde yalnızca 1. tur bulgularının kapanışını ve revizyon/düzeltme farkındaki regresyonları denetler (`--allow-file` listeleri birleştirilir; yeni spekülatif istek üretilmez). Hâlâ `FAIL` dönerse (veya `pre-pr` üzerinde ardışık `>= 3` hata oluşursa) **`exit 43`** döner — otomatik döngüyü derhal durdurup açık bulguları kullanıcı/orkestratör kararına bırakın.
+- Manuel `pr-review --verdict PASS`, `--reset-rounds`, `--circuit-breaker-override`, `mutation --llm-report` ve korunmuş durum dosyası silme komutları `pre-command-guard.sh` üzerinde `force_ask` kullanıcı onayına bağlıdır.
 
 ## Teknik Terimler Sözlüğü
 

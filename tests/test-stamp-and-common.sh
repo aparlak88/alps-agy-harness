@@ -1473,12 +1473,39 @@ EOF
   [ ! -f "$state_dir/tdd-pass.json" ] || { echo "Dirty working tree must not write tdd-pass.json" >&2; return 1; }
   git -C "$repo" checkout -- tests/Math.test.ts
 
-  # 12. C4 & C5: dotfile/dot-dir exemptions & deletion-only code branch still requires TDD stamp
+  # 12. C4 & C5: dotfile/dot-dir exemptions (.agent/.agents gitlink submodules included) & deletion-only code branch still requires TDD stamp
   local dot_chk
-  dot_chk=$(python3 -B -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import harness_core; req, files = harness_core.requires_tdd_stamp(harness_core.Path("."), [".gitignore", ".harness-ignore", ".impeccable/cfg.json", ".superpowers/s.json", ".harness/state/x.json", "./docs/a.md", "./.github/workflows/ci.yml"]); print(json.dumps({"req": req, "files": files}))' "$REPO_ROOT/scripts/lib")
+  dot_chk=$(python3 -B -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import harness_core; req, files = harness_core.requires_tdd_stamp(harness_core.Path("."), [".gitignore", ".harness-ignore", ".impeccable/cfg.json", ".superpowers/s.json", ".harness/state/x.json", ".agent/skills/x.sh", ".agents/plugins/alps-agy-harness", "./docs/a.md", "./.github/workflows/ci.yml"]); print(json.dumps({"req": req, "files": files}))' "$REPO_ROOT/scripts/lib")
   assert_json_field "$dot_chk" ".req" "true"
   assert_eq "1" "$(printf '%s\n' "$dot_chk" | jq '.files | length')" "Only .github/workflows/ci.yml should remain non-exempt"
   assert_json_field "$dot_chk" ".files[0]" ".github/workflows/ci.yml" "Dotfile prefix must be preserved intact"
+
+  # Dirty .agents/plugins/... submodule gitlink pointer must not trigger _has_dirty_code_working_tree or block pre-pr review
+  local sub_upstream host_repo dirty_sub_chk out_sub_prepr
+  sub_upstream=$(make_temp_repo)
+  echo "v1" > "$sub_upstream/plugin.json"
+  git -C "$sub_upstream" add plugin.json
+  git -C "$sub_upstream" commit -m "v1" --quiet
+  host_repo=$(make_temp_repo)
+  echo "# Host" > "$host_repo/README.md"
+  git -C "$host_repo" add README.md
+  git -C "$host_repo" commit -m "init" --quiet
+  git -C "$host_repo" -c protocol.file.allow=always submodule add --quiet "$sub_upstream" .agents/plugins/alps-agy-harness
+  git -C "$host_repo" commit -m "chore: add harness submodule" --quiet
+  git -C "$host_repo" checkout -b "feat/sub-gitlink" --quiet
+  mkdir -p "$host_repo/src"
+  echo "x = 1" > "$host_repo/src/app.py"
+  git -C "$host_repo" add src/app.py
+  git -C "$host_repo" commit -m "feat: add app" --quiet
+  echo "v2" > "$host_repo/.agents/plugins/alps-agy-harness/plugin.json"
+  git -C "$host_repo/.agents/plugins/alps-agy-harness" add plugin.json
+  git -C "$host_repo/.agents/plugins/alps-agy-harness" -c user.name="Harness Test" -c user.email="harness@test.local" commit -m "v2" --quiet
+  assert_contains "$(git -C "$host_repo" status --porcelain)" ".agents/plugins/alps-agy-harness"
+  dirty_sub_chk=$(python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import harness_core; print("dirty" if harness_core._has_dirty_code_working_tree(Path(sys.argv[2])) else "clean")' "$REPO_ROOT/scripts/lib" "$host_repo")
+  assert_eq "clean" "$dirty_sub_chk" "Modified .agents/plugins/... submodule gitlink must be exempt from _has_dirty_code_working_tree"
+  out_sub_prepr=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --kind pre-pr --auto-stamp --workspace "$host_repo")
+  assert_json_field "$out_sub_prepr" ".verdict" "PASS"
+  assert_json_field "$out_sub_prepr" ".stamped" "true"
 
   local del_repo del_tdd_chk
   del_repo=$(make_temp_repo)
@@ -2609,6 +2636,144 @@ v2 = harness_core._extract_verdict_json('VERDICT_JSON: {"verdict":"FAIL","critic
 assert v2 is not None and v2["criticalCount"] == 0 and v2["criticalGaps"] == 0 and v2["importantCount"] == 3 and v2["importantGaps"] == 3
 assert harness_core._extract_verdict_json('VERDICT_JSON: {"verdict":"PASS","criticalCount":1,"importantCount":0,"summary":"bad"}') is None
 PYEOF
+}
+
+test_external_review_prompts_align_markdown_glossary_exemptions() {
+  python3 -B - "$REPO_ROOT/scripts/lib" << 'PYEOF'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import harness_core
+
+ws = Path(".")
+pre_pr_prompt = harness_core._build_pre_pr_review_prompt(ws, round_num=1)
+spec_prompt = harness_core._build_external_review_prompt(ws, "spec-plan", targets=["docs/superpowers/specs/s.md"])
+
+for label, prompt in (("pre-pr", pre_pr_prompt), ("spec-plan", spec_prompt)):
+    for required in (
+        "README.md",
+        "docs/**/*.md",
+        "docs/canon/glossary.md",
+        "docs/parking-lot.md",
+        "docs/walkthroughs/*",
+        "PRODUCT.md",
+        "DESIGN.md",
+        ".impeccable/**",
+    ):
+        assert required in prompt, f"{label} prompt missing glossary scope/exemption token: {required}"
+assert len(pre_pr_prompt.encode("utf-8")) < 4096, "pre-pr prompt must stay < 4 KB"
+PYEOF
+}
+
+test_spec_plan_two_round_regression_convergence_and_reset() {
+  export HARNESS_DISABLE_DAEMON=1
+  # shellcheck source=/dev/null
+  source "$COMMON_SH"
+
+  local repo mock_dir mock_claude prompt_log cli_marker state_dir
+  repo=$(make_temp_repo)
+  mock_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-spec-2r.XXXXXX")
+  echo "$mock_dir" >> "$_HARNESS_TEMP_TRACKER"
+  mock_claude="$mock_dir/claude"
+  prompt_log="$mock_dir/prompt.log"
+  cli_marker="$mock_dir/cli-invoked"
+
+  mkdir -p "$repo/docs/superpowers/specs" "$repo/docs/superpowers/plans"
+  echo "# Spec v1" > "$repo/docs/superpowers/specs/s.md"
+  echo "# Plan v1" > "$repo/docs/superpowers/plans/p.md"
+  git -C "$repo" add .
+  git -C "$repo" commit -m "docs: draft spec and plan" --quiet
+  state_dir=$(harness_state_dir "$repo")
+
+  # 1. Round 1 FULL AUDIT MODE -> FAIL
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+touch "$cli_marker"
+cat > "$prompt_log"
+echo "## Important"
+echo "- docs/superpowers/specs/s.md:1 missing rollback rule"
+echo 'VERDICT_JSON: {"verdict":"FAIL","criticalGaps":0,"importantGaps":1,"summary":"missing rollback rule"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+
+  local out_r1
+  out_r1=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --workspace "$repo" --kind spec-plan \
+    --target "docs/superpowers/specs/s.md" --target "docs/superpowers/plans/p.md")
+  assert_json_field "$out_r1" ".status" "ok"
+  assert_json_field "$out_r1" ".round" "1"
+  assert_json_field "$out_r1" ".mode" "full"
+  assert_json_field "$out_r1" ".completedRounds" "1"
+  assert_json_field "$out_r1" ".maxRounds" "2"
+  assert_json_field "$out_r1" ".circuitBreakerTripped" "false"
+  assert_json_field "$out_r1" ".verdict" "FAIL"
+  [ -f "$state_dir/spec-plan-review-round-1.md" ] || { echo "Expected spec-plan-review-round-1.md" >&2; return 1; }
+  assert_not_contains "$(cat "$prompt_log")" "REGRESSION-ONLY MODE"
+
+  # 2. Missing claude (exit 42) between Round 1 and Round 2 must NOT burn Round 2
+  local rc_42=0
+  PATH="/usr/bin:/bin" HARNESS_CLAUDE_BIN="" "$STAMP_GATE" review --workspace "$repo" --kind spec-plan \
+    --target "docs/superpowers/plans/p.md" --target "docs/superpowers/specs/s.md" >/dev/null 2>&1 || rc_42=$?
+  assert_eq "42" "$rc_42"
+  assert_json_field "$state_dir/spec-plan-review.json" ".completedRounds" "1"
+
+  # 3. Same targets (even reordered, with uncommitted edits) automatically enter Round 2 REGRESSION-ONLY MODE -> FAIL trips exit 43
+  echo "# Spec v2" > "$repo/docs/superpowers/specs/s.md"
+  local out_r2_fail rc_r2_fail=0
+  out_r2_fail=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --workspace "$repo" --kind spec-plan \
+    --target "docs/superpowers/plans/p.md" --target "docs/superpowers/specs/s.md" 2>/dev/null) || rc_r2_fail=$?
+  assert_eq "43" "$rc_r2_fail" "Round 2 spec-plan FAIL must exit 43 to stop automated loops"
+  assert_json_field "$out_r2_fail" ".status" "circuit_breaker_tripped"
+  assert_json_field "$out_r2_fail" ".round" "2"
+  assert_json_field "$out_r2_fail" ".mode" "regression"
+  assert_json_field "$out_r2_fail" ".completedRounds" "2"
+  assert_json_field "$out_r2_fail" ".circuitBreakerTripped" "true"
+  assert_contains "$(cat "$prompt_log")" "REGRESSION-ONLY MODE"
+  assert_contains "$(cat "$prompt_log")" "spec-plan-review-round-1.md"
+
+  # 4. 3rd call on same targets stays tripped (exit 43) without invoking CLI
+  rm -f "$cli_marker"
+  local out_r3 rc_r3=0
+  out_r3=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --workspace "$repo" --kind spec-plan \
+    --target "docs/superpowers/specs/s.md" --target "docs/superpowers/plans/p.md" 2>/dev/null) || rc_r3=$?
+  assert_eq "43" "$rc_r3" "3rd call without --reset-rounds must stay tripped with exit 43"
+  [ ! -e "$cli_marker" ] || { echo "Tripped spec-plan breaker must NOT invoke CLI" >&2; return 1; }
+
+  # 5. --reset-rounds clears state and runs fresh Round 1 -> FAIL, then Round 2 PASS converges cleanly
+  local out_reset_r1
+  out_reset_r1=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --workspace "$repo" --kind spec-plan \
+    --reset-rounds --target "docs/superpowers/specs/s.md" --target "docs/superpowers/plans/p.md")
+  assert_json_field "$out_reset_r1" ".round" "1"
+  assert_json_field "$out_reset_r1" ".mode" "full"
+  assert_json_field "$out_reset_r1" ".circuitBreakerTripped" "false"
+
+  cat << EOF > "$mock_claude"
+#!/usr/bin/env bash
+cat > "$prompt_log"
+echo 'VERDICT_JSON: {"verdict":"PASS","criticalGaps":0,"importantGaps":0,"summary":"all round 1 findings closed"}'
+exit 0
+EOF
+  chmod +x "$mock_claude"
+
+  local out_r2_pass
+  out_r2_pass=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --workspace "$repo" --kind spec-plan \
+    --target "docs/superpowers/specs/s.md" --target "docs/superpowers/plans/p.md")
+  assert_json_field "$out_r2_pass" ".status" "ok"
+  assert_json_field "$out_r2_pass" ".round" "2"
+  assert_json_field "$out_r2_pass" ".mode" "regression"
+  assert_json_field "$out_r2_pass" ".verdict" "PASS"
+  assert_json_field "$out_r2_pass" ".circuitBreakerTripped" "false"
+  assert_contains "$(cat "$prompt_log")" "REGRESSION-ONLY MODE"
+
+  # 6. Switching to a different target set automatically starts at Round 1 full mode
+  echo "# Other spec" > "$repo/docs/superpowers/specs/other.md"
+  local out_new_target
+  out_new_target=$(HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --workspace "$repo" --kind spec-plan \
+    --target "docs/superpowers/specs/other.md")
+  assert_json_field "$out_new_target" ".round" "1"
+  assert_json_field "$out_new_target" ".mode" "full"
+  assert_not_contains "$(cat "$prompt_log")" "REGRESSION-ONLY MODE"
 }
 
 run_tests "$@"

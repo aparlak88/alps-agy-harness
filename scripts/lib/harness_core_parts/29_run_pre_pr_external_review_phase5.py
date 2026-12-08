@@ -183,6 +183,168 @@ def _run_pre_pr_external_review(
         return _val
 
 
+def _run_spec_plan_external_review(
+    workspace: Path,
+    provider: str,
+    use_model: str,
+    use_effort: str,
+    targets: Optional[list[str]],
+    reset_rounds: bool,
+    timeout_sec: int,
+) -> tuple[dict[str, Any], int]:
+    """Execute lightweight 2-round Spec/Plan review (Round 1 Full -> Round 2 Regression-Only + cap)."""
+    profile = REVIEW_PROFILES["spec-plan"]
+    target_key = sorted({_normalize_rel_path(t) for t in (targets or []) if _normalize_rel_path(t)})
+    state_dir = get_state_dir(workspace)
+
+    with locked_state_file(state_dir, "spec-plan-review"):
+        if reset_rounds:
+            atomic_write_json(
+                state_dir,
+                profile["stateFile"],
+                {
+                    "status": "ok",
+                    "kind": "spec-plan",
+                    "targets": target_key,
+                    "completedRounds": 0,
+                    "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+                    "circuitBreakerTripped": False,
+                    "verdict": "",
+                    "timestamp": utc_now_iso(),
+                },
+            )
+            completed_rounds = 0
+            breaker_tripped = False
+            prev_verdict = ""
+        else:
+            raw_state = read_json_file(state_dir / profile["stateFile"])
+            if isinstance(raw_state, dict):
+                prev_targets = sorted(
+                    {
+                        _normalize_rel_path(str(x))
+                        for x in (raw_state.get("targets") or [])
+                        if isinstance(x, str) and _normalize_rel_path(str(x))
+                    }
+                )
+                prev_verdict = str(raw_state.get("verdict") or "")
+                completed_rounds = (
+                    raw_state.get("completedRounds")
+                    if type(raw_state.get("completedRounds")) is int and raw_state.get("completedRounds") >= 0
+                    else 0
+                )
+                breaker_tripped = raw_state.get("circuitBreakerTripped") is True
+                if prev_targets != target_key or prev_verdict == "PASS":
+                    completed_rounds = 0
+                    breaker_tripped = False
+                    prev_verdict = ""
+            else:
+                completed_rounds = 0
+                breaker_tripped = False
+                prev_verdict = ""
+
+        if breaker_tripped or (completed_rounds >= MAX_PRE_PR_REVIEW_ROUNDS and prev_verdict == "FAIL"):
+            tripped_meta: dict[str, Any] = {
+                "status": "circuit_breaker_tripped",
+                "kind": "spec-plan",
+                "targets": target_key,
+                "completedRounds": completed_rounds,
+                "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+                "circuitBreakerTripped": True,
+                "verdict": prev_verdict or "FAIL",
+                "stamped": False,
+                "reason": (
+                    f"Spec/Plan review circuit breaker tripped (completedRounds={completed_rounds}/{MAX_PRE_PR_REVIEW_ROUNDS}). "
+                    "Present remaining findings to the user/orchestrator instead of retrying automated loops."
+                ),
+                "timestamp": utc_now_iso(),
+            }
+            atomic_write_json(state_dir, profile["stateFile"], tripped_meta)
+            return tripped_meta, REVIEW_CIRCUIT_BREAKER_EXIT
+
+    round1_report_path: Optional[Path] = None
+    if completed_rounds == 1 and prev_verdict == "FAIL":
+        cand_r1 = state_dir / "spec-plan-review-round-1.md"
+        cand_rep = state_dir / profile["reportFile"]
+        round1_report_path = cand_r1 if cand_r1.is_file() else (cand_rep if cand_rep.is_file() else None)
+    next_round = 2 if round1_report_path is not None else 1
+    mode = "regression" if next_round == 2 else "full"
+
+    pre_sha = compute_code_tree_sha(workspace)
+    prompt_text = _build_external_review_prompt(
+        workspace,
+        "spec-plan",
+        targets=targets,
+        round_num=next_round,
+        round1_report_path=round1_report_path,
+    )
+    ok_cli, provider_label, report_text, err_payload, cli_rc = _invoke_external_review_cli(
+        workspace=workspace,
+        kind="spec-plan",
+        provider=provider,
+        use_model=use_model,
+        use_effort=use_effort,
+        prompt_text=prompt_text,
+        profile=profile,
+        timeout_sec=timeout_sec,
+    )
+    if not ok_cli:
+        assert err_payload is not None
+        return err_payload, cli_rc
+
+    with locked_state_file(state_dir, "spec-plan-review"):
+        round_report_path = _atomic_write_text(state_dir, f"spec-plan-review-round-{next_round}.md", report_text)
+        _atomic_write_text(state_dir, profile["reportFile"], report_text)
+
+    post_sha = compute_code_tree_sha(workspace)
+    stale_during_review = pre_sha != post_sha
+    dirty_working_tree = _has_dirty_code_working_tree(workspace)
+
+    parsed_verdict = _extract_verdict_json(report_text)
+    verdict_val = str(parsed_verdict.get("verdict")) if parsed_verdict else "UNKNOWN"
+    raw_crit = parsed_verdict.get("criticalGaps") if parsed_verdict else None
+    raw_imp = parsed_verdict.get("importantGaps") if parsed_verdict else None
+    crit_gaps = raw_crit if (type(raw_crit) is int and raw_crit >= 0) else -1
+    imp_gaps = raw_imp if (type(raw_imp) is int and raw_imp >= 0) else -1
+    summary_val = str(parsed_verdict.get("summary") or "") if parsed_verdict else ""
+
+    new_completed = next_round if verdict_val in ("PASS", "FAIL") else completed_rounds
+    tripped = bool(next_round >= MAX_PRE_PR_REVIEW_ROUNDS and verdict_val == "FAIL")
+    top_status = "circuit_breaker_tripped" if tripped else "ok"
+    exit_code = REVIEW_CIRCUIT_BREAKER_EXIT if tripped else 0
+
+    meta: dict[str, Any] = {
+        "status": top_status,
+        "kind": "spec-plan",
+        "mode": mode,
+        "round": next_round,
+        "completedRounds": new_completed,
+        "maxRounds": MAX_PRE_PR_REVIEW_ROUNDS,
+        "circuitBreakerTripped": tripped,
+        "targets": target_key,
+        "provider": provider_label,
+        "model": use_model,
+        "effort": use_effort,
+        "codeTreeSha": pre_sha,
+        "verdict": verdict_val,
+        "criticalGaps": crit_gaps,
+        "importantGaps": imp_gaps,
+        "summary": summary_val,
+        "reportPath": str(round_report_path),
+        "stamped": False,
+        "staleDuringReview": stale_during_review,
+        "dirtyWorkingTree": dirty_working_tree,
+        "timestamp": utc_now_iso(),
+    }
+    if tripped:
+        meta["reason"] = (
+            f"Spec/Plan Round 2 returned FAIL (criticalGaps={crit_gaps}, importantGaps={imp_gaps}); "
+            "circuit breaker tripped. Present remaining findings to the user/orchestrator."
+        )
+    with locked_state_file(state_dir, "spec-plan-review"):
+        atomic_write_json(state_dir, profile["stateFile"], meta)
+    return meta, exit_code
+
+
 def run_external_review(
     workspace: Path,
     kind: str,
@@ -234,6 +396,17 @@ def run_external_review(
             auto_stamp=auto_stamp,
             plan=plan,
             allowed_files=allowed_files,
+            reset_rounds=reset_rounds,
+            timeout_sec=timeout_sec,
+        )
+
+    if kind == "spec-plan":
+        return _run_spec_plan_external_review(
+            workspace=workspace,
+            provider=provider,
+            use_model=use_model,
+            use_effort=use_effort,
+            targets=targets,
             reset_rounds=reset_rounds,
             timeout_sec=timeout_sec,
         )

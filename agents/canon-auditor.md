@@ -63,7 +63,7 @@ Evaluate the Plan's Complexity Budget and/or code diff in a single `jev_ask` pas
 - **Compile/Test-Time Fitness Functions:** Verify greenfield projects define (and brownfield projects preserve) executable architecture boundary tests (`NetArchTest` / `ArchUnitNET`, `@softarc/sheriff` / `eslint-plugin-boundaries`, Swift `Package.swift` target isolation, Gradle + `Konsist`) whose failure messages start with actionable English **`REMEDIATION:`** guidance.
 
 ### Step 5: End-of-Document Glossary & Deep Walkthrough Coverage Audit
-- Inspect every added or modified Markdown document in `README.md` and `docs/**/*.md` (**exempt:** `docs/canon/glossary.md` and `docs/parking-lot.md`).
+- Inspect every added or modified Markdown document in `README.md` and `docs/**/*.md` (**exempt:** `docs/canon/glossary.md`, `docs/parking-lot.md`, `PRODUCT.md`, `DESIGN.md`, and `.impeccable/**`).
 - Confirm each document ends with a non-empty **`## Teknik Terimler Sözlüğü`** (or **`## Technical Glossary`** in English-standard repos) table whose definitions match `docs/canon/glossary.md`.
 - **On-Demand Walkthrough Deep Coverage (`docs/walkthroughs/*.md`):** When auditing a branch with an existing walkthrough, run `git diff --name-status <base>..HEAD` and verify the walkthrough:
   1. Uses real project class/module/method names (never generic `[Feature]Controller` / `A --> B` placeholders) across `>= 2` `mermaid` diagrams.
