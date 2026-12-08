@@ -15,8 +15,7 @@ EXPECTED_MEDIUM="[EFFORT_PROFILE: MEDIUM — Standart TDD döngüsü uygula; yal
 EXPECTED_HIGH="[EFFORT_PROFILE: HIGH — Katman sınırlarını, LSP tanılamalarını ve kenar durumları çapraz doğrula; her iddiayı dosya/satır kanıtına bağla.]"
 EXPECTED_XHIGH="[EFFORT_PROFILE: XHIGH — Derin çok adımlı muhakeme uygula; katman sözleşmelerini, tip güvenliğini ve tüm hata/kenar yollarını uçtan uca doğrula.]"
 EXPECTED_MAX="[EFFORT_PROFILE: MAX — Sıfır varsayım; tüm bağımlılık zincirini, karşı-örnekleri ve güvenlik/kanon değişmezlerini satır satır kanıtla.]"
-EXPECTED_SWARM_CONTRACT="[SWARM_WORKER_CONTRACT — Koordinatör brief kapsamına sadık kal; yeniden jev_classify, brainstorming, Spec, Walkthrough veya gh pr create çalıştırma; docs/parking-lot.md ve docs/canon/* önerilerini panoda @coordinator'a bildir.]"
-EXPECTED_SWARM_BRANCH_GUARD="[SWARM_BRANCH_GUARD — Koda dokunmadan önce kendi özellik dalını aç (git checkout -b feat/<konu>-<ad>); detached HEAD veya main üzerinde kalma.]"
+EXPECTED_SWARM_UNSUPPORTED_REASON="Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."
 EXPECTED_STOP_REASON="PR açıldı; oturumu kapatmadan önce review-pr skill'ini kullanarak pr-auditor değerlendirmesini çalıştır."
 
 test_security_and_pr_auditor_auto_overwrite_to_pro() {
@@ -1129,263 +1128,59 @@ test_conversation_id_isolated_pr_audit_and_stop_gate() {
   [ ! -f "$pending_be" ] || { echo "clear-pr-audit must remove dispatched sibling pr-audit-pending.json" >&2; return 1; }
 }
 
-test_swarm_pre_tool_use_brief_enrichment_and_passthrough() {
+test_swarm_tool_unconditionally_denied_and_respects_harness_ignore() {
   [ -x "$PRE_SUBAGENT_GUARD" ] || { echo "pre-subagent-guard.sh missing or not executable: $PRE_SUBAGENT_GUARD" >&2; return 1; }
   export HARNESS_DISABLE_DAEMON=1
 
   local repo
   repo=$(make_temp_repo)
 
-  # 1. Non-add actions (status, models, title, model, kill) pass through without overwrite
-  local act p_pass out_pass
-  for act in status models title model kill; do
-    p_pass=$(jq -nc --arg ws "$repo" --arg act "$act" '{
+  # 1. Every swarm action (add, title, status, models, model, kill) is unconditionally denied with exact reason
+  local act p_swarm out_swarm
+  for act in add title status models model kill; do
+    p_swarm=$(jq -nc --arg ws "$repo" --arg act "$act" '{
       workspacePaths: [$ws],
+      conversationId: "conv-swarm-deny",
       toolCall: {
         name: "swarm",
         args: {
           action: $act,
           name: "worker-1",
           workspace: "share",
-          brief: "Should not be overwritten."
+          brief: "Implement feature."
         }
       }
     }')
-    out_pass=$(printf '%s\n' "$p_pass" | "$PRE_SUBAGENT_GUARD")
-    assert_json_field "$out_pass" ".decision" "allow" "swarm action=$act must allow"
-    assert_json_field "$out_pass" "has(\"overwrite\")" "false" "swarm action=$act must not overwrite"
+    out_swarm=$(printf '%s\n' "$p_swarm" | "$PRE_SUBAGENT_GUARD")
+    assert_json_field "$out_swarm" ".decision" "deny" "swarm action=$act must be denied"
+    assert_json_field "$out_swarm" ".reason" "$EXPECTED_SWARM_UNSUPPORTED_REASON" "swarm action=$act must return exact SWARM_UNSUPPORTED_REASON"
+    assert_json_field "$out_swarm" "has(\"overwrite\")" "false" "swarm action=$act must not include overwrite"
   done
 
-  # Empty brief on action=add also passes through without overwrite
-  local p_empty out_empty
-  p_empty=$(jq -nc --arg ws "$repo" '{
+  # 2. Malformed/minimal swarm payload without args or with worker marker is still denied; no swarm state dir created
+  local p_minimal out_minimal
+  p_minimal=$(jq -nc --arg ws "$repo" '{
+    workspacePaths: [$ws],
+    lastUserInput: "[SWARM_WORKER_CONTRACT] task",
+    toolCall: {name: "swarm", args: {}}
+  }')
+  out_minimal=$(printf '%s\n' "$p_minimal" | "$PRE_SUBAGENT_GUARD")
+  assert_json_field "$out_minimal" ".decision" "deny" "swarm with empty args must be denied"
+  assert_json_field "$out_minimal" ".reason" "$EXPECTED_SWARM_UNSUPPORTED_REASON"
+  [ ! -d "$repo/.harness/state/swarm" ] || { echo "swarm deny must not create .harness/state/swarm" >&2; return 1; }
+
+  # 3. .harness-ignore bypasses physical swarm deny and returns allow
+  touch "$repo/.harness-ignore"
+  local p_ign out_ign
+  p_ign=$(jq -nc --arg ws "$repo" '{
     workspacePaths: [$ws],
     toolCall: {
       name: "swarm",
-      args: {action: "add", name: "empty-worker", workspace: "share", brief: ""}
+      args: {action: "add", name: "worker-1", workspace: "share", brief: "Bypassed."}
     }
   }')
-  out_empty=$(printf '%s\n' "$p_empty" | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_empty" ".decision" "allow" "swarm add with empty brief must allow"
-  assert_json_field "$out_empty" "has(\"overwrite\")" "false" "swarm add with empty brief must not overwrite"
-
-  # 2. action=add + workspace=share + tasks + multiline UTF-8 + trailing \n\n
-  local p_share out_share
-  p_share=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    toolCall: {
-      name: "swarm",
-      args: {
-        action: "add",
-        name: "api-worker",
-        workspace: "share",
-        tasks: ["src/auth.py", "tests/test_auth.py"],
-        model: "pro",
-        fork: "coordinator",
-        brief: "Görev: Türkçe UTF-8 (ğüşiöçİĞÜŞÖÇ) & `code()` & $HOME.\nSatır 2: Birim testlerini çalıştır.\n\n"
-      }
-    }
-  }')
-  out_share=$(printf '%s\n' "$p_share" | "$PRE_SUBAGENT_GUARD")
-  jq -e \
-    --arg eff "$EXPECTED_MEDIUM" \
-    --arg ctr "$EXPECTED_SWARM_CONTRACT" \
-    --arg grd "$EXPECTED_SWARM_BRANCH_GUARD" \
-    --argjson req "$p_share" \
-    '.decision == "allow"
-     and (.overwrite | keys) == ["brief"]
-     and .overwrite.brief == ($eff + "\n" + $ctr + "\n" + $grd + "\n\n" + $req.toolCall.args.brief)
-     and (.overwrite.brief | endswith("Birim testlerini çalıştır.\n\n"))' \
-    <<< "$out_share" >/dev/null || {
-      echo "swarm add with share+tasks failed brief enrichment check: $out_share" >&2
-      return 1
-    }
-
-  # 3. action=add + workspace=inherit omits SWARM_BRANCH_GUARD
-  local p_inherit out_inherit
-  p_inherit=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    toolCall: {
-      name: "swarm",
-      args: {
-        action: "add",
-        name: "reader-1",
-        workspace: "inherit",
-        brief: "Inspect repository architecture."
-      }
-    }
-  }')
-  out_inherit=$(printf '%s\n' "$p_inherit" | "$PRE_SUBAGENT_GUARD")
-  jq -e \
-    --arg eff "$EXPECTED_MEDIUM" \
-    --arg ctr "$EXPECTED_SWARM_CONTRACT" \
-    '.decision == "allow"
-     and .overwrite.brief == ($eff + "\n" + $ctr + "\n\nInspect repository architecture.")' \
-    <<< "$out_inherit" >/dev/null || {
-      echo "swarm add with inherit failed expected brief check: $out_inherit" >&2
-      return 1
-    }
-  assert_not_contains "$(printf '%s\n' "$out_inherit" | jq -r '.overwrite.brief')" "[SWARM_BRANCH_GUARD" "inherit mode must not inject SWARM_BRANCH_GUARD"
-
-  # 4. Idempotency: re-submitting already-enriched brief produces allow without overwrite
-  local p_idem out_idem
-  p_idem=$(jq -nc --arg ws "$repo" --argjson prev "$out_share" '{
-    workspacePaths: [$ws],
-    toolCall: {
-      name: "swarm",
-      args: {
-        action: "add",
-        name: "api-worker",
-        workspace: "share",
-        brief: $prev.overwrite.brief
-      }
-    }
-  }')
-  out_idem=$(printf '%s\n' "$p_idem" | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_idem" ".decision" "allow" "Idempotent swarm add must allow"
-  assert_json_field "$out_idem" "has(\"overwrite\")" "false" "Idempotent swarm add must not re-overwrite brief"
-
-  # 5. Optional swarm dispatch consumption (typeName == "swarm") uses registered effortProfile
-  "$STAMP_GATE" dispatch --role "swarm-arch" --type "swarm" --tier "multi_module_integration" --workspace "$repo"
-  local p_disp out_disp
-  p_disp=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    toolCall: {
-      name: "swarm",
-      args: {
-        action: "add",
-        name: "swarm-arch",
-        workspace: "branch",
-        brief: "Design module boundaries."
-      }
-    }
-  }')
-  out_disp=$(printf '%s\n' "$p_disp" | "$PRE_SUBAGENT_GUARD")
-  jq -e \
-    --arg eff "$EXPECTED_HIGH" \
-    --arg ctr "$EXPECTED_SWARM_CONTRACT" \
-    --arg grd "$EXPECTED_SWARM_BRANCH_GUARD" \
-    '.decision == "allow"
-     and .overwrite.brief == ($eff + "\n" + $ctr + "\n" + $grd + "\n\nDesign module boundaries.")' \
-    <<< "$out_disp" >/dev/null || {
-      echo "Optional swarm dispatch failed HIGH effort + branch guard check: $out_disp" >&2
-      return 1
-    }
-  assert_json_field "$repo/.harness/state/main/subagent-dispatch.json" '.entries["swarm-arch"].consumed' "true" "Matching swarm dispatch entry must be marked consumed"
-
-  # 6. A "self" or "research" dispatch entry with the same name must NOT be consumed by swarm
-  "$STAMP_GATE" dispatch --role "shared-role" --type "self" --tier "critical_architecture_or_audit" --workspace "$repo"
-  local p_self_guard out_self_guard
-  p_self_guard=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    toolCall: {
-      name: "swarm",
-      args: {
-        action: "add",
-        name: "shared-role",
-        workspace: "inherit",
-        brief: "Swarm task sharing a role name."
-      }
-    }
-  }')
-  out_self_guard=$(printf '%s\n' "$p_self_guard" | "$PRE_SUBAGENT_GUARD")
-  jq -e \
-    --arg eff "$EXPECTED_MEDIUM" \
-    --arg ctr "$EXPECTED_SWARM_CONTRACT" \
-    '.decision == "allow"
-     and .overwrite.brief == ($eff + "\n" + $ctr + "\n\nSwarm task sharing a role name.")' \
-    <<< "$out_self_guard" >/dev/null || {
-      echo "swarm must ignore self dispatch entry and fall back to MEDIUM: $out_self_guard" >&2
-      return 1
-    }
-  assert_json_field "$repo/.harness/state/main/subagent-dispatch.json" '.entries["shared-role"].consumed' "false" "swarm must NOT consume self dispatch entry"
-
-  local p_sub_after out_sub_after
-  p_sub_after=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    toolCall: {
-      name: "invoke_subagent",
-      args: {
-        TypeName: "self",
-        Role: "shared-role",
-        Prompt: "Run invoke_subagent after swarm."
-      }
-    }
-  }')
-  out_sub_after=$(printf '%s\n' "$p_sub_after" | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_sub_after" ".decision" "allow" "Unconsumed self dispatch entry must remain valid for invoke_subagent"
-  assert_json_field "$repo/.harness/state/main/subagent-dispatch.json" '.entries["shared-role"].consumed' "true" "invoke_subagent must consume self entry"
-
-  # 7. "research" entry is NOT consumed, typeName == "" IS consumed, conversationId is respected, and partial header is idempotent
-  "$STAMP_GATE" dispatch --role "shared-res" --type "research" --tier "trivial_lookup" --workspace "$repo"
-  local p_res_guard out_res_guard
-  p_res_guard=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    toolCall: {name: "swarm", args: {action: "add", name: "shared-res", workspace: "inherit", brief: "Check research guard."}}
-  }')
-  out_res_guard=$(printf '%s\n' "$p_res_guard" | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$repo/.harness/state/main/subagent-dispatch.json" '.entries["shared-res"].consumed' "false" "swarm must NOT consume research dispatch entry"
-  assert_contains "$(printf '%s\n' "$out_res_guard" | jq -r '.overwrite.brief')" "[EFFORT_PROFILE: MEDIUM" "swarm ignoring research entry must use MEDIUM"
-
-  local dispatch_json="$repo/.harness/state/main/subagent-dispatch.json"
-  local updated_disp
-  updated_disp=$(jq '
-    .entries["empty-type-worker"] = {typeName: "", tier: "trivial_lookup", model: "flash_lite", effortProfile: "LOW", consumed: false, timestamp: "2026-11-26T00:00:00Z"}
-    | .entries["conv-worker"] = {typeName: "swarm", tier: "critical_architecture_or_audit", model: "pro", effortProfile: "MAX", consumed: false, conversationId: "conv-alpha", timestamp: "2026-11-26T00:00:00Z"}
-  ' "$dispatch_json")
-  printf '%s\n' "$updated_disp" > "$dispatch_json"
-
-  local p_empty_type out_empty_type
-  p_empty_type=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    toolCall: {name: "swarm", args: {action: "add", name: "empty-type-worker", workspace: "inherit", brief: "Quick check."}}
-  }')
-  out_empty_type=$(printf '%s\n' "$p_empty_type" | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$dispatch_json" '.entries["empty-type-worker"].consumed' "true" "swarm must consume entry with empty typeName"
-  assert_contains "$(printf '%s\n' "$out_empty_type" | jq -r '.overwrite.brief')" "[EFFORT_PROFILE: LOW" "empty typeName dispatch must apply registered LOW effort"
-
-  local p_wrong_conv out_wrong_conv p_right_conv out_right_conv
-  p_wrong_conv=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-beta",
-    toolCall: {name: "swarm", args: {action: "add", name: "conv-worker", workspace: "inherit", brief: "Cross-conv task."}}
-  }')
-  out_wrong_conv=$(printf '%s\n' "$p_wrong_conv" | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$dispatch_json" '.entries["conv-worker"].consumed' "false" "swarm from different conversationId must NOT consume conv-alpha dispatch"
-  assert_contains "$(printf '%s\n' "$out_wrong_conv" | jq -r '.overwrite.brief')" "[EFFORT_PROFILE: MEDIUM" "mismatched conversationId must fall back to MEDIUM"
-
-  p_right_conv=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-alpha",
-    toolCall: {name: "swarm", args: {action: "add", name: "conv-worker", workspace: "inherit", brief: "Same-conv task."}}
-  }')
-  out_right_conv=$(printf '%s\n' "$p_right_conv" | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$dispatch_json" '.entries["conv-worker"].consumed' "true" "swarm from matching conversationId must consume dispatch"
-  assert_contains "$(printf '%s\n' "$out_right_conv" | jq -r '.overwrite.brief')" "[EFFORT_PROFILE: MAX" "matching conversationId must apply MAX effort"
-
-  local p_partial out_partial
-  p_partial=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    toolCall: {
-      name: "swarm",
-      args: {
-        action: "add",
-        name: "partial-worker",
-        workspace: "share",
-        brief: "[EFFORT_PROFILE: XHIGH — custom]\n\nExisting effort header."
-      }
-    }
-  }')
-  out_partial=$(printf '%s\n' "$p_partial" | "$PRE_SUBAGENT_GUARD")
-  jq -e \
-    --arg ctr "$EXPECTED_SWARM_CONTRACT" \
-    --arg grd "$EXPECTED_SWARM_BRANCH_GUARD" \
-    '.decision == "allow"
-     and .overwrite.brief == ($ctr + "\n" + $grd + "\n\n[EFFORT_PROFILE: XHIGH — custom]\n\nExisting effort header.")' \
-    <<< "$out_partial" >/dev/null || {
-      echo "Partial pre-existing EFFORT_PROFILE header was duplicated: $out_partial" >&2
-      return 1
-    }
+  out_ign=$(printf '%s\n' "$p_ign" | "$PRE_SUBAGENT_GUARD")
+  assert_json_field "$out_ign" ".decision" "allow" ".harness-ignore must allow swarm tool call"
 }
 
 test_parallel_same_role_dispatch_queue_and_conversation_affinity() {
@@ -1535,29 +1330,6 @@ test_parallel_same_role_dispatch_queue_and_conversation_affinity() {
   "$STAMP_GATE" dispatch --role "Pruned Role" --type "self" --tier "bounded_execution" --workspace "$repo"
   assert_json_field "$dispatch_file" '[.pendingQueues["Pruned Role"][] | select(.consumed == true)] | length' "20" "Pruning must retain at most 20 consumed items"
   assert_json_field "$dispatch_file" '[.pendingQueues["Pruned Role"][] | select(.consumed == false)] | length' "1" "Pruning must retain newly registered unconsumed item"
-
-  # 7. Swarm add consumes matching pendingQueues entry with conversationId affinity
-  "$STAMP_GATE" dispatch --role "swarm-shard" --type "swarm" --tier "trivial_lookup" --conversation-id "conv-s1" --workspace "$repo"
-  "$STAMP_GATE" dispatch --role "swarm-shard" --type "swarm" --tier "bounded_execution" --effort "XHIGH" --conversation-id "conv-s2" --workspace "$repo"
-  local out_sw2 out_sw1 out_sw3
-  out_sw2=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-s2",
-    toolCall: {name: "swarm", args: {action: "add", name: "swarm-shard", workspace: "inherit", brief: "Shard 2."}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_contains "$(printf '%s\n' "$out_sw2" | jq -r '.overwrite.brief')" "[EFFORT_PROFILE: XHIGH" "Swarm add must consume conv-s2 queue entry"
-  out_sw1=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-s1",
-    toolCall: {name: "swarm", args: {action: "add", name: "swarm-shard", workspace: "inherit", brief: "Shard 1."}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_contains "$(printf '%s\n' "$out_sw1" | jq -r '.overwrite.brief')" "[EFFORT_PROFILE: LOW" "Swarm add must consume conv-s1 queue entry"
-  out_sw3=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-s1",
-    toolCall: {name: "swarm", args: {action: "add", name: "swarm-shard", workspace: "inherit", brief: "Shard 3."}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_contains "$(printf '%s\n' "$out_sw3" | jq -r '.overwrite.brief')" "[EFFORT_PROFILE: MEDIUM" "After queue exhausted, swarm add falls back to MEDIUM"
 }
 
 test_neon_gemini4_and_custom_parent_model_routing() {
@@ -1844,475 +1616,34 @@ agent(prompt="Scan", model=m)' \
   assert_json_field "$out_wf_ext" ".decision" "deny" "run_workflow ScriptPath outside workspace denied"
 }
 
-test_swarm_system_roles_exempt_and_leading_header_block_only() {
-  [ -x "$PRE_SUBAGENT_GUARD" ] || { echo "pre-subagent-guard.sh missing or not executable: $PRE_SUBAGENT_GUARD" >&2; return 1; }
-  [ -x "$STAMP_GATE" ] || { echo "stamp-gate.sh missing or not executable: $STAMP_GATE" >&2; return 1; }
-  local DAEMON_PY="$REPO_ROOT/sidecars/harness-daemon/daemon.py"
-  [ -x "$DAEMON_PY" ] || { echo "daemon.py missing or not executable: $DAEMON_PY" >&2; return 1; }
-
-  local repo dispatch_file
-  repo=$(make_temp_repo)
-  dispatch_file="$repo/.harness/state/main/subagent-dispatch.json"
-
-  # Pre-register swarm dispatches for system role names to verify they are NOT consumed
-  "$STAMP_GATE" dispatch --role "monitor" --type "swarm" --tier "critical_architecture_or_audit" --workspace "$repo"
-  "$STAMP_GATE" dispatch --role "narrator" --type "swarm" --tier "critical_architecture_or_audit" --workspace "$repo"
-  "$STAMP_GATE" dispatch --role "monitor-2" --type "swarm" --tier "multi_module_integration" --workspace "$repo"
-  "$STAMP_GATE" dispatch --role "narrator-1" --type "swarm" --tier "multi_module_integration" --workspace "$repo"
-
-  # 1. Cold fallback: system roles (monitor, monitor-2, narrator, narrator-1) return plain allow without overwrite or dispatch consumption
-  local role_name p_sys out_sys
-  for role_name in monitor monitor-2 narrator narrator-1; do
-    p_sys=$(jq -nc --arg ws "$repo" --arg name "$role_name" '{
-      workspacePaths: [$ws],
-      toolCall: {
-        name: "swarm",
-        args: {
-          action: "add",
-          name: $name,
-          workspace: "inherit",
-          brief: "System role brief. Never call post_message."
-        }
-      }
-    }')
-    out_sys=$(printf '%s\n' "$p_sys" | HARNESS_DISABLE_DAEMON=1 "$PRE_SUBAGENT_GUARD")
-    assert_json_field "$out_sys" ".decision" "allow" "System role $role_name must be allowed"
-    assert_json_field "$out_sys" "has(\"overwrite\")" "false" "System role $role_name must NOT overwrite brief"
-    assert_json_field "$dispatch_file" ".entries[\"$role_name\"].consumed" "false" "System role $role_name must NOT consume dispatch"
-  done
-
-  # 2. Non-system roles starting with monitor/narrator prefix (e.g. monitor-worker) still get enriched
-  local p_non_sys out_non_sys
-  p_non_sys=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    toolCall: {
-      name: "swarm",
-      args: {
-        action: "add",
-        name: "monitor-worker",
-        workspace: "inherit",
-        brief: "Implement metrics endpoint."
-      }
-    }
-  }')
-  out_non_sys=$(printf '%s\n' "$p_non_sys" | HARNESS_DISABLE_DAEMON=1 "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_non_sys" ".decision" "allow" "Non-system role monitor-worker must be allowed"
-  assert_contains "$(printf '%s\n' "$out_non_sys" | jq -r '.overwrite.brief')" "[SWARM_WORKER_CONTRACT" "monitor-worker must receive SWARM_WORKER_CONTRACT"
-
-  # 3. Body text mentioning [SWARM_WORKER_CONTRACT], [EFFORT_PROFILE: ...], [SWARM_BRANCH_GUARD] must STILL inject leading headers
-  local body_mention_brief p_body out_body
-  body_mention_brief=$'Verify harness injection behavior.\n\nEnsure [EFFORT_PROFILE: HIGH] and [SWARM_WORKER_CONTRACT] and [SWARM_BRANCH_GUARD] are checked properly.'
-  p_body=$(jq -nc --arg ws "$repo" --arg br "$body_mention_brief" '{
-    workspacePaths: [$ws],
-    toolCall: {
-      name: "swarm",
-      args: {
-        action: "add",
-        name: "qa-worker",
-        workspace: "share",
-        brief: $br
-      }
-    }
-  }')
-  out_body=$(printf '%s\n' "$p_body" | HARNESS_DISABLE_DAEMON=1 "$PRE_SUBAGENT_GUARD")
-  jq -e \
-    --arg eff "$EXPECTED_MEDIUM" \
-    --arg ctr "$EXPECTED_SWARM_CONTRACT" \
-    --arg grd "$EXPECTED_SWARM_BRANCH_GUARD" \
-    --arg br "$body_mention_brief" \
-    '.decision == "allow"
-     and .overwrite.brief == ($eff + "\n" + $ctr + "\n" + $grd + "\n\n" + $br)' \
-    <<< "$out_body" >/dev/null || {
-      echo "Body mentions skipped leading header injection: $out_body" >&2
-      return 1
-    }
-
-  # 4. Warm daemon parity for both system role exemption and leading header block detection
-  _SWARM_SYS_SOCK_DIR=$(mktemp -d "/tmp/hd-swarmsys.XXXXXX")
-  _SWARM_SYS_DATA_DIR=$(mktemp -d "${TMPDIR:-/tmp}/hd-swarmsys-data.XXXXXX")
-  _SWARM_SYS_DAEMON_PID=""
-  local sock_path="$_SWARM_SYS_SOCK_DIR/d.sock"
-  _swarm_sys_cleanup() {
-    if [ -n "${_SWARM_SYS_DAEMON_PID:-}" ]; then
-      kill "$_SWARM_SYS_DAEMON_PID" 2>/dev/null || true
-      wait "$_SWARM_SYS_DAEMON_PID" 2>/dev/null || true
-      _SWARM_SYS_DAEMON_PID=""
-    fi
-    rm -rf "${_SWARM_SYS_SOCK_DIR:-}" "${_SWARM_SYS_DATA_DIR:-}" 2>/dev/null || true
-  }
-  trap _swarm_sys_cleanup EXIT INT TERM
-
-  HARNESS_DAEMON_SOCK="$sock_path" \
-  HARNESS_DAEMON_DATA_DIR="$_SWARM_SYS_DATA_DIR" \
-  HARNESS_SKIP_SHELL_PATH_SYNC="1" \
-  HARNESS_DAEMON_POLL_INTERVAL_SEC="0.1" \
-  python3 -B "$DAEMON_PY" >/dev/null 2>&1 &
-  _SWARM_SYS_DAEMON_PID=$!
-
-  local tries=0 ready=0
-  while [ "$tries" -lt 40 ]; do
-    if [ -S "$sock_path" ] && curl -fsS --max-time 0.2 --unix-socket "$sock_path" "http://localhost/health" >/dev/null 2>&1; then
-      ready=1
-      break
-    fi
-    sleep 0.1
-    tries=$((tries + 1))
-  done
-  [ "$ready" -eq 1 ] || { echo "Ephemeral daemon did not start for swarm system role test" >&2; return 1; }
-
-  local d_narrator d_body
-  d_narrator=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    toolCall: {name: "swarm", args: {action: "add", name: "narrator", workspace: "inherit", brief: "Narrate progress. Never call post_message."}}
-  }' | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$d_narrator" ".decision" "allow" "Warm daemon must allow narrator"
-  assert_json_field "$d_narrator" "has(\"overwrite\")" "false" "Warm daemon must NOT overwrite narrator brief"
-  assert_json_field "$dispatch_file" '.entries["narrator"].consumed' "false" "Warm daemon must NOT consume narrator dispatch"
-
-  d_body=$(printf '%s\n' "$p_body" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_SUBAGENT_GUARD")
-  jq -e \
-    --arg eff "$EXPECTED_MEDIUM" \
-    --arg ctr "$EXPECTED_SWARM_CONTRACT" \
-    --arg grd "$EXPECTED_SWARM_BRANCH_GUARD" \
-    --arg br "$body_mention_brief" \
-    '.decision == "allow"
-     and .overwrite.brief == ($eff + "\n" + $ctr + "\n" + $grd + "\n\n" + $br)' \
-    <<< "$d_body" >/dev/null || {
-      echo "Warm daemon failed leading header block injection: $d_body" >&2
-      return 1
-    }
-}
-
-test_swarm_coordinator_blocks_subagent_workflow_and_enforces_integrator_and_pure_wait() {
+test_stop_gate_ignores_error_termination_without_quota_state() {
   export HARNESS_DISABLE_DAEMON=1
   local repo
   repo=$(make_temp_repo)
 
-  # 1. Register conv-coord via swarm(action="title") and add workers (implementer + integrator)
-  printf '%s' "$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], conversationId: "conv-coord", toolCall: {name: "swarm", args: {action: "title", title: "Full Delegation"}}}')" \
-    | "$PRE_SUBAGENT_GUARD" >/dev/null
-
-  local out_impl out_int
-  out_impl=$(jq -nc --arg ws "$repo" '{
+  # 1. Quota-like ERROR termination returns {} and never creates .harness/state/swarm
+  local out_quota
+  out_quota=$(jq -nc --arg ws "$repo" '{
     workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    toolCall: {name: "swarm", args: {action: "add", name: "implementer-1", workspace: "share", brief: "Implement feature."}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_impl" ".decision" "allow"
-  assert_contains "$(printf '%s' "$out_impl" | jq -r '.overwrite.brief')" "[SWARM_WORKER_CONTRACT"
+    conversationId: "conv-err",
+    lastUserInput: "/swarm continue task",
+    modelName: "gemini-4-neon-high",
+    terminationReason: "ERROR",
+    error: "RESOURCE_EXHAUSTED: 5-hour quota exceeded. Resets at 2030-11-27T04:00:00Z"
+  }' | "$STOP_GATE" | jq -c .)
+  assert_eq "{}" "$out_quota" "Stop gate must return {} on quota ERROR"
+  [ ! -d "$repo/.harness/state/swarm" ] || { echo "Stop gate must not create .harness/state/swarm on ERROR" >&2; return 1; }
 
-  out_int=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    toolCall: {name: "swarm", args: {action: "add", name: "integrator", workspace: "share", brief: "Merge branches and open PR."}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_int" ".decision" "allow"
-  assert_contains "$(printf '%s' "$out_int" | jq -r '.overwrite.brief')" "[SWARM_INTEGRATOR_CONTRACT"
-  assert_not_contains "$(printf '%s' "$out_int" | jq -r '.overwrite.brief')" "[SWARM_WORKER_CONTRACT"
-  assert_contains "$(printf '%s' "$out_int" | jq -r '.overwrite.brief')" "[SWARM_BRANCH_GUARD"
-
-  # 2. Coordinator is DENIED invoke_subagent (including security-reviewer/pr-auditor/canon-auditor/self) and run_workflow
-  local tname out_den
-  for tname in "self" "research" "canon-auditor" "security-reviewer" "pr-auditor"; do
-    out_den=$(jq -nc --arg ws "$repo" --arg tn "$tname" '{
-      workspacePaths: [$ws],
-      conversationId: "conv-coord",
-      toolCall: {name: "invoke_subagent", args: {TypeName: $tn, Role: "Coord Direct", Prompt: "Do work directly."}}
-    }' | "$PRE_SUBAGENT_GUARD")
-    assert_json_field "$out_den" ".decision" "deny" "Active coordinator must be denied invoke_subagent($tname)"
-    assert_contains "$(printf '%s' "$out_den" | jq -r '.reason')" "Coordinator-Only"
-  done
-
-  local out_wf_den
-  out_wf_den=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    toolCall: {name: "run_workflow", args: {Description: "Direct fanout", Script: "agent(prompt=\"Scan\", model=\"pro\")"}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_wf_den" ".decision" "deny" "Active coordinator must be denied run_workflow"
-
-  # 3. Worker (e.g. integrator) calling swarm(action="add") must NOT register itself as Coordinator, and CAN invoke_subagent
-  printf '%s' "$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-integrator",
-    toolCall: {name: "swarm", args: {action: "add", name: "helper-1", workspace: "inherit", brief: "Help integrate."}}
-  }')" | "$PRE_SUBAGENT_GUARD" >/dev/null
-  assert_json_field "$repo/.harness/state/swarm/swarm-coordinator.json" '.coordinators["conv-integrator"] == null' "true" "Helper-adding worker must not be registered as Coordinator"
-
-  "$STAMP_GATE" dispatch --role "Integrator Sec" --type "security-reviewer" --tier "critical_architecture_or_audit" --conversation-id "conv-integrator" --workspace "$repo"
-  local out_int_sec
-  out_int_sec=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-integrator",
-    toolCall: {name: "invoke_subagent", args: {TypeName: "security-reviewer", Role: "Integrator Sec", Prompt: "Audit integrated branch."}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_int_sec" ".decision" "allow" "Integrator worker must be allowed to invoke_subagent(security-reviewer)"
-
-  # 4. Pure-Wait Quota Policy: swarm(action="model"|"kill") returns force_ask while waiting or resuming,
-  #    allows other conversationId, and allows after resume.
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-coord" --wait-seconds 600 --buffer-seconds 0 --window 5h --reason "5-hour quota exhausted" >/dev/null
-  local out_model_ask out_kill_ask out_other_conv out_resuming_ask out_model_ok
-  out_model_ask=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    toolCall: {name: "swarm", args: {action: "model", name: "implementer-1", model: "gemini-4-hydrogen-high"}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_model_ask" ".decision" "force_ask" "swarm(model) during active quota wait must require force_ask"
-
-  out_kill_ask=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    toolCall: {name: "swarm", args: {action: "kill", name: "implementer-1"}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_kill_ask" ".decision" "force_ask" "swarm(kill) during active quota wait must require force_ask"
-
-  out_other_conv=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-different",
-    toolCall: {name: "swarm", args: {action: "model", name: "helper-1", model: "gemini-4-hydrogen-high"}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_other_conv" ".decision" "allow" "Pure-Wait force_ask must scope to matching conversationId"
-
-  local qf="$repo/.harness/state/swarm/swarm-quota-wait.json"
-  jq '.status = "resuming"' "$qf" > "$qf.tmp" && mv "$qf.tmp" "$qf"
-  out_resuming_ask=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    toolCall: {name: "swarm", args: {action: "kill", name: "implementer-1"}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_resuming_ask" ".decision" "force_ask" "swarm(kill) during resuming state must still require force_ask"
-
-  "$STAMP_GATE" swarm-quota resume --workspace "$repo" >/dev/null
-  out_model_ok=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    toolCall: {name: "swarm", args: {action: "model", name: "implementer-1", model: "gemini-4-hydrogen-high"}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_model_ok" ".decision" "allow" "swarm(model) allowed again after quota resume"
-
-  # 5. First swarm(action="add") auto-registers Coordinator when not previously registered;
-  #    add after explicit off does NOT re-enable; worker-prompt title & linked worktree add do NOT register;
-  #    integrator role variants & empty conversationId Pure-Wait guard also verified.
-  local auto_repo
-  auto_repo=$(make_temp_repo)
-  printf '%s' "$(jq -nc --arg ws "$auto_repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-auto",
-    toolCall: {name: "swarm", args: {action: "add", name: "worker-auto", workspace: "share", brief: "Work."}}
-  }')" | "$PRE_SUBAGENT_GUARD" >/dev/null
-  assert_json_field "$auto_repo/.harness/state/swarm/swarm-coordinator.json" '.coordinators["conv-auto"].active' "true" "First swarm(add) must auto-register caller as Coordinator"
-
-  local out_auto_sub
-  out_auto_sub=$(jq -nc --arg ws "$auto_repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-auto",
-    toolCall: {name: "invoke_subagent", args: {TypeName: "research", Role: "R", Prompt: "Scan."}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_auto_sub" ".decision" "deny" "Auto-registered coordinator must be denied invoke_subagent"
-
-  "$STAMP_GATE" swarm-coordinator off --workspace "$auto_repo" --conversation-id "conv-auto" >/dev/null
-  printf '%s' "$(jq -nc --arg ws "$auto_repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-auto",
-    toolCall: {name: "swarm", args: {action: "add", name: "worker-2", workspace: "share", brief: "Work 2."}}
-  }')" | "$PRE_SUBAGENT_GUARD" >/dev/null
-  assert_json_field "$auto_repo/.harness/state/swarm/swarm-coordinator.json" '.coordinators["conv-auto"].active' "false" "swarm(add) after off must not re-enable Coordinator guard"
-  assert_json_field "$auto_repo/.harness/state/swarm/swarm-coordinator.json" '.coordinators["conv-auto"].explicitlyDisabled' "true"
-
-  # Minor: swarm(action="title") after explicit off re-enables Coordinator guard
-  printf '%s' "$(jq -nc --arg ws "$auto_repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-auto",
-    toolCall: {name: "swarm", args: {action: "title", title: "Re-Enabled"}}
-  }')" | "$PRE_SUBAGENT_GUARD" >/dev/null
-  assert_json_field "$auto_repo/.harness/state/swarm/swarm-coordinator.json" '.coordinators["conv-auto"].active' "true" "swarm(title) after off must re-enable Coordinator guard"
-  assert_json_field "$auto_repo/.harness/state/swarm/swarm-coordinator.json" '.coordinators["conv-auto"].explicitlyDisabled' "false"
-
-  # Worker-prompt swarm(title) must not register Coordinator
-  printf '%s' "$(jq -nc --arg ws "$auto_repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-worker-title",
-    lastUserInput: "[SWARM_WORKER_CONTRACT] task",
-    toolCall: {name: "swarm", args: {action: "title", title: "Worker Sub"}}
-  }')" | "$PRE_SUBAGENT_GUARD" >/dev/null
-  assert_json_field "$auto_repo/.harness/state/swarm/swarm-coordinator.json" '.coordinators["conv-worker-title"] == null' "true"
-
-  # I3: Worker-prompt swarm(action="add") on a fresh repo with NO active coordinators must NOT register Coordinator
-  local worker_add_repo out_w_sub
-  worker_add_repo=$(make_temp_repo)
-  printf '%s' "$(jq -nc --arg ws "$worker_add_repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-worker-add",
-    lastUserInput: "[SWARM_WORKER_CONTRACT] task",
-    toolCall: {name: "swarm", args: {action: "add", name: "helper-worker", workspace: "inherit", brief: "Sub-helper."}}
-  }')" | "$PRE_SUBAGENT_GUARD" >/dev/null
-  [ ! -f "$worker_add_repo/.harness/state/swarm/swarm-coordinator.json" ] \
-    || assert_json_field "$worker_add_repo/.harness/state/swarm/swarm-coordinator.json" '.coordinators["conv-worker-add"] == null' "true" "Worker swarm(add) must not register caller as Coordinator"
-  "$STAMP_GATE" dispatch --role "Worker Direct" --type "self" --tier "bounded_execution" --conversation-id "conv-worker-add" --workspace "$worker_add_repo"
-  out_w_sub=$(jq -nc --arg ws "$worker_add_repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-worker-add",
-    toolCall: {name: "invoke_subagent", args: {TypeName: "self", Role: "Worker Direct", Prompt: "Execute bounded slice."}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_w_sub" ".decision" "allow" "Worker after swarm(add) must not be blocked from invoke_subagent"
-
-  # I1: Linked-worktree swarm(add) on a fresh repo with NO active coordinators must NOT register Coordinator
-  local wt_only_repo auto_wt
-  wt_only_repo=$(make_temp_repo)
-  echo "init" > "$wt_only_repo/README.md"
-  git -C "$wt_only_repo" add README.md
-  git -C "$wt_only_repo" commit -m "chore: init" --quiet
-  auto_wt=$(mktemp -d "${TMPDIR:-/tmp}/swarm-wt-auto.XXXXXX")
-  echo "$auto_wt" >> "$_HARNESS_TEMP_TRACKER"
-  git -C "$wt_only_repo" worktree add "$auto_wt" -b "feat/wt-helper" --quiet
-  printf '%s' "$(jq -nc --arg ws "$wt_only_repo" --arg cwd "$auto_wt" '{
-    workspacePaths: [$ws],
-    cwd: $cwd,
-    conversationId: "conv-wt-helper",
-    toolCall: {name: "swarm", args: {action: "add", name: "helper-wt", workspace: "inherit", brief: "Sub."}}
-  }')" | "$PRE_SUBAGENT_GUARD" >/dev/null
-  [ ! -f "$wt_only_repo/.harness/state/swarm/swarm-coordinator.json" ] \
-    || assert_json_field "$wt_only_repo/.harness/state/swarm/swarm-coordinator.json" '.coordinators["conv-wt-helper"] == null' "true" "Linked worktree swarm(add) on clean repo must not register Coordinator"
-
-  # Integrator role variants receive [SWARM_INTEGRATOR_CONTRACT]
-  local int_role
-  for int_role in "release" "pr-shepherd" "integrator-2"; do
-    local out_ir
-    out_ir=$(jq -nc --arg ws "$repo" --arg r "$int_role" '{
-      workspacePaths: [$ws],
-      conversationId: "conv-coord",
-      toolCall: {name: "swarm", args: {action: "add", name: $r, workspace: "share", brief: "Integrate."}}
-    }' | "$PRE_SUBAGENT_GUARD")
-    assert_contains "$(printf '%s' "$out_ir" | jq -r '.overwrite.brief')" "[SWARM_INTEGRATOR_CONTRACT"
-  done
-
-  # I5: Explicit /swarm command allows a second conversationId to register as Coordinator while another exists
-  printf '%s' "$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-coord-2",
-    lastUserInput: "/swarm launch peer coordinator",
-    toolCall: {name: "swarm", args: {action: "add", name: "peer-worker", workspace: "share", brief: "Work."}}
-  }')" | "$PRE_SUBAGENT_GUARD" >/dev/null
-  assert_json_field "$repo/.harness/state/swarm/swarm-coordinator.json" '.coordinators["conv-coord-2"].active' "true" "/swarm swarm(add) by conv-coord-2 must register active coordinator"
-
-  # Empty conversationId still triggers force_ask when active quota wait matches workspace or has empty stored conversationId
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-coord" --wait-seconds 300 --buffer-seconds 0 >/dev/null
-  local out_empty_ask out_empty_stored_ask
-  out_empty_ask=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    toolCall: {name: "swarm", args: {action: "model", name: "implementer-1", model: "gemini-4-hydrogen-high"}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_empty_ask" ".decision" "force_ask" "swarm(model) with empty conversationId must still trigger force_ask during active wait"
-
-  "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-  "$STAMP_GATE" swarm-quota pause --workspace "$repo" --wait-seconds 300 --buffer-seconds 0 >/dev/null
-  out_empty_stored_ask=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-coord",
-    toolCall: {name: "swarm", args: {action: "model", name: "implementer-1", model: "gemini-4-hydrogen-high"}}
-  }' | "$PRE_SUBAGENT_GUARD")
-  assert_json_field "$out_empty_stored_ask" ".decision" "force_ask" "swarm(model) must trigger force_ask when stored quota wait has empty conversationId"
-}
-
-test_stop_gate_detects_coordinator_quota_error_without_looping() {
-  export HARNESS_DISABLE_DAEMON=1
-  local repo quota_file coord_file
-  repo=$(make_temp_repo)
-  quota_file="$repo/.harness/state/swarm/swarm-quota-wait.json"
-  coord_file="$repo/.harness/state/swarm/swarm-coordinator.json"
-
-  # Register Coordinator + 2 workers + system roles (monitor/narrator must be excluded from workers)
-  "$STAMP_GATE" swarm-coordinator on --workspace "$repo" --conversation-id "conv-q" --title "Long Swarm" >/dev/null
-  printf '%s' "$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], conversationId: "conv-q", toolCall: {name: "swarm", args: {action: "add", name: "api-worker", workspace: "share", brief: "API."}}}')" \
-    | "$PRE_SUBAGENT_GUARD" >/dev/null
-  printf '%s' "$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], conversationId: "conv-q", toolCall: {name: "swarm", args: {action: "add", name: "ui-worker", workspace: "share", brief: "UI."}}}')" \
-    | "$PRE_SUBAGENT_GUARD" >/dev/null
-  printf '%s' "$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], conversationId: "conv-q", toolCall: {name: "swarm", args: {action: "add", name: "monitor", workspace: "inherit", brief: "Monitor."}}}')" \
-    | "$PRE_SUBAGENT_GUARD" >/dev/null
-  printf '%s' "$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], conversationId: "conv-q", toolCall: {name: "swarm", args: {action: "add", name: "narrator", workspace: "inherit", brief: "Narrator."}}}')" \
-    | "$PRE_SUBAGENT_GUARD" >/dev/null
-  assert_json_field "$coord_file" '.coordinators["conv-q"].workers | sort | join(",")' "api-worker,ui-worker" "System roles monitor/narrator must be excluded from coordinator workers"
-
-  # 1. Non-quota ERROR must return {} without creating swarm-quota-wait.json
+  # 2. Non-quota ERROR termination also returns {} without creating .harness/state/swarm
   local out_net
   out_net=$(jq -nc --arg ws "$repo" '{
     workspacePaths: [$ws],
-    conversationId: "conv-q",
+    conversationId: "conv-err",
     terminationReason: "ERROR",
     error: "TCP connection reset by peer"
   }' | "$STOP_GATE" | jq -c .)
-  assert_eq "{}" "$out_net"
-  [ ! -f "$quota_file" ] || { echo "Non-quota error must not create swarm-quota-wait.json" >&2; return 1; }
-
-  # 2. Worker quota ERROR (non-coordinator) must NOT create swarm-quota-wait.json
-  local out_wk
-  out_wk=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-worker",
-    lastUserInput: "[SWARM_WORKER_CONTRACT] work",
-    terminationReason: "ERROR",
-    error: "429 RESOURCE_EXHAUSTED: quota exceeded"
-  }' | "$STOP_GATE" | jq -c .)
-  assert_eq "{}" "$out_wk"
-  [ ! -f "$quota_file" ] || { echo "Worker quota error must not create coordinator swarm-quota-wait.json" >&2; return 1; }
-
-  # 3. Coordinator 5-hour quota ERROR with ISO reset timestamp -> returns {} and writes swarm-quota-wait.json
-  local out_5h
-  out_5h=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-q",
-    modelName: "gemini-4-neon-high",
-    terminationReason: "ERROR",
-    error: "RESOURCE_EXHAUSTED: 5-hour quota exceeded token=ts_live_abcdef123456. Resets at 2030-11-27T04:00:00Z"
-  }' | "$STOP_GATE" | jq -c .)
-  assert_eq "{}" "$out_5h" "Stop gate must return {} on quota ERROR (never loop immediately)"
-  [ -f "$quota_file" ] || { echo "Expected swarm-quota-wait.json after Coordinator quota ERROR" >&2; return 1; }
-  assert_json_field "$quota_file" ".status" "waiting"
-  assert_json_field "$quota_file" ".window" "5h"
-  assert_json_field "$quota_file" ".conversationId" "conv-q"
-  assert_json_field "$quota_file" ".model" "gemini-4-neon-high"
-  assert_json_field "$quota_file" ".resumeAt" "2030-11-27T04:01:00Z" "ISO reset timestamp must include +60s buffer"
-  assert_json_field "$quota_file" '.pausedMembers | sort | join(",")' "api-worker,ui-worker"
-  assert_not_contains "$(jq -r '.reason' "$quota_file")" "ts_live_abcdef123456" "Secret in quota reason must be redacted"
-  assert_contains "$(jq -r '.reason' "$quota_file")" "[REDACTED]"
-
-  # 4. Weekly quota ERROR with relative duration ("3d 4h") -> exact duration epoch math + buffer
-  "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-  local now_ep expected_ep actual_ep diff_ep
-  now_ep=$(date +%s)
-  local out_wkly
-  out_wkly=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-q",
-    modelName: "gemini-4-carbon-high",
-    terminationReason: "ERROR",
-    error: "Weekly usage limit reached; resets in 3d 4h"
-  }' | "$STOP_GATE" | jq -c .)
-  assert_eq "{}" "$out_wkly"
-  assert_json_field "$quota_file" ".status" "waiting"
-  assert_json_field "$quota_file" ".window" "weekly"
-  assert_json_field "$quota_file" ".source" "stop-error"
-  expected_ep=$((now_ep + 3 * 86400 + 4 * 3600 + 60))
-  actual_ep=$(jq -r '.resumeAtEpoch' "$quota_file")
-  diff_ep=$((actual_ep - expected_ep))
-  if [ "$diff_ep" -lt -15 ] || [ "$diff_ep" -gt 15 ]; then
-    echo "Expected 3d 4h + 60s resumeAtEpoch near $expected_ep, got $actual_ep" >&2
-    return 1
-  fi
-
-  # 5. Past ISO reset timestamp falls back to HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC instead of past epoch
-  "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-  now_ep=$(date +%s)
-  HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="120" "$STOP_GATE" >/dev/null <<EOF
-{"workspacePaths":["$repo"],"conversationId":"conv-q","terminationReason":"ERROR","error":"429 quota exceeded. Resets at 2020-01-01T00:00:00Z"}
-EOF
-  actual_ep=$(jq -r '.resumeAtEpoch' "$quota_file")
-  expected_ep=$((now_ep + 120))
-  diff_ep=$((actual_ep - expected_ep))
-  if [ "$diff_ep" -lt -15 ] || [ "$diff_ep" -gt 15 ]; then
-    echo "Past ISO timestamp must fall back to default probe (~$expected_ep), got $actual_ep" >&2
-    return 1
-  fi
+  assert_eq "{}" "$out_net" "Stop gate must return {} on non-quota ERROR"
+  [ ! -d "$repo/.harness/state/swarm" ] || { echo "Stop gate must not create .harness/state/swarm on ERROR" >&2; return 1; }
 }
 
 run_tests

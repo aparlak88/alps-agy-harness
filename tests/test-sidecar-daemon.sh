@@ -144,7 +144,7 @@ test_daemon_lifecycle_health_permissions_and_standby() {
   assert_json_field "$health_json" ".pid" "$dpid1"
   http_404=$(curl -s -o /dev/null -w "%{http_code}" --unix-socket "$sock_path" "http://localhost/unknown")
   assert_eq "404" "$http_404" "Unknown GET route must return 404"
-  http_400=$(curl -s -o /dev/null -w "%{http_code}" --unix-socket "$sock_path" -H "Content-Type: application/json" -X POST -d '{bad' "http://localhost/event/swarm-quota-wait")
+  http_400=$(curl -s -o /dev/null -w "%{http_code}" --unix-socket "$sock_path" -H "Content-Type: application/json" -X POST -d '{bad' "http://localhost/event/graphify")
   assert_eq "400" "$http_400" "Malformed JSON POST must return 400"
 
   # I4: HTTP 413 oversized request, 400 non-numeric Content-Length, 400 non-object JSON body, and 404 unknown POST route
@@ -407,7 +407,6 @@ expectations = [
         Path(sys.argv[2]),
         [
             (".agent/skills/impeccable/scripts/impeccable", "$STAMP_GATE", "--verdict PASS", "return 1"),
-            ("chmod 0644 \"$nonexec_bin\"", "swarm-quota attempt-resume", "Failed to execute agy CLI"),
         ],
     ),
 ]
@@ -835,7 +834,7 @@ print(dt)
   assert_eq "2" "$(grep -c '^END:' "$call_log" || true)" "Expected 2 completed runs"
   assert_eq "0" "$(grep -c '^OVERLAP' "$call_log" || true)" "Single-flight runs must never overlap"
 
-  # I5: Non-zero exit and non-executable binary failure paths for graphify + exception cleanup of _quota_resume_inflight
+  # I5: Non-zero exit and non-executable binary failure paths for graphify
   cat << 'EOF' > "$mock_graphify"
 #!/usr/bin/env bash
 echo "boom-42" >&2
@@ -870,25 +869,6 @@ EOF
       return 1
     }
   fi
-
-  PYTHONPATH="$REPO_ROOT/sidecars/harness-daemon:$REPO_ROOT/scripts/lib" DAEMON_DATA="$data_dir" python3 - << 'PYEOF'
-import os, pathlib
-import daemon, harness_core
-
-ddir = pathlib.Path(os.environ["DAEMON_DATA"])
-st = daemon.HarnessDaemonState(ddir, daemon.DaemonLogger(ddir / "exc-test.log"), False)
-ws_key = "/tmp/exc-ws"
-st._quota_resume_inflight.add(ws_key)
-orig_attempt = harness_core.attempt_swarm_quota_resume
-def boom(_ws):
-    raise RuntimeError("injected resume boom")
-harness_core.attempt_swarm_quota_resume = boom
-try:
-    st._run_swarm_quota_resume(ws_key)
-finally:
-    harness_core.attempt_swarm_quota_resume = orig_attempt
-assert ws_key not in st._quota_resume_inflight, "Exception in _run_swarm_quota_resume must clear _quota_resume_inflight"
-PYEOF
 }
 
 test_tree_state_and_stale_stamp_safety() {
@@ -1855,17 +1835,38 @@ test_swarm_cwd_detached_and_parallel_dispatch_daemon_vs_cold_parity() {
   _TD_PIDS+=("$dpid")
   _wait_for_socket_health "$sock_path" 50 || { echo "Daemon did not start" >&2; return 1; }
 
-  # 1. swarm add brief enrichment parity (daemon ON vs cold OFF)
-  local p_swarm out_sw_on out_sw_off
-  p_swarm=$(jq -nc --arg ws "$main_repo" '{
+  # 1. swarm hard-deny parity (daemon ON vs cold OFF), removed /event/swarm-quota-wait 404, and no quotaWaits in /health
+  local expected_swarm_reason="Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."
+  local act p_swarm out_sw_on out_sw_off
+  for act in add title status models model kill; do
+    p_swarm=$(jq -nc --arg ws "$main_repo" --arg act "$act" '{
+      workspacePaths: [$ws],
+      toolCall: {name: "swarm", args: {action: $act, name: "parity-worker", workspace: "share", brief: "Implement parity task."}}
+    }')
+    out_sw_on=$(printf '%s' "$p_swarm" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_SUBAGENT_GUARD" | jq -c .)
+    out_sw_off=$(printf '%s' "$p_swarm" | HARNESS_DISABLE_DAEMON="1" "$PRE_SUBAGENT_GUARD" | jq -c .)
+    assert_eq "$out_sw_off" "$out_sw_on" "swarm action=$act deny response must match identically between daemon ON and cold fallback"
+    assert_json_field "$out_sw_on" ".decision" "deny" "Daemon ON must deny swarm action=$act"
+    assert_json_field "$out_sw_on" ".reason" "$expected_swarm_reason" "Daemon ON must return exact SWARM_UNSUPPORTED_REASON for action=$act"
+  done
+
+  local health_json quota_ev_code
+  health_json=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health")
+  assert_json_field "$health_json" 'has("quotaWaits")' "false" "/health must omit removed quotaWaits field"
+  quota_ev_code=$(jq -nc --arg ws "$main_repo" '{workspace: $ws}' | curl -s -o /dev/null -w "%{http_code}" --unix-socket "$sock_path" -H "Content-Type: application/json" -X POST --data-binary @- "http://localhost/event/swarm-quota-wait")
+  assert_eq "404" "$quota_ev_code" "Removed /event/swarm-quota-wait endpoint must return 404"
+
+  local ign_repo p_sw_ign out_ign_on out_ign_off
+  ign_repo=$(make_temp_repo)
+  touch "$ign_repo/.harness-ignore"
+  p_sw_ign=$(jq -nc --arg ws "$ign_repo" '{
     workspacePaths: [$ws],
-    toolCall: {name: "swarm", args: {action: "add", name: "parity-worker", workspace: "share", brief: "Implement parity task."}}
+    toolCall: {name: "swarm", args: {action: "add", name: "ign-worker", workspace: "share", brief: "Bypass."}}
   }')
-  out_sw_on=$(printf '%s' "$p_swarm" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_SUBAGENT_GUARD" | jq -c .)
-  out_sw_off=$(printf '%s' "$p_swarm" | HARNESS_DISABLE_DAEMON="1" "$PRE_SUBAGENT_GUARD" | jq -c .)
-  assert_eq "$out_sw_off" "$out_sw_on" "swarm add response must match identically between daemon ON and cold fallback"
-  assert_contains "$(printf '%s' "$out_sw_on" | jq -r '.overwrite.brief')" "[SWARM_WORKER_CONTRACT"
-  assert_contains "$(printf '%s' "$out_sw_on" | jq -r '.overwrite.brief')" "[SWARM_BRANCH_GUARD"
+  out_ign_on=$(printf '%s' "$p_sw_ign" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_SUBAGENT_GUARD" | jq -c .)
+  out_ign_off=$(printf '%s' "$p_sw_ign" | HARNESS_DISABLE_DAEMON="1" "$PRE_SUBAGENT_GUARD" | jq -c .)
+  assert_eq "$out_ign_off" "$out_ign_on" "swarm .harness-ignore parity must match between daemon ON and cold fallback"
+  assert_json_field "$out_ign_on" ".decision" "allow" ".harness-ignore must allow swarm over daemon"
 
   # 2. HOOK_INPUT.cwd parity for pre-edit, pre-command, and post-command
   local p_edit_rel p_edit_bad p_push_cwd out_er_on out_er_off out_eb_on out_eb_off out_pc_on out_pc_off
@@ -2075,331 +2076,6 @@ test_daemon_run_workflow_and_deprecation_parity() {
   off_wf_allow=$(printf '%s' "$p_wf_allow" | HARNESS_DISABLE_DAEMON=1 "$pre_subagent_guard")
   assert_json_field "$on_wf_allow" ".decision" "allow" "Daemon allows valid run_workflow"
   assert_json_field "$off_wf_allow" ".decision" "allow" "Fallback allows valid run_workflow"
-}
-
-test_daemon_swarm_coordinator_parity_and_quota_auto_resume_watchdog() {
-  trap _td_cleanup EXIT INT TERM
-  local PRE_SUBAGENT_GUARD="$REPO_ROOT/scripts/hooks/pre-subagent-guard.sh"
-  local STOP_GATE="$REPO_ROOT/scripts/hooks/stop-gate.sh"
-  local STAMP_GATE="$REPO_ROOT/scripts/stamp-gate.sh"
-  local repo sock_dir data_dir sock_path dpid mock_dir mock_agy calls_log attempt_file
-  repo=$(make_temp_repo)
-  sock_dir=$(mktemp -d "/tmp/hd-swq.XXXXXX")
-  data_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-swq-d.XXXXXX")
-  mock_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-swq-m.XXXXXX")
-  _TD_DIRS+=("$sock_dir" "$data_dir" "$mock_dir")
-  sock_path="$sock_dir/d.sock"
-  mock_agy="$mock_dir/mock-agy"
-  calls_log="$mock_dir/agy-calls.log"
-  attempt_file="$mock_dir/attempt.count"
-
-  echo "init" > "$repo/README.md"
-  git -C "$repo" add README.md
-  git -C "$repo" commit -m "chore: init" --quiet
-  git -C "$repo" checkout -b "feat/daemon-quota" --quiet
-
-  local started_flag release_flag
-  started_flag="$mock_dir/agy.started"
-  release_flag="$mock_dir/agy.release"
-
-  cat << EOF > "$mock_agy"
-#!/usr/bin/env bash
-count=0
-if [ -f "$attempt_file" ]; then
-  count=\$(cat "$attempt_file")
-fi
-count=\$((count + 1))
-echo "\$count" > "$attempt_file"
-printf 'ATTEMPT=%s TYPESAFE=%s ARGS=%s\n' "\$count" "\${TYPESAFE_API_KEY:-}" "\$*" >> "$calls_log"
-if [ "\$count" -eq 1 ]; then
-  touch "$started_flag"
-  tries=0
-  while [ ! -f "$release_flag" ] && [ "\$tries" -lt 80 ]; do
-    sleep 0.05
-    tries=\$((tries + 1))
-  done
-  echo "429 RESOURCE_EXHAUSTED: quota still exhausted" >&2
-  exit 1
-fi
-echo "Resumed coordinator successfully."
-exit 0
-EOF
-  chmod +x "$mock_agy"
-
-  TYPESAFE_API_KEY="ts_live_must_be_scrubbed" \
-  HARNESS_DAEMON_SOCK="$sock_path" \
-  HARNESS_DAEMON_DATA_DIR="$data_dir" \
-  HARNESS_SKIP_SHELL_PATH_SYNC="1" \
-  HARNESS_DAEMON_POLL_INTERVAL_SEC="0.1" \
-  HARNESS_DAEMON_WORKSPACE_TTL_SEC="0.4" \
-  HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="0.2" \
-  HARNESS_SWARM_QUOTA_MAX_BACKOFF_SEC="0.4" \
-  HARNESS_SWARM_STALE_RESUMING_SEC="0.3" \
-  python3 -B "$DAEMON_PY" >/dev/null 2>&1 &
-  dpid=$!
-  _TD_PIDS+=("$dpid")
-  _wait_for_socket_health "$sock_path" 50 || { echo "Daemon did not start" >&2; return 1; }
-
-  # Restart daemon with HARNESS_AGY_BIN exported cleanly for all child tests:
-  kill -TERM "$dpid" 2>/dev/null || true
-  wait "$dpid" 2>/dev/null || true
-  TYPESAFE_API_KEY="ts_live_must_be_scrubbed" \
-  HARNESS_DAEMON_SOCK="$sock_path" \
-  HARNESS_DAEMON_DATA_DIR="$data_dir" \
-  HARNESS_SKIP_SHELL_PATH_SYNC="1" \
-  HARNESS_DAEMON_POLL_INTERVAL_SEC="0.1" \
-  HARNESS_DAEMON_WORKSPACE_TTL_SEC="0.4" \
-  HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="0.2" \
-  HARNESS_SWARM_QUOTA_MAX_BACKOFF_SEC="0.4" \
-  HARNESS_SWARM_STALE_RESUMING_SEC="0.3" \
-  HARNESS_AGY_BIN="$mock_agy" \
-  python3 -B "$DAEMON_PY" >/dev/null 2>&1 &
-  dpid=$!
-  _TD_PIDS+=("$dpid")
-  _wait_for_socket_health "$sock_path" 50 || { echo "Daemon did not restart" >&2; return 1; }
-
-  # 1. Parity: Coordinator-Only pre-edit, pre-command, and pre-subagent under daemon ON vs cold OFF (full JSON equality)
-  printf '%s' "$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], conversationId: "conv-dq", toolCall: {name: "swarm", args: {action: "title", title: "Quota Swarm"}}}')" \
-    | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_SUBAGENT_GUARD" >/dev/null
-
-  local p_ed p_cmd p_sub on_ed off_ed on_cmd off_cmd on_sub off_sub
-  p_ed=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], conversationId: "conv-dq", toolCall: {name: "write_file", args: {Path: "src/X.ts", Content: "export const x=1;"}}}')
-  p_cmd=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], conversationId: "conv-dq", toolCall: {name: "run_command", args: {CommandLine: "npm test"}}}')
-  p_sub=$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], conversationId: "conv-dq", toolCall: {name: "invoke_subagent", args: {TypeName: "research", Role: "R", Prompt: "Scan"}}}')
-
-  on_ed=$(printf '%s' "$p_ed" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_EDIT_GUARD" | jq -c .)
-  off_ed=$(printf '%s' "$p_ed" | HARNESS_DISABLE_DAEMON="1" "$PRE_EDIT_GUARD" | jq -c .)
-  assert_json_field "$on_ed" ".decision" "deny"
-  assert_eq "$off_ed" "$on_ed" "pre-edit Coordinator-Only parity"
-
-  on_cmd=$(printf '%s' "$p_cmd" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_COMMAND_GUARD" | jq -c .)
-  off_cmd=$(printf '%s' "$p_cmd" | HARNESS_DISABLE_DAEMON="1" "$PRE_COMMAND_GUARD" | jq -c .)
-  assert_json_field "$on_cmd" ".decision" "deny"
-  assert_eq "$off_cmd" "$on_cmd" "pre-command Coordinator-Only parity"
-
-  on_sub=$(printf '%s' "$p_sub" | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_SUBAGENT_GUARD" | jq -c .)
-  off_sub=$(printf '%s' "$p_sub" | HARNESS_DISABLE_DAEMON="1" "$PRE_SUBAGENT_GUARD" | jq -c .)
-  assert_json_field "$on_sub" ".decision" "deny"
-  assert_eq "$off_sub" "$on_sub" "pre-subagent Coordinator-Only parity"
-
-  # 2. stamp-gate.sh swarm-quota pause from relative --workspace . arms daemon automatically,
-  #    in-flight deduplication holds attempt count at 1 behind barrier past stale threshold, and attempt 2 resumes.
-  printf '%s' "$(jq -nc --arg ws "$repo" '{workspacePaths: [$ws], conversationId: "conv-dq", toolCall: {name: "swarm", args: {action: "add", name: "worker-1", workspace: "share", brief: "Work."}}}')" \
-    | HARNESS_DAEMON_SOCK="$sock_path" "$PRE_SUBAGENT_GUARD" >/dev/null
-
-  (cd "$repo" && HARNESS_DAEMON_SOCK="$sock_path" "$STAMP_GATE" swarm-quota pause --workspace "." --conversation-id "conv-dq" --wait-seconds 0 --buffer-seconds 0 --window 5h --model "gemini-4-neon-high" --reason "5-hour quota" >/dev/null)
-
-  local tries_b=0
-  while [ ! -f "$started_flag" ] && [ "$tries_b" -lt 60 ]; do
-    sleep 0.05
-    tries_b=$((tries_b + 1))
-  done
-  [ -f "$started_flag" ] || { echo "stamp-gate.sh pause --workspace . did not trigger daemon auto-resume" >&2; return 1; }
-
-  # I6: Wait deterministically for >=4 completed watcherCycles AND >=0.35s (past 0.3s stale threshold) behind barrier
-  local c0 cur_cyc waited_steps
-  c0=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health" | jq -r '.watcherCycles // 0')
-  waited_steps=0
-  while [ "$waited_steps" -lt 40 ]; do
-    sleep 0.1
-    waited_steps=$((waited_steps + 1))
-    cur_cyc=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health" | jq -r '.watcherCycles // 0')
-    if [ "$cur_cyc" -ge $((c0 + 4)) ] && [ "$waited_steps" -ge 4 ]; then
-      break
-    fi
-  done
-  [ "$cur_cyc" -ge $((c0 + 4)) ] || { echo "Expected >= 4 watcherCycles past stale threshold (c0=$c0, cur=$cur_cyc)" >&2; return 1; }
-  local health_json
-  health_json=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health")
-  assert_json_field "$health_json" ".quotaWaits" "1"
-  assert_eq "1" "$(cat "$attempt_file")" "In-flight deduplication must hold attempt count at 1 past stale threshold while barrier is held"
-
-  # Release barrier -> attempt 1 fails with 429 -> backoff -> attempt 2 succeeds -> status == resumed
-  touch "$release_flag"
-  local quota_file="$repo/.harness/state/swarm/swarm-quota-wait.json"
-  _wait_for_file_jq "$quota_file" '.status == "resumed" and .attemptCount == 2' 60 \
-    || { echo "Daemon quota watchdog failed to auto-resume on attempt 2: $(cat "$quota_file" 2>/dev/null || true)" >&2; return 1; }
-
-  local agy_log
-  agy_log=$(cat "$calls_log")
-  assert_contains "$agy_log" "--conversation conv-dq"
-  assert_contains "$agy_log" "--print=[SWARM_QUOTA_AUTO_RESUME]"
-  assert_contains "$agy_log" "@worker-1"
-  assert_not_contains "$agy_log" "ts_live_must_be_scrubbed" "Daemon must scrub TYPESAFE_API_KEY before invoking agy"
-
-  # 3. Registry reload across daemon restart retains workspace past expired TTL when quota wait is active (I7 isolated)
-  HARNESS_DISABLE_DAEMON=1 "$STAMP_GATE" swarm-quota pause --workspace "$repo" --conversation-id "conv-dq" --resume-at "2031-01-01T00:00:00Z" --buffer-seconds 0 --window weekly >/dev/null
-  kill -TERM "$dpid" 2>/dev/null || true
-  wait "$dpid" 2>/dev/null || true
-  local real_repo
-  real_repo=$(cd "$repo" && pwd -P)
-  jq --arg ws "$real_repo" '.workspaces[$ws].lastSeenAt = 1' "$data_dir/workspaces.json" > "$data_dir/workspaces.json.tmp" && mv "$data_dir/workspaces.json.tmp" "$data_dir/workspaces.json"
-
-  HARNESS_DAEMON_SOCK="$sock_path" \
-  HARNESS_DAEMON_DATA_DIR="$data_dir" \
-  HARNESS_SKIP_SHELL_PATH_SYNC="1" \
-  HARNESS_DAEMON_POLL_INTERVAL_SEC="0.1" \
-  HARNESS_DAEMON_WORKSPACE_TTL_SEC="2.0" \
-  HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="0.2" \
-  HARNESS_SWARM_STALE_RESUMING_SEC="0.3" \
-  HARNESS_AGY_BIN="$mock_agy" \
-  python3 -B "$DAEMON_PY" >/dev/null 2>&1 &
-  dpid=$!
-  _TD_PIDS+=("$dpid")
-  _wait_for_socket_health "$sock_path" 50 || { echo "Daemon failed restart" >&2; return 1; }
-  health_json=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health")
-  assert_json_field "$health_json" ".activeWorkspaces" "1" "Registry reload must keep workspace with active quota wait even when TTL expired"
-  assert_json_field "$health_json" ".quotaWaits" "1"
-
-  # 4. Stale 'resuming' state recovery & I5 lastSeenAt retention refresh + malformed nextProbeEpoch resilience
-  jq '.status = "resuming" | .resumingStartedAtEpoch = 1 | .resumingToken = "stale-tok"' "$quota_file" > "$quota_file.tmp" && mv "$quota_file.tmp" "$quota_file"
-  _wait_for_file_jq "$quota_file" '.status == "resumed"' 50 \
-    || { echo "Daemon failed to recover stale resuming state: $(cat "$quota_file" 2>/dev/null || true)" >&2; return 1; }
-  _wait_for_file_jq "$data_dir/workspaces.json" ".workspaces[\"$real_repo\"].lastSeenAt > 1000000000" 30 \
-    || { echo "Daemon must refresh & persist lastSeenAt after resume: $(cat "$data_dir/workspaces.json" 2>/dev/null || true)" >&2; return 1; }
-
-  jq '.status = "waiting" | .nextProbeEpoch = "not-a-number"' "$quota_file" > "$quota_file.tmp" && mv "$quota_file.tmp" "$quota_file"
-  _wait_for_file_jq "$quota_file" '.status == "resumed"' 50 \
-    || { echo "Malformed nextProbeEpoch broke watcher_loop" >&2; return 1; }
-  health_json=$(curl -fsS --unix-socket "$sock_path" "http://localhost/health")
-  assert_json_field "$health_json" ".status" "ok"
-
-  # 5. /event/swarm-quota-wait edge responses: invalid workspace (400) & .harness-ignore (ignored: true)
-  local bad_status ign_repo ign_resp
-  bad_status=$(curl -s -o /dev/null -w "%{http_code}" --unix-socket "$sock_path" -H "Content-Type: application/json" -X POST -d '{"workspace":""}' "http://localhost/event/swarm-quota-wait")
-  assert_eq "400" "$bad_status"
-  ign_repo=$(make_temp_repo)
-  touch "$ign_repo/.harness-ignore"
-  ign_resp=$(jq -nc --arg ws "$ign_repo" '{workspace: $ws}' | curl -fsS --unix-socket "$sock_path" -H "Content-Type: application/json" -X POST --data-binary @- "http://localhost/event/swarm-quota-wait")
-  assert_json_field "$ign_resp" ".ignored" "true"
-  assert_json_field "$ign_resp" ".armed" "false"
-
-  # 6. Verify Stop hook over daemon /hook/stop-gate also arms quota wait cleanly
-  "$STAMP_GATE" swarm-quota clear --workspace "$repo" >/dev/null
-  local stop_out
-  stop_out=$(jq -nc --arg ws "$repo" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-dq",
-    modelName: "gemini-4-neon-high",
-    terminationReason: "ERROR",
-    error: "RESOURCE_EXHAUSTED: 5-hour quota exceeded"
-  }' | HARNESS_DAEMON_SOCK="$sock_path" "$STOP_GATE" | jq -c .)
-  assert_eq "{}" "$stop_out"
-  assert_json_field "$quota_file" ".source" "stop-error"
-  _wait_for_file_jq "$quota_file" '.status == "resumed"' 50 \
-    || { echo "Daemon did not auto-resume Stop(ERROR) quota wait: $(cat "$quota_file" 2>/dev/null || true)" >&2; return 1; }
-
-  # 7. I8: Isolated /event/swarm-quota-wait arming on unregistered workspaces under 30s poll interval
-  local long_sock_dir long_data_dir long_sock long_dpid always_ok_agy
-  long_sock_dir=$(mktemp -d "/tmp/hd-swq-ev.XXXXXX")
-  long_data_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-swq-evd.XXXXXX")
-  _TD_DIRS+=("$long_sock_dir" "$long_data_dir")
-  long_sock="$long_sock_dir/d.sock"
-  always_ok_agy="$mock_dir/always-ok-agy"
-  cat << 'EOF' > "$always_ok_agy"
-#!/usr/bin/env bash
-echo "Quota restored."
-exit 0
-EOF
-  chmod +x "$always_ok_agy"
-
-  HARNESS_DAEMON_SOCK="$long_sock" \
-  HARNESS_DAEMON_DATA_DIR="$long_data_dir" \
-  HARNESS_SKIP_SHELL_PATH_SYNC="1" \
-  HARNESS_DAEMON_POLL_INTERVAL_SEC="30" \
-  HARNESS_SWARM_QUOTA_DEFAULT_PROBE_SEC="0.2" \
-  HARNESS_AGY_BIN="$always_ok_agy" \
-  python3 -B "$DAEMON_PY" >/dev/null 2>&1 &
-  long_dpid=$!
-  _TD_PIDS+=("$long_dpid")
-  _wait_for_socket_health "$long_sock" 50 || { echo "Long-poll daemon failed to start" >&2; return 1; }
-
-  local unreg_a unreg_b ev_raw ev_code ev_body
-  unreg_a=$(make_temp_repo)
-  HARNESS_DISABLE_DAEMON=1 "$STAMP_GATE" swarm-quota pause --workspace "$unreg_a" --conversation-id "conv-eva" --wait-seconds 600 --buffer-seconds 0 >/dev/null
-  ev_raw=$(jq -nc --arg ws "$unreg_a" '{workspace: $ws}' | curl -s -w '\n%{http_code}' --unix-socket "$long_sock" -H "Content-Type: application/json" -X POST --data-binary @- "http://localhost/event/swarm-quota-wait")
-  ev_code=$(printf '%s\n' "$ev_raw" | tail -n 1)
-  ev_body=$(printf '%s\n' "$ev_raw" | sed '$d')
-  assert_eq "202" "$ev_code" "POST /event/swarm-quota-wait must return 202 for valid active workspace"
-  assert_json_field "$ev_body" ".armed" "true"
-
-  unreg_b=$(make_temp_repo)
-  (cd "$unreg_b" && HARNESS_DAEMON_SOCK="$long_sock" "$STAMP_GATE" swarm-quota pause --workspace "." --conversation-id "conv-evb" --wait-seconds 0 --buffer-seconds 0 >/dev/null)
-  _wait_for_file_jq "$unreg_b/.harness/state/swarm/swarm-quota-wait.json" '.status == "resumed"' 40 \
-    || { echo "stamp-gate pause must immediately wake daemon via /event/swarm-quota-wait even under 30s poll" >&2; return 1; }
-
-  # I3: /hook/stop-gate on_swarm_quota_wait immediately wakes 30s-poll daemon and auto-resumes within 4s
-  local unreg_c stop_c_out
-  unreg_c=$(make_temp_repo)
-  HARNESS_DISABLE_DAEMON=1 "$STAMP_GATE" swarm-coordinator on --workspace "$unreg_c" --conversation-id "conv-evc" --title "Stop Callback" >/dev/null
-  stop_c_out=$(jq -nc --arg ws "$unreg_c" '{
-    workspacePaths: [$ws],
-    conversationId: "conv-evc",
-    terminationReason: "ERROR",
-    error: "RESOURCE_EXHAUSTED: 5-hour quota exceeded"
-  }' | HARNESS_DAEMON_SOCK="$long_sock" "$STOP_GATE" | jq -c .)
-  assert_eq "{}" "$stop_c_out"
-  _wait_for_file_jq "$unreg_c/.harness/state/swarm/swarm-quota-wait.json" '.status == "resumed"' 40 \
-    || { echo "/hook/stop-gate callback did not wake 30s-poll daemon to auto-resume within 4s: $(cat "$unreg_c/.harness/state/swarm/swarm-quota-wait.json" 2>/dev/null || true)" >&2; return 1; }
-
-  # 8. HARNESS_SWARM_RESUME_TIMEOUT_SEC threshold parity & non-stale resuming non-spin check
-  PYTHONPATH="$REPO_ROOT/scripts/lib" python3 - << 'PYEOF'
-import os
-import harness_core
-
-os.environ.pop("HARNESS_SWARM_STALE_RESUMING_SEC", None)
-os.environ["HARNESS_SWARM_RESUME_TIMEOUT_SEC"] = "300"
-assert harness_core._stale_resuming_threshold_sec() == 330.0, harness_core._stale_resuming_threshold_sec()
-os.environ["HARNESS_SWARM_RESUME_TIMEOUT_SEC"] = "10"
-assert harness_core._stale_resuming_threshold_sec() == 40.0, harness_core._stale_resuming_threshold_sec()
-PYEOF
-
-  local parity_sock_dir parity_data_dir parity_sock parity_dpid parity_repo parity_qfile started_200 c_before c_after cyc_delta parity_agy parity_agy_flag
-  parity_sock_dir=$(mktemp -d "/tmp/hd-swq-par.XXXXXX")
-  parity_data_dir=$(mktemp -d "${TMPDIR:-/tmp}/hd-swq-pard.XXXXXX")
-  _TD_DIRS+=("$parity_sock_dir" "$parity_data_dir")
-  parity_sock="$parity_sock_dir/d.sock"
-  parity_agy_flag="$parity_data_dir/agy_ran"
-  parity_agy="$parity_data_dir/mock-parity-agy.sh"
-  cat <<EOF > "$parity_agy"
-#!/usr/bin/env bash
-touch "$parity_agy_flag"
-exit 0
-EOF
-  chmod +x "$parity_agy"
-
-  HARNESS_DAEMON_SOCK="$parity_sock" \
-  HARNESS_DAEMON_DATA_DIR="$parity_data_dir" \
-  HARNESS_SKIP_SHELL_PATH_SYNC="1" \
-  HARNESS_DAEMON_POLL_INTERVAL_SEC="0.2" \
-  HARNESS_SWARM_RESUME_TIMEOUT_SEC="300" \
-  HARNESS_AGY_BIN="$parity_agy" \
-  python3 -B "$DAEMON_PY" >/dev/null 2>&1 &
-  parity_dpid=$!
-  _TD_PIDS+=("$parity_dpid")
-  _wait_for_socket_health "$parity_sock" 50 || { echo "Parity daemon failed to start" >&2; return 1; }
-
-  parity_repo=$(make_temp_repo)
-  HARNESS_DISABLE_DAEMON=1 "$STAMP_GATE" swarm-quota pause --workspace "$parity_repo" --conversation-id "conv-par" --wait-seconds 0 --buffer-seconds 0 >/dev/null
-  parity_qfile="$parity_repo/.harness/state/swarm/swarm-quota-wait.json"
-  started_200=$(python3 -c 'import time; print(round(time.time() - 200, 3))')
-  jq --argjson ep "$started_200" '.status = "resuming" | .resumingStartedAtEpoch = $ep | .resumingToken = "in-flight-200s" | .attemptCount = 0' "$parity_qfile" > "$parity_qfile.tmp" && mv "$parity_qfile.tmp" "$parity_qfile"
-
-  c_before=$(curl -fsS --unix-socket "$parity_sock" "http://localhost/health" | jq -r '.watcherCycles // 0')
-  jq -nc --arg ws "$parity_repo" '{workspace: $ws}' | curl -fsS --unix-socket "$parity_sock" -H "Content-Type: application/json" -X POST --data-binary @- "http://localhost/event/swarm-quota-wait" >/dev/null
-  local target_cyc=$((c_before + 2)) poll_i=0
-  c_after="$c_before"
-  while [ "$poll_i" -lt 40 ]; do
-    c_after=$(curl -fsS --unix-socket "$parity_sock" "http://localhost/health" | jq -r '.watcherCycles // 0')
-    [ "$c_after" -ge "$target_cyc" ] && break
-    sleep 0.1
-    poll_i=$((poll_i + 1))
-  done
-  cyc_delta=$((c_after - c_before))
-  [ "$cyc_delta" -ge 2 ] || { echo "Expected watcher_loop to evaluate at least 2 cycles deterministically (cyc_delta=$cyc_delta)" >&2; return 1; }
-  [ ! -e "$parity_agy_flag" ] || { echo "Non-stale resuming (200s < 330s) must never invoke agy takeover" >&2; return 1; }
-  assert_json_field "$parity_qfile" ".status" "resuming" "Non-stale resuming (200s < 330s) must not trigger premature takeover"
-  assert_json_field "$parity_qfile" ".attemptCount" "0" "Non-stale resuming (200s < 330s) must not increment attemptCount"
 }
 
 test_faz2_bypass_and_virtual_branch_daemon_parity() {

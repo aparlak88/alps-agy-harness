@@ -624,7 +624,7 @@ EOF
   assert_contains "$msg_bad2" "inheritMcp" "subagent_frontmatter failure must mention inheritMcp"
 }
 
-test_harness_doctor_project_install_emits_swarm_advisory_info() {
+test_harness_doctor_never_emits_swarm_install_advisory() {
   local tmp_repo
   tmp_repo="$(make_temp_repo)"
 
@@ -661,9 +661,9 @@ EOF
   assert_json_field "$standalone_json" ".healthy" "true"
   local advisory_absent
   advisory_absent=$(printf '%s\n' "$standalone_json" | jq -r '.checks[] | select(.name=="swarm_install_advisory") | .name')
-  assert_eq "" "$advisory_absent" "swarm_install_advisory must not be emitted without project-level plugin install"
+  assert_eq "" "$advisory_absent" "swarm_install_advisory must not be emitted in standalone workspace"
 
-  # 2. Workspace with .agents/plugins directory emits INFO swarm_install_advisory while staying healthy=true
+  # 2. Workspace with .agents/plugins directory must NOT emit swarm_install_advisory
   local proj_ws
   proj_ws="$(make_temp_repo)"
   mkdir -p "$proj_ws/.agents/plugins/alps-agy-harness"
@@ -674,15 +674,12 @@ EOF
               HARNESS_GH_BIN="$mock_bin_dir/gh" \
               PATH="$mock_bin_dir:$PATH" \
               "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$proj_ws" --json) || rc_proj=$?
-  assert_eq "0" "$rc_proj" "Doctor must exit 0 when swarm_install_advisory INFO is emitted"
+  assert_eq "0" "$rc_proj" "Doctor must exit 0 for project-level plugin install"
   assert_json_field "$proj_json" ".healthy" "true"
   assert_json_field "$proj_json" '.checks[] | select(.name=="install_mode") | .status' "OK"
-  assert_json_field "$proj_json" '.checks[] | select(.name=="swarm_install_advisory") | .status' "INFO"
-  local advisory_msg
-  advisory_msg=$(printf '%s\n' "$proj_json" | jq -r '.checks[] | select(.name=="swarm_install_advisory") | "\(.message) \(.fix // "")"')
-  assert_contains "$advisory_msg" "Swarm" "swarm_install_advisory must mention Swarm"
-  assert_contains "$advisory_msg" "--recurse-submodules" "swarm_install_advisory must mention --recurse-submodules"
-  assert_contains "$advisory_msg" '~''/.gemini/config/plugins' "swarm_install_advisory must recommend global install path"
+  local proj_advisory
+  proj_advisory=$(printf '%s\n' "$proj_json" | jq -r '.checks[] | select(.name=="swarm_install_advisory") | .name')
+  assert_eq "" "$proj_advisory" "swarm_install_advisory must never be emitted for .agents/plugins"
 
   local proj_text
   proj_text=$(TYPESAFE_API_KEY="test_key" \
@@ -690,9 +687,9 @@ EOF
               HARNESS_GH_BIN="$mock_bin_dir/gh" \
               PATH="$mock_bin_dir:$PATH" \
               "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$proj_ws")
-  assert_contains "$proj_text" "[INFO] swarm_install_advisory:" "Doctor text output must display [INFO] swarm_install_advisory"
+  assert_not_contains "$proj_text" "swarm_install_advisory" "Doctor text output must never display swarm_install_advisory"
 
-  # 3. Workspace with .agents/plugins.json file also emits INFO swarm_install_advisory
+  # 3. Workspace with .agents/plugins.json file must NOT emit swarm_install_advisory
   local proj_json_ws
   proj_json_ws="$(make_temp_repo)"
   mkdir -p "$proj_json_ws/.agents"
@@ -708,9 +705,12 @@ EOF
               PATH="$mock_bin_dir:$PATH" \
               "$REPO_ROOT/scripts/harness-doctor.sh" --workspace "$proj_json_ws" --json)
   assert_json_field "$pjson_out" ".healthy" "true"
-  assert_json_field "$pjson_out" '.checks[] | select(.name=="swarm_install_advisory") | .status' "INFO"
+  assert_json_field "$pjson_out" '.checks[] | select(.name=="install_mode") | .status' "OK"
+  local pjson_advisory
+  pjson_advisory=$(printf '%s\n' "$pjson_out" | jq -r '.checks[] | select(.name=="swarm_install_advisory") | .name')
+  assert_eq "" "$pjson_advisory" "swarm_install_advisory must never be emitted for .agents/plugins.json"
 
-  # 4. .harness-ignore takes precedence and suppresses swarm_install_advisory
+  # 4. .harness-ignore workspace also never emits swarm_install_advisory
   touch "$proj_json_ws/.harness-ignore"
   local ignored_out
   ignored_out=$(TYPESAFE_API_KEY="test_key" \
@@ -722,7 +722,7 @@ EOF
   assert_json_field "$ignored_out" '.checks[] | select(.name=="install_mode") | .status' "INFO"
   local ignored_advisory
   ignored_advisory=$(printf '%s\n' "$ignored_out" | jq -r '.checks[] | select(.name=="swarm_install_advisory") | .name')
-  assert_eq "" "$ignored_advisory" ".harness-ignore must suppress swarm_install_advisory"
+  assert_eq "" "$ignored_advisory" "swarm_install_advisory must never be emitted under .harness-ignore"
 }
 
 test_harness_doctor_impeccable_ui_states() {
