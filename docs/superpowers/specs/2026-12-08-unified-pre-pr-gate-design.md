@@ -1,4 +1,4 @@
-# Tasarım Spesifikasyonu: Birleşik Pre-PR İnceleme Kapısı, 2 Turlu Devre Kesici (Circuit Breaker) ve `quick_fix` Muafiyeti
+# Tasarım Spesifikasyonu: Birleşik Pre-PR İnceleme Kapısı, 2 Turlu Devre Kesici, `quick_fix` Muafiyeti ve Swarm Tasfiyesi
 
 **Tarih:** 2026-12-08  
 **Durum:** Taslak (Onay Bekliyor)  
@@ -8,20 +8,35 @@
 
 ## 1. Niyet (Intent) ve Problem Tanımı
 
-Mevcut `alps-agy-harness` (`v1.3.2`) yaşam döngüsünde PR öncesi (`pre-pr-readiness`) ve PR sonrası (`review-pr`) aşamaları birbiriyle örtüşen **5 ayrı denetim kapısından** oluşmaktadır:
-1. Pre-PR aşamasında sırayla `canon-auditor` (`canon-pass.json`), `security-reviewer` (`security-pass.json`), `stamp-gate.sh review --kind tdd` (`tdd-pass.json`) ve koşullu `impeccable` (`ui-pass.json`) çalıştırılmaktadır.
-2. Herhangi bir denetçi bulgu ürettiğinde yapılan düzeltme commit'i `codeTreeSha` (ve üretim dosyalarında `securityTreeSha`) özetini değiştirdiği için daha önce `PASS` almış damgalar bayatlamakta (`stale`) ve önceki denetçilerin tekrar tekrar koşmasına (**domino / kaskad etkisine**) yol açmaktadır.
-3. Mühendislik PR rehberi (`docs/walkthroughs/*.md`) incelemelerden **önce** yazıldığı için, inceleme sırasında yeni bir test veya yardımcı dosya eklendiğinde `validate_walkthrough()` dosya kapsama kontrolü de bozulmaktadır.
-4. Pre-PR inceleme döngüsünde deterministik bir üst tur sınırı (*circuit breaker*) bulunmadığından LLM inceleyicilerin her turda yeni kenar-durum talepleri üretmesiyle `10+` turluk düzeltme sarmalları yaşanmaktadır.
-5. En küçük `quick_fix` görevlerinde dahi aynı ağır Pre-PR damga zinciri ve 2-Mermaid diyagramlı Walkthrough töreni dayatılmaktadır.
+Mevcut `alps-agy-harness` (`v1.3.2`) yaşam döngüsünde iki büyük karmaşıklık ve sürtünme kaynağı bulunmaktadır:
 
-Bu tasarım; Faz 1–4 orkestrasyon katmanlarına dokunmadan **Pre-PR incelemelerini tek bir birleşik `claude -p` CLI kapısında (`pr-review-pass.json`) toplar**, **maksimum 2 turlu deterministik bir devre kesici** kurar, **Walkthrough üretimini kod tamamen donduktan en sona taşır**, **`jev_classify` `quick_fix` görevlerine tam Pre-PR ve Walkthrough muafiyeti** tanır ve **PR açıldıktan sonra `stop-gate.sh` ile çalışan otomatik `review-pr` (`pr-auditor`) denetimini tek geçişli (single-pass) olarak korur**.
+1. **Pre-PR & Post-PR Kaskad Döngüsü:**
+   - Pre-PR aşamasında sırayla `canon-auditor` (`canon-pass.json`), `security-reviewer` (`security-pass.json`), `stamp-gate.sh review --kind tdd` (`tdd-pass.json`) ve koşullu `impeccable` (`ui-pass.json`) çalıştırılmaktadır.
+   - Herhangi bir denetçi bulgu ürettiğinde yapılan düzeltme commit'i `codeTreeSha` (ve üretim dosyalarında `securityTreeSha`) özetini değiştirdiği için daha önce `PASS` almış damgalar bayatlamakta (`stale`) ve önceki denetçilerin tekrar tekrar koşmasına (**domino etkisine**) yol açmaktadır.
+   - Mühendislik PR rehberi (`docs/walkthroughs/*.md`) incelemelerden **önce** yazıldığı için inceleme sırasında yeni bir test veya dosya eklendiğinde `validate_walkthrough()` dosya kapsama kontrolü de bozulmaktadır.
+   - Üst tur sınırı (*circuit breaker*) bulunmadığından LLM inceleyicilerin her turda yeni kenar-durum talepleri üretmesiyle `10+` turluk düzeltme sarmalları oluşmakta; en küçük `quick_fix` görevleri dahi aynı ağır törene girmektedir.
+2. **Swarm Koordinatör / İşçi / Kota Kurtarma Yükü ve Kontrol Parçalanması:**
+   - Swarm modunda koordinatörü kısıtlamak için `harness_core.py`, `daemon.py`, `stamp-gate.sh`, kurallar ve testler genelinde ~1.500+ satırlık özel kabuk ayrıştırıcı, ortam değişkeni süzgeci, `swarm-coordinator.json` ve `swarm-quota-wait.json` watchdog katmanı taşınmakta; buna karşın işçilerin (`implementer`, `planner`, `integrator`) faz sınırları yalnızca yumuşak prompt başlıklarıyla tutulabilmektedir.
+
+Bu tasarım:
+1. **Swarm kullanımını fiziksel olarak kapatır** (`"Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."` hatasıyla keser) ve tüm Swarm koordinatör, işçi sözleşmesi ve kota kurtarma kodlarını harness'tan tamamen kaldırarak kullanıcıyı her zaman deterministik **Faz 2 (`jev_classify`)** akışına yönlendirir.
+2. **Pre-PR incelemelerini tek bir birleşik `claude -p` CLI kapısında (`pr-review-pass.json`) toplar**, **maksimum 2 turlu deterministik bir devre kesici** kurar, **Walkthrough üretimini kod tamamen donduktan en sona taşır**, **`jev_classify` `quick_fix` görevlerine tam Pre-PR ve Walkthrough muafiyeti** tanır ve **PR açıldıktan sonra `stop-gate.sh` ile çalışan otomatik `review-pr` (`pr-auditor`) denetimini tek geçişli (single-pass) olarak korur**.
 
 ---
 
 ## 2. Hedefler, Kapsam Dışı (Non-Goals) ve Anti-Hedefler
 
 ### Hedefler (Goals)
+- **Swarm Desteğinin Tamamen Kaldırılması ve Sert Fiziksel Engelleme:**
+  - `hooks.json` içindeki `PreToolUse` (`invoke_subagent|swarm|run_workflow`) eşleşmesi korunur; `evaluate_pre_subagent` içinde `tool_name == "swarm"` olan **her** çağrı (`add`, `title`, `status`, `models`, `model`, `kill` dahil, `.harness-ignore` yoksa) koşulsuz olarak şu yanıtla reddedilir:
+    ```json
+    {
+      "decision": "deny",
+      "reason": "Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."
+    }
+    ```
+  - `SessionStart` (`build_session_start_payload`) sırasında `HOOK_INPUT.lastUserInput` içinde `/swarm` algılanırsa sistem mesajına `[SWARM UNSUPPORTED]` uyarısı enjekte edilir; `rules/AGENTS.md` ve `skills/harness-orchestrator/SKILL.md` ajanın derhal `"Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."` mesajını gösterip Swarm başlatmadan durmasını emreder. Böylece tüm işler standart **Faz 2 (`jev_classify`)** rotaları üzerinden yürütülür.
+  - `harness_core.py`, `daemon.py`, `stamp-gate.sh`, `AGENTS.md`, `SKILL.md` dosyaları, `README.md` ve test paketlerindeki tüm Swarm koordinatör kabuk süzgeçleri, `SWARM_*` prompt başlıkları, `swarm-coordinator` ve `swarm-quota` alt komutları ve arka plan kota uyandırma (`attempt_swarm_quota_resume`) mantığı tamamen silinir.
 - **Tek Birleşik Pre-PR LLM Kapısı (`pr-review-pass.json`):**
   - Ayrı `canon-pass.json`, `security-pass.json` ve `tdd-pass.json` PR açma / yerel merge zorunlulukları kaldırılarak tek bir **`stamp-gate.sh review --kind pre-pr --auto-stamp`** kapısında birleştirilir.
   - Birincil sağlayıcı yerel **`claude -p`** (salt-okunur `--permission-mode plan --no-session-persistence --tools Read,Grep,Glob`) olur; `claude` CLI ulaşılamaz veya hatalıysa mevcut şeffaf **`exit 42`** protokolüyle kullanıcıya sebep açıklanıp Antigravity modelleri sorulur ve **30 saniyelik `schedule(DurationSeconds=30, TimerCondition="any")`** sonrasında `agy -p` fallback çalıştırılır.
@@ -42,13 +57,14 @@ Bu tasarım; Faz 1–4 orkestrasyon katmanlarına dokunmadan **Pre-PR incelemele
   - Post-PR denetimi kesin olarak **tek geçişlidir (single-pass)**: `pr-auditor` 7 boyutlu incelemesini tamamlayıp `stamp-gate.sh clear-pr-audit` çalıştırır (`quick_fix` dallarında Walkthrough boyutunu `N/A (quick_fix exempt)` olarak değerlendirir); `CHANGES_REQUESTED` varsa ana ajan açık PR dalına en fazla tek bir düzeltme commit + `git push` uygulayıp yeniden Pre-PR/Post-PR inceleme döngüsüne girmeden oturumu sonlandırır.
 
 ### Kapsam Dışı (Non-Goals)
-- Faz 1–4 bileşenlerini (`SessionStart`, `harness-daemon` Unix socket mimarisi, `jev_classify` giriş kapısı, `context7` paket doğrulama kapısı, `pre-edit-guard.sh`, `pre-subagent-guard.sh` ebeveyn-duyarlı model yönlendirmesi, Swarm Coordinator-Only ve kota kurtarma mekanizmaları) kaldırmak veya yeniden tasarlamak.
+- Swarm dışındaki Faz 1–4 bileşenlerini (`SessionStart`, `harness-daemon` Unix socket önbellek/graphify/mobil-crash mimarisi, `jev_classify` giriş kapısı, `context7` paket doğrulama kapısı, `pre-edit-guard.sh`, `invoke_subagent` ve `run_workflow` ebeveyn-duyarlı model/AST korumaları) kaldırmak veya yeniden tasarlamak.
 - Spec/Plan aşamasındaki `stamp-gate.sh review --kind spec-plan` incelemesini değiştirmek.
 - `agents/canon-auditor.md` ve `agents/security-reviewer.md` dosyalarını eklenti paketinden silmek *(Builder Kararı: `entropy-sweep` veya kullanıcının isteğe bağlı manuel derin denetimleri için pakette on-demand uzman ajan olarak korunur; yalnızca zorunlu PR kapısından çıkarılır)*.
 
 ### Anti-Hedefler (Anti-Goals)
+- Herhangi bir `swarm` eylemine (`status`, `models`, `title`, `add`) kısmi izin vermek; `.harness-ignore` bulunmayan tüm çalışma alanlarında `swarm` aracı istisnasız engellenir.
 - Ajanın 2. tur devre kesicisi (`exit 43`) tetiklendikten sonra kullanıcı onayı olmadan kendi kendine `--reset-rounds` veya `--circuit-breaker-override` çağırarak 3. tura devam etmesi (`pre-command-guard.sh` bu bayrakları fiziksel `force_ask` onayına bağlar).
-- Ajanın `full_project` veya `small_change` olarak başlamış bir dalda PR kapısını atlatmak için sonradan sessizce `quick_fix` damgası basması *(Builder Kararı: dalda `docs/superpowers/specs/*` veya `docs/superpowers/plans/*` dosyası eklenmişse ya da daha önce `pre-pr-review.json` / `track != quick_fix` kaydı oluşmuşsa `quick-fix` damgası `force_ask` veya red ile korunur)*.
+- Ajanın `full_project` veya `small_change` olarak başlamış bir dalda PR kapısını atlatmak için sonradan sessizce `quick_fix` damgası basması *(Builder Kararı: dalda `docs/superpowers/specs/*` veya `docs/superpowers/plans/*` dosyası eklenmişse ya da daha önce `pre-pr-review.json` mevcutsa `quick-fix` damgası `force_ask` kullanıcı onayına tabi tutulur)*.
 - Post-PR `pr-auditor` düzeltmesinden sonra yeni bir Pre-PR veya ikinci bir `pr-auditor` döngüsü başlatmak.
 
 ---
@@ -89,7 +105,7 @@ Bu tasarım; Faz 1–4 orkestrasyon katmanlarına dokunmadan **Pre-PR incelemele
 ### ADR-03: Dosya/Satır Sınırsız `jev_classify` `quick_fix` Muafiyeti (`track.json`)
 - **Durum:** Onaylandı (Kullanıcı Kararı A2)
 - **Bağlam:** Küçük düzeltmelerde Pre-PR inceleme ve 2-Mermaid Walkthrough töreninin kaldırılması, ancak `pre-command-guard.sh` kancasının bu muafiyeti deterministik olarak bilmesi gerekmektedir.
-- **Karar:** `jev_classify` sonucu `quick_fix` çıktığında çalıştırılan `stamp-gate.sh track --class quick_fix` (kısa yol: `stamp-gate.sh quick-fix`) komutu `.harness/state/<branch-slug>/track.json` dosyasını yazar; herhangi bir dosya veya satır sınırı uygulanmaz. `track == "quick_fix"` iken `verify-pr-stamps`, `gh pr create` ve yerel `git merge` kapıları Pre-PR damgalarını ve Walkthrough zorunluluğunu atlar. Suistimali önlemek için dal farkında (`<base>..HEAD`) yeni Spec/Plan dokümanı (`docs/superpowers/{specs,plans}/*`) bulunan dallarda `quick_fix` kaydı `pre-command-guard.sh` tarafından `force_ask` onayına tabi tutulur *(Builder Kararı)*.
+- **Karar:** `jev_classify` sonucu `quick_fix` çıktığında çalıştırılan `stamp-gate.sh track --class quick_fix` (kısa yol: `stamp-gate.sh quick-fix`) komutu `.harness/state/<branch-slug>/track.json` dosyasını yazar; herhangi bir dosya veya satır sınırı uygulanmaz. `track == "quick_fix"` iken `verify-pr-stamps`, `gh pr create` ve yerel `git merge` kapıları Pre-PR damgalarını ve Walkthrough zorunluluğunu atlar. Suistimali önlemek için dal farkında (`<base>..HEAD`) yeni Spec/Plan dokümanı (`docs/superpowers/{specs,plans}/*`) bulunan veya `pre-pr-review.json` oluşmuş dallarda `quick_fix` kaydı `pre-command-guard.sh` tarafından `force_ask` onayına tabi tutulur *(Builder Kararı)*.
 - **Elenen Alternatifler:**
   - *`<= 2` dosya ve `<= 60` satır fiziksel eşiği:* Meşru çok-dosyalı mekanik isim/konfigürasyon düzeltmelerini gereksiz yere tam törene sokacağı için kullanıcı tarafından elendi.
 
@@ -97,9 +113,14 @@ Bu tasarım; Faz 1–4 orkestrasyon katmanlarına dokunmadan **Pre-PR incelemele
 - **Durum:** Onaylandı
 - **Karar:** `pre-pr-readiness` akışında sıralama **(1) Sessiz derleme/test → (2) Koşullu `stamp-gate.sh ui` → (3) Birleşik `stamp-gate.sh review --kind pre-pr --auto-stamp` (maks. 2 tur) → (4) `docs/parking-lot.md` temizliği ve `docs/walkthroughs/*.md` üretimi + commit → (5) `gh pr create`** olarak değiştirilir. `gh pr create` sonrasında `stop-gate.sh` ile tetiklenen `pr-auditor` otomatik çalışmaya devam eder, `quick_fix` dallarında Walkthrough aramaz ve tek geçişte (`clear-pr-audit` + gerekirse tek düzeltme push'u) tamamlanır.
 
+### ADR-05: Swarm Desteğinin Tamamen Tasfiyesi ve Fiziksel `deny` Kapısı
+- **Durum:** Onaylandı (Kullanıcı Kararı)
+- **Bağlam:** Swarm modunda koordinatör üzerinde ~1.500 satırlık ağır bir kabuk/env kafesi taşınmasına rağmen işçilerin faz sınırları yalnızca yumuşak prompt başlıklarıyla tutulabilmekte ve harness içinde paralel ikinci bir orkestrasyon evreni yaratmaktadır.
+- **Karar:** Swarm orkestrasyonu, Coordinator-Only kabuk süzgeci, Worker/Integrator prompt enjeksiyonları, `stamp-gate.sh swarm-coordinator|swarm-quota` komutları ve `daemon.py` kota watchdog iş parçacıkları tamamen kaldırılır. `hooks.json` içindeki `swarm` eşleşmesi korunarak `pre-subagent-guard.sh` üzerinde tüm `swarm` araç çağrıları `"Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."` mesajıyla fiziksel olarak reddedilir (`deny`) ve `/swarm` girişimlerinde `SessionStart` + `AGENTS.md` aynı mesajla akışı kesip kullanıcıyı standart **Faz 2 (`jev_classify`)** rotasına yönlendirir.
+
 ---
 
-## 5. CLI, Durum Şemaları ve Kanca (Hook) Sözleşmeleri
+## 5. CLI, Durum Şemaları, Kanca Sözleşmeleri ve Tasfiye Haritası
 
 ### 5.1 `stamp-gate.sh` Alt Komutları
 
@@ -136,7 +157,8 @@ Bu tasarım; Faz 1–4 orkestrasyon katmanlarına dokunmadan **Pre-PR incelemele
 ./scripts/stamp-gate.sh pr-review --reset-rounds [--workspace <dir>]
 ```
 
-*(Builder Kararı — Geriye Dönük CLI Uyumluluğu: `stamp-gate.sh canon`, `security`, `security-scope`, `security-tree-sha`, `tdd` ve `review --kind tdd` alt komutları doğrudan çağrıldığında bozulmaması için CLI'da korunabilir, ancak `verify-pr-stamps`, `gh pr create`, yerel `git merge` ve `pre-pr-readiness` artık yalnızca `pr-review-pass.json` + koşullu `ui-pass.json` [veya `track.json == quick_fix`] arar.)*
+- **Kaldırılan `stamp-gate.sh` Alt Komutları:** `swarm-coordinator` ve `swarm-quota` tamamen kaldırılır (çağrıldığında standart bilinmeyen alt komut hatası `exit 1` döner).
+- **Korunan İsteğe Bağlı Alt Komutlar *(Builder Kararı)*:** `canon`, `security`, `security-scope`, `security-tree-sha`, `tdd` ve `review --kind tdd` alt komutları on-demand kullanım için CLI'da bırakılabilir, ancak zorunlu PR/merge doğrulamasından (`verify-pr-stamps`, `gh pr create`, yerel `git merge`) çıkarılır.
 
 #### Çıkış Kodları (`stamp-gate.sh review --kind pre-pr`)
 - `0`: İnceleme tamamlandı (1. tur `PASS`, 1. tur `FAIL` [2. tur hakkı açık], veya 2. tur `PASS`). `--auto-stamp` aktif ve `verdict == "PASS"` (`criticalCount == 0`, `importantCount == 0`, temiz çalışma ağacı, tam dal kapsamı) ise `pr-review-pass.json` otomatik yazılır.
@@ -189,7 +211,7 @@ Bu tasarım; Faz 1–4 orkestrasyon katmanlarına dokunmadan **Pre-PR incelemele
   "timestamp": "2026-12-08T09:10:00Z"
 }
 ```
-*(Not: Dal `mergeBaseOid` değişirse [ör. `main` üzerine rebase edilirse] yeni temel oluştuğu için önceki turlar sıfırlanmaz; yalnızca açık `--reset-rounds` ile sıfırlanır. `--allow-file` / `--plan` 1. turda verilmişse 2. turda tekrar verilmese bile `pre-pr-review.json` içinden miras alınır.)*
+*(Not: `--allow-file` / `--plan` 1. turda verilmişse 2. turda tekrar verilmese bile `pre-pr-review.json` içinden miras alınır.)*
 
 #### 3. `pr-review-pass.json` (Birleşik Sert PR Damgası)
 ```json
@@ -212,41 +234,53 @@ Bu tasarım; Faz 1–4 orkestrasyon katmanlarına dokunmadan **Pre-PR incelemele
   "timestamp": "2026-12-08T09:15:00Z"
 }
 ```
-*(Not: `VERDICT_JSON` ayrıştırıcısı hem `criticalCount`/`importantCount` hem de mevcut `spec-plan` şemasındaki `criticalGaps`/`importantGaps` anahtarlarını kabul eder.)*
+*(Not: `VERDICT_JSON` ayrıştırıcısı hem `criticalCount`/`importantCount` hem de `criticalGaps`/`importantGaps` anahtarlarını kabul eder.)*
 
 ### 5.3 Kanca (`PreToolUse`, `Stop`, `SessionStart`) ve Daemon Güncellemeleri
 
-1. **`verify_pr_stamps(workspace, ...)`:**
-   - `.harness/state/<branch-slug>/track.json` içinde `"track": "quick_fix"` varsa doğrudan `(True, "")` döner.
-   - Aksi halde:
-     - `pr-review-pass.json` varlığını, `verdict == "PASS"`, `criticalCount == 0`, `importantCount == 0` ve `codeTreeSha == current_sha` eşleşmesini doğrular.
-     - Dal farkında UI dosyası değişmiş ve `impeccable` kuruluysa mevcut `ui-pass.json` (`codeTreeSha == current_sha`, `p0Count == 0`, `p1Count == 0`, `detectorFindings == 0`, `scannedWebFiles`) doğrulamasını uygular.
-2. **`evaluate_pre_command` (`pre-command-guard.sh`):**
+1. **`evaluate_pre_subagent` (`pre-subagent-guard.sh`):**
+   - `if tool_name == "swarm":` (`.harness-ignore` yoksa) her zaman `{"decision": "deny", "reason": "Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."}` döner.
+   - `is_active_swarm_coordinator` kontrolü kaldırılır (`invoke_subagent` ve `run_workflow` kendi standart model/AST kurallarıyla çalışmaya devam eder).
+2. **`evaluate_pre_edit` (`pre-edit-guard.sh`):**
+   - `is_active_swarm_coordinator` kontrolü kaldırılır; `main`/`master` dal kilidi, Türkçe doküman sözlük kuralı ve tehlikeli kod deseni taraması aynen korunur.
+3. **`evaluate_pre_command` (`pre-command-guard.sh`):**
+   - Swarm Coordinator kabuk/komut beyaz listesi tamamen kaldırılır.
    - **Devre Kesici & Muafiyet Koruması (`force_ask`):**
-     - `stamp-gate.sh` çağrısında `--reset-rounds` veya `--circuit-breaker-override` bayrağı varsa `decision: "force_ask"` döner (kullanıcı onayı zorunlu).
+     - `stamp-gate.sh` çağrısında `--reset-rounds` veya `--circuit-breaker-override` bayrağı varsa `decision: "force_ask"` döner.
      - `stamp-gate.sh quick-fix` veya `track --class quick_fix` çağrıldığında dal farkında `docs/superpowers/specs/` veya `docs/superpowers/plans/` altında eklenmiş/değişmiş dosya varsa ya da dalda zaten `pre-pr-review.json` mevcutsa `decision: "force_ask"` döner.
    - **`gh pr create` ve Remote'suz Yerel `git merge` (`main`/`master`):**
      - `track.json` içinde `"track": "quick_fix"` aktifse: Walkthrough doğrulaması, `verify_pr_stamps` ve `allowedFiles` kontrolü atlanır; yalnızca korumalı dal, temiz `git status` (`gh pr create` için) ve diff içindeki `.md` dokümanlarının `## Teknik Terimler Sözlüğü` kontrolü çalıştırılır.
      - Standart rotalarda (`track != "quick_fix"`): Walkthrough doğrulaması (`>= 2` Mermaid + %100 diff dosya kapsama + Ne/Neden), doküman sözlük kontrolü, `verify_pr_stamps` (`pr-review-pass.json` + koşullu `ui-pass.json`) ve `pr-review-pass.json` içindeki `allowedFiles` (boş olmayan liste tanımlıysa) kapsam kontrolü çalıştırılır.
-   - **Swarm Coordinator İzinleri (`_evaluate_coordinator_stamp_gate`):**
-     - Koordinatör `verify-pr-stamps`, `tree-sha`, `swarm-coordinator`, `swarm-quota`, `dispatch`, `select-model` okuyabilir; `pr-review`, `track`, `quick-fix` ve `review` yazma/inceleme komutlarını ise Swarm işçilerine (`planner` / `integrator`) devreder.
-3. **`compute_tree_and_stamp_state` (`daemon.py` & `SessionStart`):**
-   - `tree-state.json` içine `track` (`str`), `prReviewStampStatus` (`fresh|stale|missing|invalid`), `prReviewStampValid` (`bool`), `prReviewStampSha` (`str`) ve `prePrCircuitBreakerTripped` (`bool`) alanları eklenir.
-   - `build_session_start_payload`: `track != "quick_fix"` iken bayatlayan `pr-review-pass` ve koşullu `ui-pass` damgalarını `[DAEMON STAMP NOTICE]` altında bildirir; devre kesici tetiklenmişse `[PRE-PR CIRCUIT BREAKER]` uyarısı gösterir.
+4. **`evaluate_stop_gate` (`stop-gate.sh`):**
+   - `term_reason == "ERROR"` altındaki Swarm kota bekleme (`record_swarm_quota_pause`) dalı kaldırılır; yalnızca `term_reason == "NO_TOOL_CALL"` iken `pr-audit-pending.json` (`stopRetries < 2`, `auditDispatched == False`) kontrolü korunur.
+5. **`compute_tree_and_stamp_state`, `build_session_start_payload` ve `daemon.py`:**
+   - `daemon.py` içinden `_quota_resume_inflight`, `has_active_swarm_quota_wait` TTL muafiyeti ve `attempt_swarm_quota_resume` iş parçacıkları kaldırılır.
+   - `tree-state.json` içine `track`, `prReviewStampStatus` (`fresh|stale|missing|invalid`), `prReviewStampValid`, `prReviewStampSha` ve `prePrCircuitBreakerTripped` alanları eklenir.
+   - `build_session_start_payload`: Swarm Worker/Coordinator/Quota satırları silinir; `HOOK_INPUT.lastUserInput` içinde `/swarm` algılanırsa `[SWARM UNSUPPORTED] Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor.` direktifi enjekte edilir; `track != "quick_fix"` iken bayat `pr-review-pass` ve koşullu `ui-pass` damgaları ile devre kesici durumu bildirilir.
+
+### 5.4 Test Paketi Güncelleme Haritası
+Swarm tasfiyesi ve birleşik Pre-PR kapısı kapsamında güncellenecek 9 test dosyası:
+- `tests/test-subagent-and-stop-hooks.sh`: Swarm brief/kota testleri silinip her `swarm` eyleminin tam `"Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."` mesajıyla `deny` edildiği doğrulanır.
+- `tests/test-command-hooks.sh`: Swarm koordinatör kabuk testleri silinir; `gh pr create` ve yerel `git merge` testleri `pr-review-pass.json`, `track.json == quick_fix` muafiyeti ve `--reset-rounds` / `--circuit-breaker-override` `force_ask` kurallarına güncellenir.
+- `tests/test-edit-and-session-hooks.sh`: Swarm koordinatör edit/session testleri silinir; `/swarm` girdi uyarısı ve yeni `pr-review-pass` bayat damga bildirimi test edilir.
+- `tests/test-stamp-and-common.sh`: `swarm-coordinator`/`swarm-quota` testleri silinir; `track` / `quick-fix`, `pr-review`, 2-tur devre kesici (`Round 1 FAIL -> Batch Fix -> Round 2 Regression -> exit 43`) testleri eklenir.
+- `tests/test-sidecar-daemon.sh`: Swarm kota watchdog testleri silinir; `tree-state.json` `prReviewStampStatus` ve `track` önbellek testleri güncellenir.
+- `tests/test-plugin-bundle.sh` & `tests/test-rules-and-agents.sh` & `tests/test-utilities.sh`: `AGENTS.md`, `SKILL.md` ve uçtan uca yaşam döngüsü sözleşmeleri yeni Swarm-yasaklı ve tekli Pre-PR kapılı yapıya uyarlanır (`54` dosya kilidi korunur).
 
 ---
 
 ## 6. Builder Kararları ve Builder'a Bırakılan Detaylar
 
 ### Tasarımda Benim Verdiğim Kararlar (Builder Calls — Kontrolüne Sunulanlar)
-1. **`pre-pr` Model Profili:** Birleşik Pre-PR incelemesi hem mimari hem güvenlik hem TDD kapsadığı için birincil `claude -p --model opus --effort high`, `exit 42` fallback seçenekleri ise `claude-opus-5-5-high` ve 30 sn varsayılanı `gemini-4-carbon-high` olarak seçildi.
-2. **Devre Kesici Manipülasyon Koruması (`force_ask`):** `--reset-rounds`, `--circuit-breaker-override` ve Spec/Plan bulunan bir dalda sonradan `quick_fix` işaretleme girişimleri `pre-command-guard.sh` üzerinde Antigravity `force_ask` kullanıcı onayına bağlandı.
-3. **`quick_fix` Altında `ui-pass.json` Muafiyeti:** Seçtiğin *"tam Pre-PR ve Walkthrough muafiyeti"* doğrultusunda `quick_fix` dallarında `ui-pass.json` da bloklayıcı kapıdan muaf tutuldu.
-4. **Uzman Alt Ajan Dosyalarının Pakette Korunması:** `agents/canon-auditor.md` ve `agents/security-reviewer.md` dosyaları zorunlu PR kapısından çıkarılırken, 54 dosyalık eklenti paket yapısını bozmamak ve `entropy-sweep` / isteğe bağlı manuel denetimlerde kullanılabilmek üzere pakette isteğe bağlı (on-demand) olarak bırakıldı.
+1. **Çift Katmanlı Swarm Kesici (`SessionStart` + `PreToolUse`):** Hem kullanıcı `/swarm` yazdığında `SessionStart` + `AGENTS.md` üzerinden, hem de ajan `swarm(...)` aracını herhangi bir `action` ile çağırdığında `pre-subagent-guard.sh` üzerinden birebir `"Bu harness'ın kurulu olduğu projelerde swarm kullanımı desteklenmiyor."` mesajıyla kesilmesi (`.harness-ignore` olan projeler muaf).
+2. **`pre-pr` Model Profili:** Birleşik Pre-PR incelemesi için birincil `claude -p --model opus --effort high`, `exit 42` 30 sn fallback seçenekleri `claude-opus-5-5-high` ve varsayılan `gemini-4-carbon-high`.
+3. **Devre Kesici Manipülasyon Koruması (`force_ask`):** `--reset-rounds`, `--circuit-breaker-override` ve Spec/Plan bulunan bir dalda sonradan `quick_fix` işaretleme girişimlerinin `pre-command-guard.sh` üzerinde Antigravity `force_ask` kullanıcı onayına bağlanması.
+4. **`quick_fix` Altında Tam Muafiyet ve `pr-auditor` Uyumu:** `quick_fix` dallarında `pr-review-pass.json`, `ui-pass.json` ve Walkthrough zorunluluklarının tamamının atlanması ve Post-PR `pr-auditor` Dimension 7'nin bu dallarda Walkthrough'u `N/A (quick_fix exempt)` kabul etmesi.
+5. **Uzman Alt Ajan Dosyalarının Pakette Korunması:** `agents/canon-auditor.md` ve `agents/security-reviewer.md` dosyalarının zorunlu PR kapısından çıkarılıp 54 dosyalık paket bütünlüğü ve on-demand kullanım için pakette bırakılması.
 
 ### Uygulayıcıya (Builder'a) Bırakılanlar
-- `_build_external_review_prompt` içinde 1. Tur (Tam Denetim) ve 2. Tur (Regresyon Modu) İngilizce prompt metinlerinin kesin ifadeleri ve Round 1 rapor özetinin kırpma (*truncation*) boyutu (ör. maks. `16 KB`).
-- Mevcut 10 Bash test dosyasındaki (`test-command-hooks.sh`, `test-stamp-and-common.sh`, `test-sidecar-daemon.sh`, `test-plugin-bundle.sh`, `test-rules-and-agents.sh`, vb.) uçtan uca PR oluşturma ve merge senaryolarının `pr-review-pass.json`, 2-tur devre kesici ve `quick_fix` muafiyetini test edecek şekilde güncellenmesi.
+- `_build_external_review_prompt` içinde 1. Tur (Tam Denetim) ve 2. Tur (Regresyon Modu) İngilizce prompt metinlerinin kesin ifadeleri ve 1. tur raporunun kırpma boyutu (ör. maks. `16 KB`).
+- Test dosyalarındaki yardımcı fonksiyonların (`test-helpers.sh` veya yerel stamp yardımcılarının) yeni `pr-review-pass.json` şemasına göre düzenlenmesi.
 
 ---
 
@@ -256,7 +290,7 @@ Bu tasarım; Faz 1–4 orkestrasyon katmanlarına dokunmadan **Pre-PR incelemele
 | :--- | :--- |
 | **Unified Pre-PR Gate (`pr-review-pass.json`)** | PR açılışı veya yerel merge öncesinde Canon, Clean Architecture, 7-Yüzey Güvenlik ve TDD test kapsamını tek geçişte doğrulayan birleşik kriptografik ağaç damgası. |
 | **Circuit Breaker (Devre Kesici)** | Birleşik Pre-PR incelemesini en fazla 2 turla (`1. Tur Tam Denetim + 2. Tur Regresyon Kontrolü`) sınırlayan ve 2. tur sonunda `exit 43` dönerek sonsuz düzeltme döngüsünü durduran deterministik koruma. |
-| **Batch Fix (Toplu Düzeltme)** | 1. tur incelemesinde tespit edilen tüm bloklayıcı bulguların tek tek damga yakmak yerine tek bir düzeltme diliminde topluca çözülüp commit edilmesi. |
+| **Batch Fix (Toplu Düzeltme)** | 1. tur incelemesinde tespit edilen tüm bloklayıcı bulguların tek bir düzeltme diliminde topluca çözülüp commit edilmesi. |
 | **Regression-Only Mode (Yalnızca Regresyon Modu)** | 2. inceleme turunda yeni stil veya spekülatif kenar-durum talebi üretmeyi yasaklayıp yalnızca 1. tur bulgularının kapanışını ve düzeltme farkının yeni hata sokmadığını denetleyen inceleme kipi. |
 | **Track Exemption (`track.json`)** | `jev_classify` tarafından `quick_fix` olarak sınıflandırılan dalları Pre-PR damgaları ve Walkthrough zorunluluğundan muaf tutan dal bazlı durum kaydı. |
-| **Single-Pass Post-PR Audit** | `gh pr create` sonrasında `stop-gate.sh` tarafından tetiklenen `pr-auditor` incelemesinin yeniden döngüye girmeden tek geçişte tamamlanıp kapatılması ilkesi. |
+| **Swarm Hard Deny** | Harness kurulu projelerde `/swarm` ve `swarm` araç çağrılarını fiziksel kancayla reddedip tüm görevleri standart Faz 2 (`jev_classify`) akışına zorlayan güvenlik sınırı. |
