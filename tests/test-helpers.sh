@@ -111,7 +111,18 @@ _should_skip_nonexec_mode_for_root() {
   return 1
 }
 
-# Standard test runner: discovers and executes all test_* functions in caller script
+# Write a valid (skipped) mutation.json stamp bound to the current codeTreeSha (test fixture helper)
+stamp_mutation_pass() {
+  local ws="$1" slug sha dir
+  slug="$(bash -c 'source "$1/scripts/hooks/common.sh"; harness_branch_slug "$2"' _ "$REPO_ROOT" "$ws")"
+  sha="$("$REPO_ROOT/scripts/stamp-gate.sh" tree-sha --workspace "$ws")"
+  dir="$ws/.harness/state/$slug"
+  mkdir -p "$dir"
+  jq -n --arg sha "$sha" '{status:"skipped",reason:"test fixture",codeTreeSha:$sha,score:null,mode:"skipped"}' > "$dir/mutation.json"
+}
+
+# Standard test runner: discovers and executes all test_* functions in caller script.
+# Supports parallel execution via HARNESS_TEST_FUNC_JOBS (default: 4; set 1 for serial).
 run_tests() {
   local pattern="${1:-test_}"
   local funcs=()
@@ -135,35 +146,116 @@ run_tests() {
   local caller_name
   caller_name="$(basename "${BASH_SOURCE[1]:-$0}")"
 
-  echo "=== Running ${#funcs[@]} tests in $caller_name ==="
+  local func_jobs="${HARNESS_TEST_FUNC_JOBS:-4}"
+  if ! [[ "$func_jobs" =~ ^[0-9]+$ ]] || [ "$func_jobs" -lt 1 ]; then
+    func_jobs=1
+  fi
+
+  echo "=== Running ${#funcs[@]} tests in $caller_name (jobs=$func_jobs) ==="
 
   local passed=0
   local failed=0
   local total=${#funcs[@]}
 
-  for fn in "${funcs[@]}"; do
-    printf "  %-55s " "$fn"
-    local output
-    local status
-    set +e
-    output=$( (set -euo pipefail; "$fn") 2>&1 )
-    status=$?
-    set -e
+  if [ "$func_jobs" -eq 1 ] || [ "$total" -eq 1 ]; then
+    local fn output status
+    for fn in "${funcs[@]}"; do
+      printf "  %-55s " "$fn"
+      set +e
+      output=$( (set -euo pipefail; "$fn") 2>&1 )
+      status=$?
+      set -e
 
-    if [ "$status" -eq 0 ]; then
-      echo "PASS"
-      passed=$((passed + 1))
-      if [ -n "$output" ] && printf '%s\n' "$output" | grep -q 'SKIP:'; then
-        printf '%s\n' "$output" | grep 'SKIP:' | sed 's/^/      /'
+      if [ "$status" -eq 0 ]; then
+        echo "PASS"
+        passed=$((passed + 1))
+        if [ -n "$output" ] && printf '%s\n' "$output" | grep -q 'SKIP:'; then
+          printf '%s\n' "$output" | grep 'SKIP:' | sed 's/^/      /'
+        fi
+      else
+        echo "FAIL"
+        failed=$((failed + 1))
+        if [ -n "$output" ]; then
+          echo "$output" | sed 's/^/    /' >&2
+        fi
       fi
-    else
-      echo "FAIL"
-      failed=$((failed + 1))
-      if [ -n "$output" ]; then
-        echo "$output" | sed 's/^/    /' >&2
-      fi
+    done
+  else
+    local res_dir
+    res_dir=$(mktemp -d "${TMPDIR:-/tmp}/harness-func-res.XXXXXX")
+    if [ -n "${_HARNESS_TEMP_TRACKER:-}" ] && [ -f "$_HARNESS_TEMP_TRACKER" ]; then
+      echo "$res_dir" >> "$_HARNESS_TEMP_TRACKER"
     fi
-  done
+
+    local active_pids=()
+    local idx=0
+    local fn
+    for fn in "${funcs[@]}"; do
+      # Throttle to func_jobs concurrent subshells (Bash 3.2 compatible, no wait -n)
+      while [ ${#active_pids[@]} -ge "$func_jobs" ]; do
+        local next_pids=()
+        local pid
+        for pid in "${active_pids[@]}"; do
+          if kill -0 "$pid" 2>/dev/null; then
+            next_pids+=("$pid")
+          else
+            wait "$pid" 2>/dev/null || true
+          fi
+        done
+        active_pids=("${next_pids[@]+"${next_pids[@]}"}")
+        if [ ${#active_pids[@]} -ge "$func_jobs" ]; then
+          sleep 0.05
+        fi
+      done
+
+      (
+        # Isolate per-test temp dir tracker so parallel subshells never race on cleanup
+        _HARNESS_TEMP_TRACKER=$(mktemp "${TMPDIR:-/tmp}/harness-temp-tracker.XXXXXX")
+        trap _cleanup_harness_temp_dirs EXIT INT TERM
+        set +e
+        (set -euo pipefail; "$fn") > "$res_dir/$idx.out" 2>&1
+        printf '%d\n' "$?" > "$res_dir/$idx.rc"
+      ) &
+      active_pids+=("$!")
+      idx=$((idx + 1))
+    done
+
+    local pid
+    for pid in "${active_pids[@]+"${active_pids[@]}"}"; do
+      wait "$pid" 2>/dev/null || true
+    done
+
+    local i=0
+    local status output
+    while [ "$i" -lt "$total" ]; do
+      fn="${funcs[$i]}"
+      printf "  %-55s " "$fn"
+      status=1
+      if [ -f "$res_dir/$i.rc" ]; then
+        status=$(cat "$res_dir/$i.rc")
+      fi
+      output=""
+      if [ -f "$res_dir/$i.out" ]; then
+        output=$(cat "$res_dir/$i.out")
+      fi
+
+      if [ "$status" -eq 0 ]; then
+        echo "PASS"
+        passed=$((passed + 1))
+        if [ -n "$output" ] && printf '%s\n' "$output" | grep -q 'SKIP:'; then
+          printf '%s\n' "$output" | grep 'SKIP:' | sed 's/^/      /'
+        fi
+      else
+        echo "FAIL"
+        failed=$((failed + 1))
+        if [ -n "$output" ]; then
+          echo "$output" | sed 's/^/    /' >&2
+        fi
+      fi
+      i=$((i + 1))
+    done
+    rm -rf "$res_dir" 2>/dev/null || true
+  fi
 
   echo "Summary ($caller_name): $passed passed, $failed failed, $total total"
   if [ "$failed" -gt 0 ]; then

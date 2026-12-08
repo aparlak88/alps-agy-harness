@@ -92,6 +92,20 @@ def _run_pre_pr_external_review_phase5(auto_stamp, base_state, crit_count, diff_
         "dirtyWorkingTree": False,
         "timestamp": state_payload["timestamp"],
     }
+    append_metric(
+        workspace,
+        {
+            "gate": "pre-pr",
+            "verdict": verdict_val,
+            "round": next_round,
+            "criticalCount": crit_count,
+            "importantCount": imp_count,
+            "tool": provider_label,
+            "mode": mode,
+            "branch": get_branch_name(workspace),
+            "circuitBreakerTripped": tripped_after_round,
+        },
+    )
     if fix_diff_patch_path is not None:
         meta["fixDiffPatchPath"] = str(fix_diff_patch_path)
     if tripped_after_round:

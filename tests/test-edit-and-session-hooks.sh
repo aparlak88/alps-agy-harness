@@ -1122,7 +1122,7 @@ test_pre_edit_denies_protected_harness_state_files_across_worktrees() {
   git -C "$repo" worktree add "$wt_feat" -b "feat/wt-tamper" --quiet
 
   local fn out_w out_e
-  for fn in "pr-review-pass.json" "pre-pr-review.json" "pre-pr-review.md" "pre-pr-review-round-1.md" "pre-pr-review-round-2.md" "pre-pr-diff.patch" "pre-pr-fix-diff.patch" "track.json" "ui-pass.json" "pr-audit-pending.json"; do
+  for fn in "pr-review-pass.json" "pre-pr-review.json" "pre-pr-review.md" "pre-pr-review-round-1.md" "pre-pr-review-round-2.md" "pre-pr-diff.patch" "pre-pr-fix-diff.patch" "track.json" "ui-pass.json" "pr-audit-pending.json" "mutation.json" "mutation-rounds.json"; do
     out_w=$(jq -nc --arg ws "$repo" --arg path ".harness/state/feat-x/$fn" \
       '{workspacePaths: [$ws], toolCall: {name: "write_file", args: {Path: $path, Content: "{\"verdict\":\"PASS\"}"}}}' \
       | "$PRE_EDIT_GUARD")

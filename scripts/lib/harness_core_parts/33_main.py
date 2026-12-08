@@ -56,6 +56,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_ui.add_argument("--p1", type=int, default=0)
     p_ui.add_argument("--target", action="append", default=[])
 
+    p_mut = sub.add_parser("mutation-gate")
+    p_mut.add_argument("--workspace", default=".")
+    p_mut.add_argument("--auto-stamp", action="store_true")
+    p_mut.add_argument("--threshold", default="70")
+    p_mut.add_argument("--llm-report", default="")
+    p_mut.add_argument("--reset-rounds", action="store_true")
+
+    p_less = sub.add_parser("lessons-suggest")
+    p_less.add_argument("--workspace", default=".")
+
+    p_retro = sub.add_parser("retro")
+    p_retro.add_argument("--workspace", default=".")
+    p_retro.add_argument("--last", type=int, default=0)
+    p_retro.add_argument("--out", default="")
+
     p_tdd = sub.add_parser("tdd-stamp")
     p_tdd.add_argument("--workspace", default=".")
     p_tdd.add_argument("--verdict", required=True)
@@ -211,6 +226,45 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not ok:
             print(err, file=sys.stderr)
             return rc
+        return 0
+
+    if args.subcommand == "mutation-gate":
+        rc, out_text, err_text = mutation_gate_run(
+            Path(args.workspace),
+            auto_stamp=args.auto_stamp,
+            threshold=args.threshold,
+            llm_report=args.llm_report,
+            reset_rounds=args.reset_rounds,
+        )
+        if out_text:
+            print(out_text)
+        if err_text:
+            print(err_text, file=sys.stderr)
+        return rc
+
+    if args.subcommand == "lessons-suggest":
+        for line in lessons_suggest(Path(args.workspace)):
+            print(line)
+        return 0
+
+    if args.subcommand == "retro":
+        ws = Path(args.workspace)
+        if args.last < 0:
+            print("Error: retro --last must be >= 0", file=sys.stderr)
+            return 1
+        out_path, path_err = validate_retro_out_path(ws, args.out or "")
+        if path_err or out_path is None:
+            print(path_err, file=sys.stderr)
+            return 1
+        report = retro_report(ws, args.last)
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(report, encoding="utf-8")
+        except OSError as exc:
+            print(f"Error: cannot write retro report: {exc}", file=sys.stderr)
+            return 1
+        print(report, end="")
+        print(f"Retro report written to {out_path}", file=sys.stderr)
         return 0
 
     if args.subcommand == "tdd-stamp":

@@ -27,6 +27,7 @@ EXPECTED_SKILLS=(
   "playwright-e2e"
   "mobile-diagnostics"
   "revenuecat-integration"
+  "harness-retro"
 )
 
 test_all_eleven_skills_frontmatter_and_folder_match() {
@@ -142,7 +143,7 @@ test_all_eleven_skills_frontmatter_and_folder_match() {
   # 4. Verify total tracked/staged/working plugin bundle file count (excluding project lifecycle docs)
   local bundle_count
   bundle_count=$(git -C "$REPO_ROOT" ls-files -c -o --exclude-standard | grep -Ev "^docs/(superpowers|walkthroughs|canon)/|^docs/parking-lot\.md$" | wc -l | tr -d '[:space:]')
-  assert_eq "95" "$bundle_count" "Plugin bundle must have exactly 95 core files (excluding docs/superpowers/, docs/walkthroughs/, docs/canon/, docs/parking-lot.md)"
+  assert_eq "122" "$bundle_count" "Plugin bundle must have exactly 122 core files (excluding docs/superpowers/, docs/walkthroughs/, docs/canon/, docs/parking-lot.md)"
 }
 
 test_templates_and_readme_glossary_and_mermaid_contracts() {
@@ -447,6 +448,7 @@ EOF
   HARNESS_CLAUDE_BIN="$mock_claude" "$STAMP_GATE" review --workspace "$repo" --kind pre-pr --allow-file "src/Billing.ts" --allow-file "docs/superpowers/specs/billing-spec.md" --auto-stamp >/dev/null
   [ -f "$repo/.harness/state/feat-billing/pr-review-pass.json" ] || { echo "pr-review-pass.json was not written by --auto-stamp" >&2; return 1; }
   assert_json_field "$repo/.harness/state/feat-billing/pr-review-pass.json" ".verdict" "PASS" "pr-review-pass.json must record PASS"
+  stamp_mutation_pass "$repo"
 
   local sha_before_wt
   sha_before_wt=$("$STAMP_GATE" tree-sha --workspace "$repo")

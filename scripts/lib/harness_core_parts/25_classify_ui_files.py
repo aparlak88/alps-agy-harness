@@ -353,6 +353,8 @@ PROTECTED_HARNESS_STATE_FILES = frozenset(
         "track.json",
         "ui-pass.json",
         "pr-audit-pending.json",
+        "mutation.json",
+        "mutation-rounds.json",
     )
 )
 VALID_TRACK_CLASSES = frozenset(

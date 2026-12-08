@@ -7,7 +7,7 @@ def verify_pr_stamps(
     diff_files: Optional[list[str]] = None,
     config_dir: Optional[Path] = None,
 ) -> tuple[bool, str]:
-    """Verify quick_fix track exemption or pr-review-pass.json and conditional ui-pass.json."""
+    """Verify quick_fix track exemption or pr-review-pass.json, mutation.json, and conditional ui-pass.json."""
     live_head = get_head_oid(workspace)
     if live_head == "UNBORN":
         return False, "Error: verify-pr-stamps failed: repository HEAD is UNBORN (no commits found)"
@@ -26,6 +26,12 @@ def verify_pr_stamps(
     pr_ok, pr_err, _ = _validate_pr_review_stamp_data(pr_review_file, current_sha, "Error: verify-pr-stamps failed")
     if not pr_ok:
         return False, pr_err
+
+    mut_ok, mut_err = _validate_mutation_stamp_data(
+        state_dir / MUTATION_STAMP_FILE, current_sha, "Error: verify-pr-stamps failed"
+    )
+    if not mut_ok:
+        return False, mut_err
 
     need_ui, ui_info_chk, _ = requires_ui_stamp(workspace, diff_files=diff_files, config_dir=config_dir)
     if need_ui or ui_file.is_file():
@@ -272,6 +278,14 @@ def evaluate_pre_edit(
                 "reason": (
                     f"Direct write/edit to protected harness state file '{rel_path}' is blocked. "
                     "Use scripts/stamp-gate.sh to manage gate stamps and track state."
+                ),
+            }
+        if rel_lower == ".harness/mutation.json":
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Direct write/edit to protected harness config file '{rel_path}' is blocked. "
+                    "Ask the user to review and apply any .harness/mutation.json changes."
                 ),
             }
         return {"decision": "allow"}

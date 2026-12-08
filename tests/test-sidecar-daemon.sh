@@ -898,6 +898,7 @@ EOF
   git -C "$repo" commit -m "feat: app v1" --quiet
 
   "$REPO_ROOT/scripts/stamp-gate.sh" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high >/dev/null
+  stamp_mutation_pass "$repo"
 
   HARNESS_DAEMON_SOCK="$sock_path" \
   HARNESS_DAEMON_DATA_DIR="$data_dir" \
@@ -940,6 +941,7 @@ EOF
 
   # Stamp pr-review-pass BEFORE Walkthrough commit -> Walkthrough commit keeps prReviewStampStatus == fresh!
   "$REPO_ROOT/scripts/stamp-gate.sh" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high >/dev/null
+  stamp_mutation_pass "$repo"
   _wait_for_file_jq "$tree_cache" '.prReviewStampStatus == "fresh" and .prReviewStampValid == true' 50 || {
     echo "tree-state.json did not refresh after pr-review stamp" >&2
     return 1
@@ -1725,6 +1727,7 @@ sequenceDiagram
 EOF
 
   "$REPO_ROOT/scripts/stamp-gate.sh" pr-review --workspace "$wt_admin" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/AdminPage.ts" >/dev/null
+  stamp_mutation_pass "$wt_admin"
 
   HARNESS_DAEMON_SOCK="$sock_path" \
   HARNESS_DAEMON_DATA_DIR="$data_dir" \
@@ -2202,4 +2205,5 @@ test_faz2_bypass_and_virtual_branch_daemon_parity() {
   fi
 }
 
-run_tests "$@"
+# Daemon tests include strict latency budgets (e.g., 500ms); keep intra-suite execution serial.
+HARNESS_TEST_FUNC_JOBS=1 run_tests "$@"

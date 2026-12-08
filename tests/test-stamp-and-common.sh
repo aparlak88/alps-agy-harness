@@ -85,6 +85,7 @@ test_code_tree_sha_ignores_walkthrough_and_parking_lot_but_changes_on_src_and_le
 
   # Stamp pr-review PASS
   "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --plan "docs/plans/plan.md" --allow-file "src/app.ts" --workspace "$repo"
+  stamp_mutation_pass "$repo"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
   # Commit walkthrough -> tree-sha stays identical and verify-pr-stamps stays valid
@@ -121,6 +122,7 @@ test_code_tree_sha_ignores_walkthrough_and_parking_lot_but_changes_on_src_and_le
 
   # Re-stamp, then modify docs/canon/lessons.md -> tree-sha changes and verify-pr-stamps fails
   "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --workspace "$repo"
+  stamp_mutation_pass "$repo"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
   mkdir -p "$repo/docs/canon"
@@ -604,6 +606,7 @@ test_verify_pr_stamps_missing_and_fail_verdicts() {
   state_dir=$(harness_state_dir "$repo")
   rm -f "$state_dir/canon-pass.json" "$state_dir/security-pass.json" "$state_dir/tdd-pass.json"
   "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
+  stamp_mutation_pass "$repo"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
   # Forged pr-review-pass.json variations MUST all be rejected by verify-pr-stamps
@@ -948,6 +951,7 @@ test_ui_stamp_web_detect_enforcement_and_native_p0_p1_validation() {
   git -C "$repo" add src/Order.cs
   git -C "$repo" commit -m "feat: backend order" --quiet
   "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Order.cs"
+  stamp_mutation_pass "$repo"
 
   cat << 'EOF' > "$mock_bin"
 #!/usr/bin/env bash
@@ -964,6 +968,7 @@ EOF
   git -C "$repo" add src/app/Hero.html
   git -C "$repo" commit -m "feat: add Hero.html" --quiet
   "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Order.cs" --allow-file "src/app/Hero.html"
+  stamp_mutation_pass "$repo"
 
   # Without Impeccable installed -> verify-pr-stamps passes without ui-pass.json
   HARNESS_CONFIG_DIR="$mock_cfg" env -u HARNESS_IMPECCABLE_BIN -u HARNESS_IMPECCABLE_SKILL_DIR \
@@ -1043,6 +1048,7 @@ EOF
   git -C "$repo" add src/app/Hero.html
   git -C "$repo" commit -m "feat: update Hero.html" --quiet
   "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Order.cs" --allow-file "src/app/Hero.html"
+  stamp_mutation_pass "$repo"
 
   local stale_err
   if stale_err=$(HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_BIN="$mock_bin" \
@@ -1072,6 +1078,7 @@ EOF
   git -C "$native_repo" add Sources/Features/PaywallView.swift
   git -C "$native_repo" commit -m "feat: add PaywallView" --quiet
   "$STAMP_GATE" pr-review --workspace "$native_repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "Sources/Features/PaywallView.swift"
+  stamp_mutation_pass "$native_repo"
 
   if HARNESS_CONFIG_DIR="$mock_cfg" HARNESS_IMPECCABLE_SKILL_DIR="$native_skill_dir" \
       "$STAMP_GATE" verify-pr-stamps --workspace "$native_repo" >/dev/null 2>&1; then
@@ -1284,6 +1291,7 @@ EOF
   fi
 
   "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --allow-file "src/Math.ts" --allow-file "tests/Math.test.ts"
+  stamp_mutation_pass "$repo"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
 
   echo "export const double = (n: number) => n + n;" > "$repo/src/Math.ts"
@@ -1370,6 +1378,7 @@ EOF
     return 1
   fi
   "$STAMP_GATE" pr-review --workspace "$repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus
+  stamp_mutation_pass "$repo"
   jq -c '.verdict = "PASS" | .criticalCount = 0 | .importantCount = 1' "$state_dir/pr-review-pass.json" > "$state_dir/pr-review-pass.json.tmp" && mv "$state_dir/pr-review-pass.json.tmp" "$state_dir/pr-review-pass.json"
   if "$STAMP_GATE" verify-pr-stamps --workspace "$repo" >/dev/null 2>&1; then
     echo "verify-pr-stamps must reject importantCount=1 in pr-review-pass.json" >&2
@@ -1488,6 +1497,7 @@ EOF
     return 1
   fi
   "$STAMP_GATE" pr-review --workspace "$del_repo" --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --allow-file "src/Old.ts"
+  stamp_mutation_pass "$del_repo"
   "$STAMP_GATE" verify-pr-stamps --workspace "$del_repo"
 }
 
@@ -1580,6 +1590,7 @@ EOF
 
   "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
   "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
+  stamp_mutation_pass "$repo"
 
   local state_dir sec_sha_initial code_sha_initial
   state_dir=$(harness_state_dir "$repo")
@@ -1619,6 +1630,7 @@ EOF
 
   # Re-stamp ONLY pr-review (leaving security-pass.json untouched) -> verify-pr-stamps and security-scope both stay valid!
   "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
+  stamp_mutation_pass "$repo"
   "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
   assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "true"
 
@@ -1641,6 +1653,7 @@ EOF
     assert_contains "$pr_err" "pr-review-pass.json codeTreeSha"
     "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
     "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
+    stamp_mutation_pass "$repo"
     assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "true"
     "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
     sec_sha_initial=$("$STAMP_GATE" security-tree-sha --workspace "$repo")
@@ -1677,6 +1690,7 @@ EOF
     fi
     "$STAMP_GATE" security --verdict PASS --critical 0 --important 0 --workspace "$repo"
     "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --workspace "$repo"
+    stamp_mutation_pass "$repo"
     assert_json_field "$("$STAMP_GATE" security-scope --workspace "$repo")" ".stampFresh" "true"
     "$STAMP_GATE" verify-pr-stamps --workspace "$repo"
     sec_sha_initial="$cur_sec_py"
@@ -2099,6 +2113,7 @@ test_pr_review_stamp_validation_and_override() {
 
   # 4. Valid claude-cli PASS writes pr-review-pass.json bound to codeTreeSha
   "$STAMP_GATE" pr-review --verdict PASS --critical 0 --important 0 --provider claude-cli --model opus --effort high --plan docs/p.md --allow-file ./src/a.py --workspace "$repo"
+  stamp_mutation_pass "$repo"
   [ -f "$state_dir/pr-review-pass.json" ] || { echo "Expected pr-review-pass.json" >&2; return 1; }
   assert_json_field "$state_dir/pr-review-pass.json" ".gate" "pr-review"
   assert_json_field "$state_dir/pr-review-pass.json" ".verdict" "PASS"

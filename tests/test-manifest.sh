@@ -159,9 +159,13 @@ EOF
   chmod +x "$tmp_dir/tests/test-b.sh" "$tmp_dir/tests/test-a.sh"
 
   local order_rc=0
-  ORDER_FILE="$order_file" bash "$tmp_dir/tests/run-all.sh" >/dev/null 2>&1 || order_rc=$?
+  ORDER_FILE="$order_file" bash "$tmp_dir/tests/run-all.sh" --serial >/dev/null 2>&1 || order_rc=$?
   assert_eq "0" "$order_rc" "Master runner must exit 0 when alphabetical suites pass"
-  assert_eq "ab" "$(cat "$order_file")" "Master runner must execute test suites in alphabetical order"
+  assert_eq "ab" "$(cat "$order_file")" "Master runner (--serial) must execute test suites in alphabetical order"
+  local par_out par_rc=0
+  par_out=$(ORDER_FILE="$order_file" bash "$tmp_dir/tests/run-all.sh" --jobs 2 2>&1) || par_rc=$?
+  assert_eq "0" "$par_rc" "Master runner (--jobs 2) must exit 0 when suites pass"
+  assert_eq "test-a.sh test-b.sh" "$(printf '%s\n' "$par_out" | sed -n 's/.*\[PASS\] tests\/\(test-[ab]\.sh\).*/\1/p' | tr '\n' ' ' | sed 's/ $//')" "Master runner (--jobs 2) must report suites in alphabetical order"
   grep -q '| sort' "$REPO_ROOT/tests/run-all.sh" || { echo "tests/run-all.sh must sort discovered suites" >&2; return 1; }
   rm -f "$tmp_dir/tests/test-a.sh" "$tmp_dir/tests/test-b.sh" "$order_file"
 
@@ -217,7 +221,7 @@ run_tests "$@"
 EOF
   chmod +x "$tmp_dir/helper-sort-test.sh"
   local helper_rc=0
-  HELPER_PATH="$REPO_ROOT/tests/test-helpers.sh" HELPER_ORDER_FILE="$helper_order_file" bash "$tmp_dir/helper-sort-test.sh" >/dev/null 2>&1 || helper_rc=$?
+  HELPER_PATH="$REPO_ROOT/tests/test-helpers.sh" HELPER_ORDER_FILE="$helper_order_file" HARNESS_TEST_FUNC_JOBS=1 bash "$tmp_dir/helper-sort-test.sh" >/dev/null 2>&1 || helper_rc=$?
   assert_eq "0" "$helper_rc" "run_tests() must exit 0 when sorted helper tests pass"
   assert_eq "abcmyz" "$(cat "$helper_order_file")" "run_tests() must execute scrambled test_* functions in alphabetical order"
   grep -q '| sort' "$REPO_ROOT/tests/test-helpers.sh" || { echo "tests/test-helpers.sh must sort discovered test functions" >&2; return 1; }
@@ -229,7 +233,7 @@ EOF
 
   : > "$helper_order_file"
   local empty_pat_rc=0
-  HELPER_PATH="$REPO_ROOT/tests/test-helpers.sh" HELPER_ORDER_FILE="$helper_order_file" bash "$tmp_dir/helper-sort-test.sh" "" >/dev/null 2>&1 || empty_pat_rc=$?
+  HELPER_PATH="$REPO_ROOT/tests/test-helpers.sh" HELPER_ORDER_FILE="$helper_order_file" HARNESS_TEST_FUNC_JOBS=1 bash "$tmp_dir/helper-sort-test.sh" "" >/dev/null 2>&1 || empty_pat_rc=$?
   assert_eq "0" "$empty_pat_rc" "run_tests '' must default to 'test_' pattern and exit 0"
   assert_eq "abcmyz" "$(cat "$helper_order_file")" "run_tests '' must execute all 6 scrambled test_* functions alphabetically"
 
