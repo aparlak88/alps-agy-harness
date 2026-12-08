@@ -7033,27 +7033,23 @@ def _is_protected_state_shell_target(
             ):
                 return True
             parts = [pt for pt in p_str.split("/") if pt]
-            if include_harness_root and parts:
-                last_seg = parts[-1]
-                if last_seg == ".harness" or (
-                    last_seg.startswith(".")
-                    and any(ch in last_seg for ch in ("*", "?", "[", "{"))
-                    and _matches_harness_glob_segment(".harness", last_seg)
+            for h_idx, part in enumerate(parts):
+                if part == ".harness" or (
+                    part.startswith(".")
+                    and part not in (".", "..")
+                    and _matches_harness_glob_segment(".harness", part)
                 ):
-                    return True
-            if ".harness" in parts:
-                h_idx = parts.index(".harness")
-                tail = parts[h_idx + 1 :]
-                if not tail:
-                    if include_harness_root:
-                        return True
-                else:
-                    if _matches_harness_glob_segment("state", tail[0]):
-                        return True
-                    if len(tail) == 1 and any(
-                        _matches_harness_glob_segment(pfile, tail[0]) for pfile in PROTECTED_HARNESS_STATE_FILES
-                    ):
-                        return True
+                    tail = parts[h_idx + 1 :]
+                    if not tail:
+                        if include_harness_root:
+                            return True
+                    else:
+                        if _matches_harness_glob_segment("state", tail[0]):
+                            return True
+                        if len(tail) == 1 and any(
+                            _matches_harness_glob_segment(pfile, tail[0]) for pfile in PROTECTED_HARNESS_STATE_FILES
+                        ):
+                            return True
     return False
 
 
@@ -7200,10 +7196,6 @@ def _check_stamp_gate_manipulation_guard(
                 continue
             if not saw_dd and tok.startswith("-") and tok != "-":
                 if exe_base in ("mv", "cp"):
-                    if tok == "-t" and i + 1 < n:
-                        explicit_targets.append(seg[i + 1])
-                        i += 2
-                        continue
                     if tok.startswith("--target-directory="):
                         explicit_targets.append(tok.split("=", 1)[1])
                         i += 1
@@ -7212,13 +7204,23 @@ def _check_stamp_gate_manipulation_guard(
                         explicit_targets.append(seg[i + 1])
                         i += 2
                         continue
-                    if not tok.startswith("--") and tok.startswith("-t") and len(tok) > 2:
-                        explicit_targets.append(tok[2:])
-                        i += 1
-                        continue
-                    if not tok.startswith("--") and len(tok) > 2 and tok.endswith("t") and i + 1 < n:
-                        explicit_targets.append(seg[i + 1])
+                    if tok == "--suffix" and i + 1 < n:
                         i += 2
+                        continue
+                    if not tok.startswith("--"):
+                        for k, ch in enumerate(tok[1:]):
+                            if ch == "S":
+                                if k + 1 >= len(tok) - 1 and i + 1 < n:
+                                    i += 1
+                                break
+                            if ch == "t":
+                                if k + 1 < len(tok) - 1:
+                                    explicit_targets.append(tok[1 + k + 1 :])
+                                elif i + 1 < n:
+                                    explicit_targets.append(seg[i + 1])
+                                    i += 1
+                                break
+                        i += 1
                         continue
                 elif exe_base == "truncate" and tok in ("-s", "--size", "-r", "--reference"):
                     i += 2

@@ -1957,10 +1957,20 @@ EOF
     "rm -rf .harness/stat*" \
     "rm -rf .harness/{logs,state}" \
     "rm -rf .har*" \
+    "rm -rf .har*/*" \
+    "rm -rf .har*/state" \
+    "rm -rf .har*/stat*" \
+    "rm -rf .*/state" \
+    "mv .har*/state /tmp/bak" \
+    "cp -t .har*/state /tmp/pr-review-pass.json" \
     "rm -f .harness/state/feat-breaker-guards/*.json" \
     "unlink .harness/state/feat-breaker-guards/pr-review-pass.json" \
     "mv .harness/state/feat-breaker-guards/track.json /tmp/track-bak.json" \
+    "mv -rt.harness/state/feat-breaker-guards /tmp/pr-review-pass.json" \
     "cp -t .harness/state/feat-breaker-guards /tmp/pr-review-pass.json" \
+    "cp -rt.harness/state/feat-breaker-guards /tmp/pr-review-pass.json" \
+    "cp -b -S.txt /tmp/pr-review-pass.json .harness/state/feat-breaker-guards/pr-review-pass.json" \
+    "cp -b -S .txt /tmp/pr-review-pass.json .harness/state/feat-breaker-guards/pr-review-pass.json" \
     "cp --target-directory=.harness/state/feat-breaker-guards /tmp/pr-review-pass.json" \
     "cp /tmp/pr-review-pass.json .harness/state/feat-breaker-guards/pr-review-pass.json" \
     "echo '{}' > .harness/state/feat-breaker-guards/pr-review-pass.json" \
@@ -1974,8 +1984,10 @@ EOF
     "rm -f .harness/logs/last.log" \
     "rm -f .harness/logs/*" \
     "rm -f .harness/logs/*.log" \
+    "rm -f .*/logs/last.log" \
     "cp .harness/state/feat-breaker-guards/pr-review-pass.json /tmp/backup.json" \
     "cp -t /tmp .harness/state/feat-breaker-guards/pr-review-pass.json" \
+    "cp -b -S.txt .harness/state/feat-breaker-guards/pr-review-pass.json /tmp/backup.json" \
     "echo ok > .harness/logs/last.log"
   do
     out_cmd=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' | "$PRE_COMMAND_GUARD")
