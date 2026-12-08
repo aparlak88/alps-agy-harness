@@ -119,7 +119,7 @@ def _parse_mutmut_text(text):
     killed = timeout = 0
     survived = []
     section = None
-    v3_re = re.compile(r"^([\w.\-/]+):\s*(killed|survived|timeout|suspicious)\s*$", re.IGNORECASE)
+    v3_re = re.compile(r"^([\w.\-/]+):\s*(killed|survived|timeout|suspicious|no tests)\s*$", re.IGNORECASE)
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -135,7 +135,7 @@ def _parse_mutmut_text(text):
                 survived.append({"file": name.split(".")[0], "line": 0, "mutator": name})
             continue
         low = line.lower()
-        if low.startswith("survived"):
+        if low.startswith("survived") or low.startswith("suspicious") or low.startswith("no tests"):
             section = "survived"
             continue
         if low.startswith("killed"):
@@ -143,9 +143,6 @@ def _parse_mutmut_text(text):
             continue
         if low.startswith("timeout"):
             section = "timeout"
-            continue
-        if low.startswith("suspicious"):
-            section = "survived"
             continue
         if low.startswith("----") or low.startswith("to apply"):
             continue

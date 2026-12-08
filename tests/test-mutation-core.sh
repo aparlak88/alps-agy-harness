@@ -467,4 +467,61 @@ assert rp["killed"] == 1 and len(rp["survived"]) == 1 and rp["score"] == 50, rp
 P
 }
 
+test_mutmut_all_true_flag_and_no_tests_as_survived() {
+  local run_cmd
+  run_cmd="$(jq -r '.run' "$MUT/profiles/python-mutmut.json")"
+  assert_contains "$run_cmd" "--all true" "python-mutmut profile must pass --all true to mutmut results"
+  python3 - "$MUT" <<'P'
+import sys; sys.path.insert(0, sys.argv[1]); import parsers
+v3 = "pkg.x_a__mutmut_1: killed\npkg.x_a__mutmut_2: no tests\n"
+r3 = parsers.parse_mutmut(v3)
+assert r3["killed"] == 1 and len(r3["survived"]) == 1 and r3["score"] == 50, r3
+v2 = "Killed\n----\napp.py: 1\nNo tests\n----\napp.py: 2\n"
+r2 = parsers.parse_mutmut(v2)
+assert r2["killed"] == 1 and len(r2["survived"]) == 1 and r2["score"] == 50, r2
+P
+}
+
+test_profile_extensions_filter_and_non_ascii_and_llm_diff_error() {
+  local r; r="$(make_temp_repo)"
+  mkdir -p "$r/src" "$r/.harness"
+  echo '{}' > "$r/package.json"
+  echo 'echo init' > "$r/deploy.sh"
+  git -C "$r" add -A && git -C "$r" commit -qm init
+  git -C "$r" checkout -qb feat/ext-filter
+  echo 'echo changed' >> "$r/deploy.sh"
+  git -C "$r" add deploy.sh && git -C "$r" commit -qm "change sh only"
+
+  # TS profile override with real tool available: deploy.sh does not match TS extensions -> needs_llm, and --llm-report is allowed
+  printf '{"profile":"ts-stryker","check":"true","run":"echo SHOULD_NOT_RUN > %s/ran.txt"}\n' "$r" > "$r/.harness/mutation.json"
+  local out rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main --llm-fallback)" || rc=$?
+  assert_eq 0 "$rc"
+  assert_json_field "$out" .status needs_llm
+  [ ! -f "$r/ran.txt" ] || { echo "tool must not run on non-matching extension" >&2; return 1; }
+
+  rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main --llm-report "$FIX/llm-report.json" --threshold 70)" || rc=$?
+  assert_eq 0 "$rc" "llm-report must be allowed when changed files do not match installed tool extensions"
+  assert_json_field "$out" .status pass
+
+  # Non-ASCII filename + mixed .ts/.sh: only .ts is passed to tool
+  echo 'export const x = 1;' > "$r/src/ödeme.ts"
+  git -C "$r" add "src/ödeme.ts" && git -C "$r" commit -qm "add utf8 ts"
+  printf '{"profile":"ts-stryker","check":"true","run":"printf %%s {changed_files} > %s/args.txt && cp %s %s/rep.json","report":"rep.json"}\n' "$r" "$FIX/stryker.json" "$r" > "$r/.harness/mutation.json"
+  rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main --threshold 70)" || rc=$?
+  assert_eq 0 "$rc"
+  assert_json_field "$out" .status pass
+  local args_txt; args_txt="$(cat "$r/args.txt")"
+  assert_contains "$args_txt" "src/ödeme.ts" "non-ASCII path must survive core.quotePath=false"
+  assert_not_contains "$args_txt" "deploy.sh" "non-matching .sh file must not be passed to TS tool"
+
+  # --llm-report fails closed on git diff error
+  rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base nonexistent-base --llm-report "$FIX/llm-report.json")" || rc=$?
+  assert_eq 2 "$rc" "llm-report must fail closed on git diff error"
+  assert_json_field "$out" .status error
+}
+
 run_tests

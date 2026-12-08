@@ -40,13 +40,23 @@ def is_source(path):
 
 
 def changed_files(ws, base):
-    r = subprocess.run(["git", "diff", "--name-only", "%s...HEAD" % base], cwd=ws,
+    r = subprocess.run(["git", "-c", "core.quotePath=false", "diff", "--name-only", "%s...HEAD" % base], cwd=ws,
                        capture_output=True, text=True)
     if r.returncode != 0:
         return None, (r.stderr or "git diff failed").strip()
     files = [f for f in r.stdout.splitlines() if f and is_source(f)
              and os.path.isfile(os.path.join(ws, f))]
     return files, ""
+
+
+def filter_profile_files(files, prof):
+    exts = prof.get("extensions")
+    if not isinstance(exts, list) or not exts:
+        return list(files)
+    ext_tuple = tuple(str(e).lower() for e in exts if isinstance(e, str) and e)
+    if not ext_tuple:
+        return list(files)
+    return [f for f in files if f.lower().endswith(ext_tuple)]
 
 
 def finish(res, args, code):
@@ -144,14 +154,16 @@ def main(argv=None):
 
     if args.llm_report:
         res = base_result(args, mode="llm", tool="llm")
-        files, _err = changed_files(ws, args.base)
-        if files is not None:
-            res["changedFiles"] = files
+        files, err = changed_files(ws, args.base)
+        if files is None:
+            res.update(status="error", mode="error", reason="cannot compute changed files: " + err)
+            return finish(res, args, 2)
+        res["changedFiles"] = files
         prof = detect_mod.detect(ws)
         if isinstance(prof, dict) and "_error" in prof:
             res.update(status="error", mode="error", reason=prof["_error"])
             return finish(res, args, 2)
-        if prof is not None:
+        if prof is not None and filter_profile_files(files, prof):
             chk = subprocess.run(prof.get("check", "true"), shell=True, cwd=prof["_root"],
                                  capture_output=True, text=True)
             if chk.returncode == 0:
@@ -186,13 +198,18 @@ def main(argv=None):
             2,
         )
     reason = None
+    tool_files = files
     if prof is None:
         reason = "no mutation profile matched"
     else:
-        chk = subprocess.run(prof.get("check", "true"), shell=True, cwd=prof["_root"],
-                             capture_output=True, text=True)
-        if chk.returncode != 0:
-            reason = "tool not available for profile %s (check failed); not installing" % prof["id"]
+        tool_files = filter_profile_files(files, prof)
+        if not tool_files:
+            reason = "no changed files match profile %s extensions" % prof["id"]
+        else:
+            chk = subprocess.run(prof.get("check", "true"), shell=True, cwd=prof["_root"],
+                                 capture_output=True, text=True)
+            if chk.returncode != 0:
+                reason = "tool not available for profile %s (check failed); not installing" % prof["id"]
     if reason:
         if args.llm_fallback:
             res = base_result(args, status="needs_llm", mode="llm", reason=reason,
@@ -210,9 +227,9 @@ def main(argv=None):
     root = prof["_root"]
     report_pattern = prof["report"]
     clean_stale_reports(root, report_pattern)
-    rel_files = [os.path.relpath(os.path.join(ws, f), root) for f in files]
+    rel_files = [os.path.relpath(os.path.join(ws, f), root) for f in tool_files]
     cmd = render_command(prof["run"], rel_files)
-    res = base_result(args, mode="tool", tool=prof["id"], changedFiles=files)
+    res = base_result(args, mode="tool", tool=prof["id"], changedFiles=tool_files)
     try:
         subprocess.run(cmd, shell=True, cwd=root, capture_output=True, text=True,
                        timeout=int(prof.get("timeout", 1800)))
