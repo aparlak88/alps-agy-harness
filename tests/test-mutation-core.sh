@@ -670,4 +670,52 @@ test_out_of_subproject_files_marked_uncovered() {
   assert_json_field "$out" '.uncoveredFiles[0]' app-b/y.ts
 }
 
+test_zero_mutant_errors_vs_positive_empty_and_cargo_exit_3() {
+  python3 - "$MUT" <<'P'
+import json, sys; sys.path.insert(0, sys.argv[1]); import parsers
+# Stryker all-RuntimeError must return error (NOT skipped)
+r_rt = parsers.parse_stryker(json.dumps({"files": {"a.ts": {"mutants": [
+    {"status": "RuntimeError", "mutatorName": "M1", "location": {"start": {"line": 1}}}
+]}}}))
+assert "error" in r_rt, r_rt
+
+# PIT package/directory mismatch with same sourceFile basename must return error (NOT skipped)
+pit_mm = """<mutations>
+  <mutation status="SURVIVED"><sourceFile>Foo.kt</sourceFile><mutatedClass>com.acme.Foo</mutatedClass><lineNumber>4</lineNumber><mutator>p.M1</mutator></mutation>
+</mutations>"""
+r_pit = parsers.parse("pit", pit_mm, changed_files=["src/main/kotlin/Foo.kt"])
+assert "error" in r_pit, r_pit
+
+# cargo-mutants all-Failure must return error (NOT skipped)
+r_cm = parsers.parse_cargo_mutants(json.dumps({"outcomes": [
+    {"scenario": {"Mutant": {"file": "src/lib.rs", "span": {"start": {"line": 1}}}}, "summary": "Failure"}
+]}))
+assert "error" in r_cm, r_cm
+
+# Positive 0-mutant evidence in Python & Go returns no_mutants=True; garbage still returns error
+r_py0 = parsers.parse("mutmut", "To apply a mutant on disk:\nKilled\n----\n")
+assert r_py0.get("no_mutants") is True, r_py0
+r_go0 = parsers.parse("go-mutesting", "The mutation score is 0.000000 (0 passed, 0 failed, 0 duplicated, 0 skipped, total is 0)\n")
+assert r_go0.get("no_mutants") is True, r_go0
+assert "error" in parsers.parse("go-mutesting", "garbage output")
+P
+  # cargo-mutants exit code 3 (Timeout) is allowed and scored as pass
+  local r; r="$(make_temp_repo)"
+  mkdir -p "$r/src" "$r/.harness"
+  echo '.harness/' > "$r/.gitignore"
+  echo '[package]' > "$r/Cargo.toml"
+  echo 'fn a() -> i32 { 1 }' > "$r/src/lib.rs"
+  git -C "$r" add -A && git -C "$r" commit -qm init
+  git -C "$r" checkout -qb feat/rust-timeout
+  echo 'fn a() -> i32 { 2 }' > "$r/src/lib.rs"
+  git -C "$r" add src/lib.rs && git -C "$r" commit -qm change
+  printf '{"outcomes":[{"scenario":{"Mutant":{"file":"src/lib.rs","span":{"start":{"line":1}}}},"summary":"Timeout"}]}\n' > "$r/.harness/cm-to.json"
+  printf '{"profile":"rust-cargo-mutants","check":"true","run":"mkdir -p mutants.out && cp %s/.harness/cm-to.json mutants.out/outcomes.json && exit 3"}\n' "$r" > "$r/.harness/mutation.json"
+  local out rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main --threshold 70)" || rc=$?
+  assert_eq 0 "$rc" "cargo-mutants exit 3 with Timeout outcome must pass"
+  assert_json_field "$out" .status pass
+  assert_json_field "$out" .timeout 1
+}
+
 run_tests
