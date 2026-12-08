@@ -584,4 +584,49 @@ assert rmj["killed"] == 0 and len(rmj["survived"]) == 1 and rmj["score"] == 0, r
 P
 }
 
+test_mutmut_init_py_and_same_name_module_and_pit_package() {
+  python3 - "$MUT" <<'P'
+import sys; sys.path.insert(0, sys.argv[1]); import parsers
+# __init__.py & src/ prefix normalization: pkg/__init__.py -> pkg.x_foo__mutmut_1
+v3_init = "pkg.x_foo__mutmut_1: survived\nother.x_bar__mutmut_1: killed\n"
+r1 = parsers.parse("mutmut", v3_init, changed_files=["pkg/__init__.py"])
+assert r1["killed"] == 0 and len(r1["survived"]) == 1 and r1["score"] == 0, r1
+r2 = parsers.parse("mutmut", v3_init, changed_files=["src/pkg/__init__.py"])
+assert r2["killed"] == 0 and len(r2["survived"]) == 1 and r2["score"] == 0, r2
+
+# Same-named module in another package must NOT match pkg/utils.py
+v3_same = "pkg.utils.x_a__mutmut_1: survived\nother.utils.x_b__mutmut_1: killed\nother.utils.x_c__mutmut_2: killed\n"
+r3 = parsers.parse("mutmut", v3_same, changed_files=["pkg/utils.py"])
+assert r3["killed"] == 0 and len(r3["survived"]) == 1 and r3["score"] == 0, r3
+
+# PIT mutatedClass package scoping: other/Foo.kt must NOT match pkg/Foo.kt
+pit = """<mutations>
+  <mutation status="KILLED"><sourceFile>Foo.kt</sourceFile><mutatedClass>com.other.Foo</mutatedClass><lineNumber>1</lineNumber><mutator>p.M1</mutator></mutation>
+  <mutation status="SURVIVED"><sourceFile>Foo.kt</sourceFile><mutatedClass>com.pkg.Foo$Companion</mutatedClass><lineNumber>5</lineNumber><mutator>p.M2</mutator></mutation>
+</mutations>"""
+rp = parsers.parse("pit", pit, changed_files=["src/main/kotlin/com/pkg/Foo.kt"])
+assert rp["killed"] == 0 and len(rp["survived"]) == 1 and rp["score"] == 0, rp
+P
+}
+
+test_cleanup_artifact_dirs_keeps_tree_clean() {
+  local r; r="$(make_temp_repo)"
+  mkdir -p "$r/src" "$r/.harness"
+  echo '.harness/' > "$r/.gitignore"
+  echo '[package]' > "$r/Cargo.toml"
+  echo 'fn a() -> i32 { 1 }' > "$r/src/lib.rs"
+  git -C "$r" add -A && git -C "$r" commit -qm init
+  git -C "$r" checkout -qb feat/rust-cleanup
+  echo 'fn a() -> i32 { 2 }' > "$r/src/lib.rs"
+  git -C "$r" add src/lib.rs && git -C "$r" commit -qm change
+  # Fake cargo-mutants leaving extra files (mutants.json, lock.json, diff/) inside mutants.out/
+  printf '{"profile":"rust-cargo-mutants","check":"true","run":"mkdir -p mutants.out/diff && echo {} > mutants.out/mutants.json && echo {} > mutants.out/lock.json && cp %s mutants.out/outcomes.json"}\n' "$FIX/cargo-mutants.json" > "$r/.harness/mutation.json"
+  local out rc=0
+  out="$(python3 "$MUT/run.py" --workspace "$r" --base main --threshold 70)" || rc=$?
+  assert_eq 0 "$rc"
+  assert_json_field "$out" .status pass
+  [ ! -e "$r/mutants.out" ] || { echo "mutants.out/ artifact dir must be cleaned up after run" >&2; return 1; }
+  assert_eq "" "$(git -C "$r" status --porcelain)" "working tree must remain clean after tool run"
+}
+
 run_tests

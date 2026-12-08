@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -128,6 +129,23 @@ def clean_stale_reports(root, report_pattern):
     elif os.path.exists(full):
         try:
             os.remove(full)
+        except OSError:
+            pass
+
+
+def clean_artifact_paths(root, paths):
+    root_abs = os.path.abspath(root)
+    for rel in paths or []:
+        if not isinstance(rel, str) or not rel or os.path.isabs(rel):
+            continue
+        target = os.path.abspath(os.path.join(root_abs, rel))
+        if not (target == root_abs or target.startswith(root_abs + os.sep)) or target == root_abs:
+            continue
+        try:
+            if os.path.isdir(target) and not os.path.islink(target):
+                shutil.rmtree(target)
+            elif os.path.exists(target) or os.path.islink(target):
+                os.remove(target)
         except OSError:
             pass
 
@@ -260,6 +278,10 @@ def main(argv=None):
 
     root = prof["_root"]
     report_pattern = prof["report"]
+    cleanup_candidates = [
+        p for p in (prof.get("cleanupPaths") or [])
+        if isinstance(p, str) and p and not os.path.exists(os.path.join(root, p))
+    ]
     clean_stale_reports(root, report_pattern)
     rel_files = [os.path.relpath(os.path.join(ws, f), root) for f in tool_files]
     cmd = render_command(prof["run"], rel_files)
@@ -280,12 +302,13 @@ def main(argv=None):
                     parsed = parsers.parse(
                         prof["parser"],
                         f.read(),
-                        changed_files=tool_files if prof.get("filterReportToChanged") else None,
+                        changed_files=rel_files if prof.get("filterReportToChanged") else None,
                     )
             except OSError as e:
                 parsed = {"error": "report not produced: %s" % e, "tool": prof["id"]}
     finally:
         clean_stale_reports(root, report_pattern)
+        clean_artifact_paths(root, cleanup_candidates)
     code = judge(res, parsed, args)
     res["tool"] = prof["id"]
     return finish(res, args, code)

@@ -84,7 +84,7 @@ def _run_mutation_tool(workspace: Path, base: str, threshold: str, llm_report: s
     cmd = [sys.executable, "-B", str(runner), "--workspace", str(workspace), "--base", base, "--threshold", threshold]
     cmd += ["--llm-report", llm_report] if llm_report else ["--llm-fallback"]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1860)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     except subprocess.TimeoutExpired:
         return {"status": "error", "reason": "mutation runner timed out"}, 2
     except OSError as exc:

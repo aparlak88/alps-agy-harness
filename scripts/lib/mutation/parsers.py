@@ -39,6 +39,16 @@ def parse_stryker(text):
         return {"error": "malformed stryker report: %s" % e, "tool": "stryker"}
 
 
+def _normalize_py_module(cf_norm):
+    """Normalize a relative source path to the dotted module name mutmut emits (strip src. and .__init__)."""
+    mod = cf_norm.rsplit(".", 1)[0].replace("/", ".")
+    if mod.startswith("src."):
+        mod = mod[4:]
+    if mod.endswith(".__init__"):
+        mod = mod[:-9]
+    return mod
+
+
 def _matches_changed_files(candidate, changed_files):
     """Return True if *candidate* (path, basename, or dotted module/mutant name) matches any entry in *changed_files*."""
     if changed_files is None:
@@ -56,18 +66,20 @@ def _matches_changed_files(candidate, changed_files):
             continue
         cf_base = cf_norm.rsplit("/", 1)[-1]
         cf_stem = cf_base.rsplit(".", 1)[0]
-        cf_mod = cf_norm.rsplit(".", 1)[0].replace("/", ".")
+        cf_mod_raw = cf_norm.rsplit(".", 1)[0].replace("/", ".")
+        cf_mod_py = _normalize_py_module(cf_norm)
         if (
             cand_norm == cf_norm
-            or cand_norm == cf_base
             or cand_norm.endswith("/" + cf_norm)
             or cf_norm.endswith("/" + cand_norm)
         ):
             return True
         if "/" not in cand:
-            if cand == cf_stem or cand == cf_mod or cand_mod == cf_mod:
+            if "." in cand and cand == cf_base:
                 return True
-            if cand_mod_parts and cand_mod_parts[-1] == cf_stem:
+            if cand in (cf_mod_raw, cf_mod_py) or cand_mod in (cf_mod_raw, cf_mod_py):
+                return True
+            if len(cand_parts) == 1 and "/" not in cf_norm and cand == cf_stem:
                 return True
     return False
 
@@ -81,7 +93,13 @@ def parse_pit(text, changed_files=None):
         survived = []
         for m in root.findall("mutation"):
             src = m.findtext("sourceFile", "")
-            if not _matches_changed_files(src, changed_files):
+            mut_cls = (m.findtext("mutatedClass", "") or "").split("$", 1)[0]
+            if mut_cls and "." in mut_cls and src:
+                pkg_path = mut_cls.rsplit(".", 1)[0].replace(".", "/")
+                pit_cand = "%s/%s" % (pkg_path, src)
+            else:
+                pit_cand = src
+            if not _matches_changed_files(pit_cand, changed_files):
                 continue
             st = (m.get("status") or "").upper()
             if st == "KILLED":
