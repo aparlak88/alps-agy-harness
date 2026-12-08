@@ -1949,12 +1949,20 @@ EOF
     assert_json_field "$out_cmd" ".decision" "force_ask" "Tamper-proof guard must return force_ask for: $cmd"
   done
 
-  # 2. Shell deletion/move/redirection targeting .harness/state / protected files -> force_ask, while .harness/logs/* -> allow
+  # 2. Shell deletion/move/redirection/cp targeting .harness/state / wildcards / protected files -> force_ask, while .harness/logs/* & read-only cp -> allow
   for cmd in \
     "rm .harness/state/feat-breaker-guards/pre-pr-review.json" \
     "rm -rf .harness/state/feat-breaker-guards" \
+    "rm -rf .harness/*" \
+    "rm -rf .harness/stat*" \
+    "rm -rf .harness/{logs,state}" \
+    "rm -rf .har*" \
+    "rm -f .harness/state/feat-breaker-guards/*.json" \
     "unlink .harness/state/feat-breaker-guards/pr-review-pass.json" \
     "mv .harness/state/feat-breaker-guards/track.json /tmp/track-bak.json" \
+    "cp -t .harness/state/feat-breaker-guards /tmp/pr-review-pass.json" \
+    "cp --target-directory=.harness/state/feat-breaker-guards /tmp/pr-review-pass.json" \
+    "cp /tmp/pr-review-pass.json .harness/state/feat-breaker-guards/pr-review-pass.json" \
     "echo '{}' > .harness/state/feat-breaker-guards/pr-review-pass.json" \
     "bash -c 'echo {} > .harness/state/feat-breaker-guards/track.json'"
   do
@@ -1964,10 +1972,14 @@ EOF
 
   for cmd in \
     "rm -f .harness/logs/last.log" \
+    "rm -f .harness/logs/*" \
+    "rm -f .harness/logs/*.log" \
+    "cp .harness/state/feat-breaker-guards/pr-review-pass.json /tmp/backup.json" \
+    "cp -t /tmp .harness/state/feat-breaker-guards/pr-review-pass.json" \
     "echo ok > .harness/logs/last.log"
   do
     out_cmd=$(jq -nc --arg ws "$repo" --arg cmd "$cmd" '{workspacePaths: [$ws], toolCall: {name: "run_command", args: {CommandLine: $cmd}}}' | "$PRE_COMMAND_GUARD")
-    assert_json_field "$out_cmd" ".decision" "allow" "Harness logs manipulation must remain allowed: $cmd"
+    assert_json_field "$out_cmd" ".decision" "allow" "Harness logs / read-only cp must remain allowed: $cmd"
   done
 
   # 3. Clean quick_fix branch -> allow (even though base branch had base-only.md spec!)

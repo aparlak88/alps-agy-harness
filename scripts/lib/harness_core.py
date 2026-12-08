@@ -6990,12 +6990,28 @@ def _check_pkg_in_specs_with_index(workspace: Path, pkg: str, spec_index: Option
     return False
 
 
+def _matches_harness_glob_segment(target_name: str, seg_tok: str) -> bool:
+    """Return True when ``seg_tok`` equals or statically globs/brace-expands to ``target_name``."""
+    if seg_tok == target_name:
+        return True
+    if any(ch in seg_tok for ch in ("*", "?", "[")) and fnmatch.fnmatchcase(target_name, seg_tok):
+        return True
+    if "{" in seg_tok and "}" in seg_tok:
+        expanded, too_complex = _expand_word_braces(seg_tok, [True] * len(seg_tok))
+        if too_complex:
+            return True
+        for alt in expanded:
+            if alt == target_name or (any(ch in alt for ch in ("*", "?", "[")) and fnmatch.fnmatchcase(target_name, alt)):
+                return True
+    return False
+
+
 def _is_protected_state_shell_target(
     raw_target: str,
     base_dirs: list[Path],
     include_harness_root: bool = False,
 ) -> bool:
-    """Return True if ``raw_target`` resolves into ``.harness/state`` or a protected state filename under ``.harness``."""
+    """Return True if ``raw_target`` resolves into ``.harness/state``, a glob hitting it, or a protected state file."""
     if not raw_target or raw_target == "*":
         return False
     exp = os.path.expanduser(raw_target)
@@ -7016,10 +7032,28 @@ def _is_protected_state_shell_target(
                 or p_str.startswith(".harness/state/")
             ):
                 return True
-            if include_harness_root and (p_str == ".harness" or p_str.endswith("/.harness")):
-                return True
-            if posixpath.basename(p_str) in PROTECTED_HARNESS_STATE_FILES and ".harness" in p_str.split("/"):
-                return True
+            parts = [pt for pt in p_str.split("/") if pt]
+            if include_harness_root and parts:
+                last_seg = parts[-1]
+                if last_seg == ".harness" or (
+                    last_seg.startswith(".")
+                    and any(ch in last_seg for ch in ("*", "?", "[", "{"))
+                    and _matches_harness_glob_segment(".harness", last_seg)
+                ):
+                    return True
+            if ".harness" in parts:
+                h_idx = parts.index(".harness")
+                tail = parts[h_idx + 1 :]
+                if not tail:
+                    if include_harness_root:
+                        return True
+                else:
+                    if _matches_harness_glob_segment("state", tail[0]):
+                        return True
+                    if len(tail) == 1 and any(
+                        _matches_harness_glob_segment(pfile, tail[0]) for pfile in PROTECTED_HARNESS_STATE_FILES
+                    ):
+                        return True
     return False
 
 
@@ -7153,6 +7187,7 @@ def _check_stamp_gate_manipulation_guard(
     exe_base = os.path.basename(seg[0])
 
     if exe_base in ("rm", "unlink", "mv", "tee", "truncate", "cp"):
+        explicit_targets: list[str] = []
         operands: list[str] = []
         i = 1
         n = len(seg)
@@ -7166,15 +7201,23 @@ def _check_stamp_gate_manipulation_guard(
             if not saw_dd and tok.startswith("-") and tok != "-":
                 if exe_base in ("mv", "cp"):
                     if tok == "-t" and i + 1 < n:
-                        operands.append(seg[i + 1])
+                        explicit_targets.append(seg[i + 1])
                         i += 2
                         continue
                     if tok.startswith("--target-directory="):
-                        operands.append(tok.split("=", 1)[1])
+                        explicit_targets.append(tok.split("=", 1)[1])
                         i += 1
                         continue
                     if tok == "--target-directory" and i + 1 < n:
-                        operands.append(seg[i + 1])
+                        explicit_targets.append(seg[i + 1])
+                        i += 2
+                        continue
+                    if not tok.startswith("--") and tok.startswith("-t") and len(tok) > 2:
+                        explicit_targets.append(tok[2:])
+                        i += 1
+                        continue
+                    if not tok.startswith("--") and len(tok) > 2 and tok.endswith("t") and i + 1 < n:
+                        explicit_targets.append(seg[i + 1])
                         i += 2
                         continue
                 elif exe_base == "truncate" and tok in ("-s", "--size", "-r", "--reference"):
@@ -7185,7 +7228,12 @@ def _check_stamp_gate_manipulation_guard(
             operands.append(tok)
             i += 1
 
-        check_ops = operands[-1:] if (exe_base == "cp" and operands) else operands
+        if exe_base == "cp":
+            check_ops = explicit_targets if explicit_targets else (operands[-1:] if operands else [])
+        elif exe_base == "mv":
+            check_ops = explicit_targets + operands
+        else:
+            check_ops = operands
         include_root = exe_base in ("rm", "unlink", "mv")
         for op in check_ops:
             if _is_protected_state_shell_target(op, base_dirs, include_harness_root=include_root):
