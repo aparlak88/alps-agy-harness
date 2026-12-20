@@ -375,9 +375,12 @@ def verify_pr_stamps(ctx: HarnessContext, target_branch: Optional[str] = None) -
     c_locs = b_diffs if t_class == "full_project" else [f for f in b_diffs if not is_test_file(f)]
     net_loc = sum(max(0, locs.get(f, (0, 0))[0] - locs.get(f, (0, 0))[1]) for f in c_locs)
 
-    def_new, def_loc, _ = _track_budget_defaults(t_class, ctx.config)
-    max_new, max_loc = int(track.get("maxNewFiles", def_new)), int(track.get("maxNetLoc", def_loc))
-    max_touched = track.get("maxTouchedFiles")
+    def_new, def_loc, def_touched = _track_budget_defaults(t_class, ctx.config)
+    raw_new, raw_loc = int(track.get("maxNewFiles", def_new)), int(track.get("maxNetLoc", def_loc))
+    max_new = min(raw_new, def_new) if t_class != "full_project" else raw_new
+    max_loc = min(raw_loc, def_loc) if t_class != "full_project" else raw_loc
+    raw_touched = track.get("maxTouchedFiles", def_touched)
+    max_touched = (min(int(raw_touched), def_touched) if (def_touched is not None and raw_touched is not None and t_class != "full_project") else raw_touched)
     breaches = [
         *([f"newFiles={len(c_added)}>{max_new}"] if len(c_added) > max_new else []),
         *([f"netLoc={net_loc}>{max_loc}"] if net_loc > max_loc else []),

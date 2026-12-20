@@ -34,15 +34,15 @@ GOLDEN_RUNTIME_FIXTURES = {
     "hookPayloads": {
         "SessionStart": {"conversationId": "00000000-0000-4000-8000-000000000001", "cwd": "<workspace>", "hookEventName": "SessionStart", "modelName": "gemini-3.5-flash-lite", "workspacePaths": ["<workspace>"]},
         "PreInvocation": {"conversationId": "00000000-0000-4000-8000-000000000001", "cwd": "<workspace>", "hookEventName": "PreInvocation", "initialNumSteps": 1, "invocationNum": 0, "workspacePaths": ["<workspace>"]},
-        "PreToolUse_run_command": {"conversationId": "00000000-0000-4000-8000-000000000001", "hookEventName": "PreToolUse", "stepIdx": 4, "toolCall": {"id": "call_1", "name": "run_command", "args": {"CommandLine": "pytest -q"}}},
-        "PreToolUse_write_file": {"conversationId": "00000000-0000-4000-8000-000000000001", "hookEventName": "PreToolUse", "stepIdx": 5, "toolCall": {"id": "call_2", "name": "write_file", "args": {"Content": "x", "Overwrite": True, "Path": "<workspace>/a.py"}}},
-        "PreToolUse_edit_file": {"conversationId": "00000000-0000-4000-8000-000000000001", "hookEventName": "PreToolUse", "stepIdx": 6, "toolCall": {"id": "call_3", "name": "edit_file", "args": {"Path": "<workspace>/a.py", "Target": "x", "Replacement": "y"}}},
-        "PreToolUse_read_file": {"conversationId": "00000000-0000-4000-8000-000000000001", "hookEventName": "PreToolUse", "stepIdx": 7, "toolCall": {"id": "call_4", "name": "read_file", "args": {"Path": "<workspace>/a.py"}}},
-        "PreToolUse_run_workflow": {"conversationId": "00000000-0000-4000-8000-000000000001", "hookEventName": "PreToolUse", "stepIdx": 10, "toolCall": {"id": "call_5", "name": "run_workflow", "args": {"ScriptPath": "<workspace>/.harness/state/feat/agy-opus-workflow.py"}}},
-        "PreToolUse_call_mcp_tool": {"conversationId": "00000000-0000-4000-8000-000000000001", "hookEventName": "PreToolUse", "stepIdx": 11, "toolCall": {"id": "call_6", "name": "call_mcp_tool", "args": {"ServerName": "alps-agy-harness_alps-jev", "ToolName": "jev_ask", "Arguments": {}}}},
-        "PostToolUse_run_workflow": {"conversationId": "00000000-0000-4000-8000-000000000001", "error": "", "hookEventName": "PostToolUse", "stepIdx": 10, "toolCall": {"id": "call_5", "name": "run_workflow", "args": {"ScriptPath": "<workspace>/.harness/state/feat/agy-opus-workflow.py"}}},
-        "Stop_initial": {"continuationActive": False, "conversationId": "00000000-0000-4000-8000-000000000001", "executionNum": 0, "fullyIdle": True, "hookEventName": "Stop", "terminationReason": "TERMINAL_STEP_TYPE"},
-        "Stop_continued": {"continuationActive": True, "conversationId": "00000000-0000-4000-8000-000000000001", "executionNum": 1, "fullyIdle": True, "hookEventName": "Stop", "terminationReason": "TERMINAL_STEP_TYPE"},
+        "PreToolUse_run_command": {"conversationId": "00000000-0000-4000-8000-000000000001", "cwd": "<workspace>", "hookEventName": "PreToolUse", "stepIdx": 4, "toolCall": {"id": "call_1", "name": "run_command", "args": {"CommandLine": "pytest -q"}}, "workspacePaths": ["<workspace>"]},
+        "PreToolUse_write_file": {"conversationId": "00000000-0000-4000-8000-000000000001", "cwd": "<workspace>", "hookEventName": "PreToolUse", "stepIdx": 5, "toolCall": {"id": "call_2", "name": "write_file", "args": {"Content": "x", "Overwrite": True, "Path": "<workspace>/a.py"}}, "workspacePaths": ["<workspace>"]},
+        "PreToolUse_edit_file": {"conversationId": "00000000-0000-4000-8000-000000000001", "cwd": "<workspace>", "hookEventName": "PreToolUse", "stepIdx": 6, "toolCall": {"id": "call_3", "name": "edit_file", "args": {"Path": "<workspace>/a.py", "Target": "x", "Replacement": "y"}}, "workspacePaths": ["<workspace>"]},
+        "PreToolUse_read_file": {"conversationId": "00000000-0000-4000-8000-000000000001", "cwd": "<workspace>", "hookEventName": "PreToolUse", "stepIdx": 7, "toolCall": {"id": "call_4", "name": "read_file", "args": {"Path": "<workspace>/a.py"}}, "workspacePaths": ["<workspace>"]},
+        "PreToolUse_run_workflow": {"conversationId": "00000000-0000-4000-8000-000000000001", "cwd": "<workspace>", "hookEventName": "PreToolUse", "stepIdx": 10, "toolCall": {"id": "call_5", "name": "run_workflow", "args": {"ScriptPath": "<workspace>/.harness/state/feat/agy-opus-workflow.py"}}, "workspacePaths": ["<workspace>"]},
+        "PreToolUse_call_mcp_tool": {"conversationId": "00000000-0000-4000-8000-000000000001", "cwd": "<workspace>", "hookEventName": "PreToolUse", "stepIdx": 11, "toolCall": {"id": "call_6", "name": "call_mcp_tool", "args": {"ServerName": "alps-agy-harness_alps-jev", "ToolName": "jev_ask", "Arguments": {}}}, "workspacePaths": ["<workspace>"]},
+        "PostToolUse_run_workflow": {"conversationId": "00000000-0000-4000-8000-000000000001", "cwd": "<workspace>", "error": "", "hookEventName": "PostToolUse", "stepIdx": 10, "toolCall": {"id": "call_5", "name": "run_workflow", "args": {"ScriptPath": "<workspace>/.harness/state/feat/agy-opus-workflow.py"}}, "workspacePaths": ["<workspace>"]},
+        "Stop_initial": {"continuationActive": False, "conversationId": "00000000-0000-4000-8000-000000000001", "cwd": "<workspace>", "executionNum": 0, "fullyIdle": True, "hookEventName": "Stop", "terminationReason": "TERMINAL_STEP_TYPE", "workspacePaths": ["<workspace>"]},
+        "Stop_continued": {"continuationActive": True, "conversationId": "00000000-0000-4000-8000-000000000001", "cwd": "<workspace>", "executionNum": 1, "fullyIdle": True, "hookEventName": "Stop", "terminationReason": "TERMINAL_STEP_TYPE", "workspacePaths": ["<workspace>"]},
     },
 }
 def _git_env() -> dict[str, str]:
@@ -104,8 +104,12 @@ class RootManifestsAndGitignoreTests(unittest.TestCase):
             parsed = json.loads(proc.stdout)
             self.assertEqual(parsed["decision"], "deny") if ev == "PreToolUse" else (self.assertIn("injectSteps", parsed) if ev == "SessionStart" else self.assertEqual(parsed, {}))
 class CoreContractsAndRouterTests(unittest.TestCase):
-    def setUp(self) -> None: self._created_dirs: list[Path] = []
+    def setUp(self) -> None:
+        self._created_dirs: list[Path] = []
+        self._env_patch = mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+        self._env_patch.start()
     def tearDown(self) -> None:
+        self._env_patch.stop()
         for d in self._created_dirs:
             shutil.rmtree(d, ignore_errors=True)
 
@@ -179,7 +183,9 @@ class CoreContractsAndRouterTests(unittest.TestCase):
         ext_hooks = REPO_ROOT / ".harness" / "cache" / f"ext-hooks-{uuid.uuid4().hex[:6]}"
         self._created_dirs.append(ext_hooks)
         subprocess.run(["git", "config", "core.hooksPath", str(ext_hooks)], cwd=ws_ext, env=env, check=True)
-        self.assertEqual(state_mod.install_reference_transaction(ws_ext), "external_hooks_path")
+        with self.assertRaises(RuntimeError):
+            state_mod.install_reference_transaction(ws_ext)
+        self.assertEqual(state_mod.install_reference_transaction(ws_ext, strict=False), "external_hooks_path")
         self.assertFalse(ext_hooks.exists())
         self.assertFalse(state_mod.is_reference_transaction_installed(ws_ext))
 
@@ -264,14 +270,24 @@ class CoreContractsAndRouterTests(unittest.TestCase):
         self.assertIsNone(harness._detect_hook_event(["quiet", "build", "--", "npm", "run", "hook"]))
         self.assertEqual(harness._detect_hook_event(["--json", "hook", "pre-tool"]), "pre-tool")
 
-        # 2. cmd_hook returning ok=False without raw_stdout still exits 0 and emits ONE valid deny JSON
+        # 2. cmd_hook returning ok=False (even with raw_stdout="{}") exits 0 and emits ONE valid deny JSON; outside cwd ignored
         fake_hooks = types.ModuleType("harness_lib.hooks")
-        fake_hooks.cmd_hook = lambda args, ctx: GateResult(ok=False, gate="hook", summary="blocked-by-guard")
+        fake_hooks.cmd_hook = lambda args, ctx: GateResult(ok=False, gate="hook", summary="blocked-by-guard", raw_stdout="{}")
         buf = io.StringIO()
-        with mock.patch.dict(sys.modules, {"harness_lib.hooks": fake_hooks}), mock.patch.object(sys, "stdin", io.StringIO("{}")), mock.patch.object(sys, "stdout", buf):
+        with mock.patch.dict(sys.modules, {"harness_lib.hooks": fake_hooks}), mock.patch.object(sys, "stdin", io.StringIO('{"cwd":"/nonexistent"}')), mock.patch.object(sys, "stdout", buf):
             rc = harness.main(["hook", "pre-tool"])
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(buf.getvalue())["decision"], "deny")
+
+        # 2b. Global/invalid plugin path in hook mode short-circuits without dispatching or writing .harness outside project
+        fake_global = REPO_ROOT / ".harness" / "cache" / f"global-plug-{uuid.uuid4().hex[:6]}"
+        shutil.copytree(SCRIPTS_DIR, fake_global / "scripts")
+        self._created_dirs.append(fake_global)
+        ws_ext_hook = self._new_repo("exthook")
+        g_proc = subprocess.run([sys.executable, str(fake_global / "scripts" / "harness.py"), "hook", "pre-tool"], cwd=ws_ext_hook, env=_git_env(), input=json.dumps({"cwd": str(ws_ext_hook)}), capture_output=True, text=True)
+        self.assertEqual(g_proc.returncode, 0)
+        self.assertEqual(json.loads(g_proc.stdout)["decision"], "deny")
+        self.assertFalse((ws_ext_hook / ".harness").exists())
 
         # 3. Watchdog firing (1s) emits ONE valid deny JSON and exits 0
         slow_hooks = types.ModuleType("harness_lib.hooks")
@@ -313,8 +329,12 @@ class CoreContractsAndRouterTests(unittest.TestCase):
         ap = subprocess.run([sys.executable, "-c", runner], cwd=ws_ok, env=env, capture_output=True, text=True)
         self.assertEqual(ap.returncode, 0, msg=f"{ap.stdout}\n{ap.stderr}")
 class PlanGuardAndWorktreesTests(unittest.TestCase):
-    def setUp(self) -> None: self._created_dirs: list[Path] = []
+    def setUp(self) -> None:
+        self._created_dirs: list[Path] = []
+        self._env_patch = mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+        self._env_patch.start()
     def tearDown(self) -> None:
+        self._env_patch.stop()
         for d in self._created_dirs:
             shutil.rmtree(d, ignore_errors=True)
 
@@ -417,6 +437,13 @@ class PlanGuardAndWorktreesTests(unittest.TestCase):
         self.assertFalse(pg.refresh_phase_brief_if_stale(wt_ctx))
         (ws / "PLAN.md").write_text(plan_md + "\n<!-- main updated -->\n", encoding="utf-8")
         self.assertTrue(pg.refresh_phase_brief_if_stale(wt_ctx))
+
+        # Verify conv-<id>.json workspaceCwd persistence resolves linked worktree branch even when PreToolUse omits cwd
+        shutil.copytree(SCRIPTS_DIR, mount / "scripts")
+        subprocess.run([sys.executable, str(mount / "scripts" / "harness.py"), "hook", "session-start"], cwd=mount, env=env, input=json.dumps({"conversationId": "c-wt1", "cwd": str(wt1)}), capture_output=True, text=True, check=True)
+        saved_conv = state_mod.load_conv_state(ws, "c-wt1")
+        self.assertEqual(Path(saved_conv["workspaceCwd"]).resolve(), wt1.resolve())
+
         subprocess.run(["git", "worktree", "remove", "--force", str(wt1)], cwd=ws, env=env, check=True)
         subprocess.run(["git", "worktree", "remove", "--force", str(ws / ".worktrees" / "faz-2-slice-b")], cwd=ws, env=env, check=True)
 

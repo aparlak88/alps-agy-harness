@@ -6,31 +6,26 @@ import os, sys  # noqa: E401
 from pathlib import Path
 
 _PLUG = Path(__file__).resolve().parents[1]
-_BASE = _PLUG.parents[2] if (len(_PLUG.parts) >= 4 and _PLUG.parts[-3:] == (".agents", "plugins", "alps-agy-harness")) else Path.cwd().resolve()
-_MAIN_ROOT = _BASE
-for _st in (_BASE, _PLUG):
-    _c = _st
-    while True:
-        _gm = _c / ".git"
-        if _gm.is_dir():
-            _MAIN_ROOT = _c
-            break
-        if _gm.is_file():
-            try:
-                _raw = _gm.read_text(encoding="utf-8", errors="replace").strip()
-                if _raw.startswith("gitdir:"):
-                    _gd = Path(_raw[7:].strip())
-                    _gd = _gd.resolve() if _gd.is_absolute() else (_c / _gd).resolve()
-                    _MAIN_ROOT = _gd.parents[2] if (_gd.parent.name == "worktrees" and _gd.parents[1].name == ".git") else _c
-            except OSError:
-                _MAIN_ROOT = _c
-            break
-        if _c.parent == _c:
-            break
-        _c = _c.parent
-    if (_MAIN_ROOT / ".git").exists():
-        break
-sys.pycache_prefix = str(_MAIN_ROOT / ".harness" / "cache" / "pycache")
+_IS_MOUNTED = len(_PLUG.parts) >= 4 and _PLUG.parts[-3:] == (".agents", "plugins", "alps-agy-harness")
+_CAND = _PLUG.parents[2] if _IS_MOUNTED else (_PLUG if (_PLUG / "plugin.json").is_file() else None)
+_MAIN_ROOT = None
+if _CAND is not None:
+    _gm = _CAND / ".git"
+    if _gm.is_dir():
+        _MAIN_ROOT = _CAND
+    elif _gm.is_file():
+        try:
+            _raw = _gm.read_text(encoding="utf-8", errors="replace").strip()
+            if _raw.startswith("gitdir:"):
+                _gd = Path(_raw[7:].strip())
+                _gd = _gd.resolve() if _gd.is_absolute() else (_CAND / _gd).resolve()
+                _MAIN_ROOT = _gd.parents[2] if (_gd.parent.name == "worktrees" and _gd.parents[1].name == ".git") else _CAND
+        except OSError:
+            _MAIN_ROOT = _CAND
+if _MAIN_ROOT is not None:
+    sys.pycache_prefix = str(_MAIN_ROOT / ".harness" / "cache" / "pycache")
+else:
+    sys.dont_write_bytecode = True
 if str(_PLUG / "scripts") not in sys.path:
     sys.path.insert(0, str(_PLUG / "scripts"))
 
@@ -127,11 +122,38 @@ def _disarm_watchdog(armed: bool) -> None:
 def _normalize_hook_output(hook_event: str, result: GateResult) -> str:
     if result.raw_stdout is not None:
         try:
-            if isinstance(json.loads(result.raw_stdout), dict):
+            parsed = json.loads(result.raw_stdout)
+            if isinstance(parsed, dict) and (result.ok or hook_event != "pre-tool" or parsed.get("decision") == "deny"):
                 return result.raw_stdout
         except Exception:
             pass
     return fail_closed_hook_envelope(hook_event, f"Harness guard rejected ({result.summary})") if not result.ok else "{}"
+
+
+def _resolve_hook_cwd(payload: dict[str, Any]) -> tuple[Optional[Path], str]:
+    if _MAIN_ROOT is None:
+        return None, ""
+    _, anchor_main, anchor_common = state_mod.resolve_git_roots(_MAIN_ROOT)
+    eff_anchor = anchor_main or _MAIN_ROOT
+
+    def _in_project(cand: Path) -> bool:
+        if not cand.is_dir():
+            return False
+        if state_mod.is_path_within(eff_anchor, cand):
+            return True
+        return bool(anchor_common is not None and state_mod.resolve_git_roots(cand)[2] == anchor_common)
+
+    conv_id = str(payload.get("conversationId") or "").strip()
+    raw_cwd = payload.get("cwd") or ((payload.get("workspacePaths") or [None])[0] if isinstance(payload.get("workspacePaths"), list) else None)
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        cand = Path(raw_cwd).resolve()
+        if _in_project(cand):
+            return cand, conv_id
+    if conv_id and (eff_anchor / ".harness" / "state").is_dir():
+        saved = state_mod.load_conv_state(eff_anchor, conv_id).get("workspaceCwd")
+        if isinstance(saved, str) and saved.strip() and _in_project(Path(saved)):
+            return Path(saved).resolve(), conv_id
+    return None, conv_id
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     hook_event = _detect_hook_event(raw_argv)
@@ -150,21 +172,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rem = list(getattr(args, "cmd", []) or [])
             args.cmd = rem[1:] if (rem and rem[0] == "--") else rem
 
-        hook_cwd: Optional[Path] = None
+        hook_cwd, conv_id = None, ""
         if hook_event is not None:
             raw_in = "" if sys.stdin.isatty() else sys.stdin.read()
             payload = json.loads(raw_in) if raw_in.strip() else {}
             args.hook_raw_stdin = raw_in
             args.hook_payload = payload if isinstance(payload, dict) else {}
-            cand_cwd = args.hook_payload.get("cwd") or ((args.hook_payload.get("workspacePaths") or [None])[0] if isinstance(args.hook_payload.get("workspacePaths"), list) else None)
-            if isinstance(cand_cwd, str) and cand_cwd.strip() and Path(cand_cwd).is_dir():
-                hook_cwd = Path(cand_cwd).resolve()
+            hook_cwd, conv_id = _resolve_hook_cwd(args.hook_payload)
 
         overrides = {k: getattr(args, k) for k in ("provider", "model", "max_rounds", "threshold") if getattr(args, k, None) is not None} if args.subcommand in ("review", "mutation") else {}
         ctx = state_mod.build_context(plugin_root=_PLUG, cwd=hook_cwd, cli_overrides=overrides)
-        if not ctx.is_valid_scope and args.subcommand not in ("hook", "doctor"):
-            sys.stdout.write(format_gate_result(GateResult(ok=False, gate=args.subcommand, summary=f"invalid-project-scope:{ctx.scope_reason}"), as_json=args.json) + "\n")
-            return EXIT_FAIL
+        if not ctx.is_valid_scope:
+            if hook_event is not None:
+                sys.stderr.write(f"[alps-agy-harness] invalid install scope in hook ({hook_event}): {ctx.scope_reason}\n")
+                out_scope = (
+                    json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": ctx.scope_reason}}]}, ensure_ascii=False)
+                    if hook_event == "session-start"
+                    else (fail_closed_hook_envelope("pre-tool", ctx.scope_reason) if hook_event == "pre-tool" else "{}")
+                )
+                _disarm_watchdog(armed)
+                armed, emitted = False, True
+                sys.stdout.write(out_scope)
+                return EXIT_OK
+            if args.subcommand != "doctor":
+                sys.stdout.write(format_gate_result(GateResult(ok=False, gate=args.subcommand, summary=f"invalid-project-scope:{ctx.scope_reason}"), as_json=args.json) + "\n")
+                return EXIT_FAIL
+
+        if hook_event is not None and conv_id and hook_cwd is not None:
+            state_mod.update_conv_state(ctx.main_project_root, conv_id, lambda d: d.__setitem__("workspaceCwd", str(hook_cwd)))
 
         result = dispatch_command(args.subcommand, args, ctx)
         if hook_event is not None:

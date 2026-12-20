@@ -335,7 +335,7 @@ def is_reference_transaction_installed(workspace: Union[str, Path]) -> bool:
         return bool(hpath.stat().st_mode & 0o100) and (_build_reference_transaction_block() in hpath.read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return False
-def install_reference_transaction(workspace: Union[str, Path], strict: bool = False) -> str:
+def install_reference_transaction(workspace: Union[str, Path], strict: bool = True) -> str:
     """Idempotently install or chain the branch-tip-verified reference-transaction hook inside project scope."""
     hdir, status = _resolve_git_hooks_dir(Path(workspace).resolve())
     if status != "ok" or hdir is None:

@@ -433,10 +433,11 @@ def validate_repository_assets(workspace: Path) -> list[str]:
                 if Path(lnk).is_absolute():
                     errors.append(f"{rel}: external/absolute link forbidden '{raw_link}'")
                     continue
-                cand_norm = Path(os.path.normpath(str(smd.parent / lnk)))
-                if not state_mod.is_path_within(real_ws, cand_norm):
+                cand_norm = os.path.normpath(os.path.join(str(smd.parent), lnk))
+                ws_str = str(real_ws)
+                if not (cand_norm == ws_str or cand_norm.startswith(ws_str.rstrip(os.sep) + os.sep)):
                     errors.append(f"{rel}: link escapes workspace '{raw_link}'")
-                elif not cand_norm.exists():
+                elif not Path(cand_norm).exists():
                     errors.append(f"{rel}: broken relative link '{raw_link}'")
     return errors
 def cmd_validate_plan(args: Any, ctx: HarnessContext) -> GateResult:
@@ -482,6 +483,10 @@ def _dependencies_merged_on_base(main_root: Path, base_ref: str, phase: PhaseSpe
         dep = by_num.get(dep_num)
         if dep is None:
             return False
+        if not dep.create_files:
+            b_check = state_mod.run_git(main_root, ["rev-parse", "--verify", "--quiet", f"refs/heads/{dep.branch_name}"])
+            if b_check.returncode != 0 or state_mod.run_git(main_root, ["merge-base", "--is-ancestor", f"refs/heads/{dep.branch_name}", base_ref]).returncode != 0:
+                return False
         for cf in dep.create_files:
             if state_mod.run_git(main_root, ["cat-file", "-e", f"{base_ref}:{cf}"]).returncode != 0:
                 return False
@@ -494,7 +499,9 @@ def refresh_phase_brief_if_stale(ctx: HarnessContext, plan_path: Optional[Path] 
         return False
     plan_text = resolved_plan.read_text(encoding="utf-8", errors="replace")
     plan_sha = state_mod.sha256_text(plan_text)
-    base_ref = state_mod.resolve_base_branch(ctx.main_project_root) or "HEAD"
+    base_ref = state_mod.resolve_base_branch(ctx.main_project_root)
+    if not base_ref:
+        return GateResult(ok=False, gate="init-worktrees", summary="missing-base-branch")
     code_sha = state_mod.compute_code_tree_sha(ctx.main_project_root, base_ref)
     meta = dict(BRIEF_META_RE.findall(brief_file.read_text(encoding="utf-8", errors="replace")))
     if meta.get("codeTreeSha") == code_sha and meta.get("planSha256") == plan_sha:
@@ -521,7 +528,9 @@ def cmd_init_worktrees(args: Any, ctx: HarnessContext) -> GateResult:
     plan_sha = state_mod.sha256_text(plan_text)
     phases, _ = parse_and_validate_plan_text(plan_text)
     by_num = {p.phase: p for p in phases}
-    base_ref = state_mod.resolve_base_branch(ctx.main_project_root) or "HEAD"
+    base_ref = state_mod.resolve_base_branch(ctx.main_project_root)
+    if not base_ref:
+        return GateResult(ok=False, gate="init-worktrees", summary="missing-base-branch")
     code_sha = state_mod.compute_code_tree_sha(ctx.main_project_root, base_ref)
     if code_sha == "UNBORN":
         return GateResult(ok=False, gate="init-worktrees", summary="unborn-base-branch")
