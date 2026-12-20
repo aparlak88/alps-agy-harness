@@ -12,10 +12,8 @@ from harness_lib import (
 JEV_TOOLS: frozenset[str] = frozenset(("jev_classify", "jev_ask", "jev_triage", "jev_check", "jev_score")); C7_TOOLS: frozenset[str] = frozenset(("resolve-library-id", "get-library-docs", "query-docs"))
 ALLOWED_READONLY_MCP: dict[str, frozenset[str]] = {"alps-jev": JEV_TOOLS, "plugin:alps-agy-harness:alps-jev": JEV_TOOLS, "context7": C7_TOOLS, "plugin:context7:context7": C7_TOOLS}
 AUDITOR_PROFILES: dict[str, tuple[str, str]] = {"canon-auditor": ("auditor", "HIGH"), "security-reviewer": ("auditor", "HIGH"), "pr-auditor": ("pro", "HIGH"), "opus-reviewer": ("pro", "HIGH")}
-NON_CODE_EXTS: tuple[str, ...] = (".md", ".json", ".txt", ".gitignore", ".toml", ".yaml", ".yml", ".lock"); PRIV_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
-EVAL_CALL_RE = re.compile(r"(?:^|[^A-Za-z0-9_.$])eval\s*\("); XSS_SINK_RE = re.compile(r"\bdangerouslySetInnerHTML\b")
-SQLI_CONCAT_RE = re.compile(r"(?:SELECT\s+.+?\s+FROM|INSERT\s+INTO\s+\w+|UPDATE\s+\w+\s+SET|DELETE\s+FROM\s+\w+)[^;\n]*(?:['\"]\s*\+\s*[A-Za-z_$]|\$\{[^}]+\})", re.IGNORECASE)
-SQLI_FSTR_RE = re.compile(r"\bf['\"][^'\"]*(?:SELECT\s+.+?\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)[^'\"]*\{[^}]+\}", re.IGNORECASE)
+NON_CODE_EXTS: tuple[str, ...] = (".md", ".json", ".txt", ".gitignore", ".toml", ".yaml", ".yml", ".lock"); PRIV_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"); EVAL_CALL_RE = re.compile(r"(?:^|[^A-Za-z0-9_.$])eval\s*\("); XSS_SINK_RE = re.compile(r"\bdangerouslySetInnerHTML\b")
+SQLI_CONCAT_RE = re.compile(r"(?:SELECT\s+.+?\s+FROM|INSERT\s+INTO\s+\w+|UPDATE\s+\w+\s+SET|DELETE\s+FROM\s+\w+)[^;\n]*(?:['\"]\s*\+\s*[A-Za-z_$]|\$\{[^}]+\})", re.IGNORECASE); SQLI_FSTR_RE = re.compile(r"\bf['\"][^'\"]*(?:SELECT\s+.+?\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)[^'\"]*\{[^}]+\}", re.IGNORECASE)
 BYPASS_TRUST_RE = re.compile(r"\bbypassSecurityTrust(?:Html|Style|Script|Url|ResourceUrl)?\b"); HEX64_FIND_RE = re.compile(r"\b([0-9a-f]{64})\b"); INFLIGHT_TTL_SEC = 600.0
 def compute_verdict_sha256(verdict_obj: Mapping[str, Any]) -> str:
     """Compute canonical tamper-proof SHA-256 digest of a VERDICT_SCHEMA object."""
@@ -57,7 +55,7 @@ def _resolve_file_target(raw_path: str, base_ws: Path) -> tuple[Path, Path]:
     return logical, real
 def _rel_under(path: Path, root: Optional[Path]) -> Optional[str]:
     if root is None: return None
-    with contextlib.suppress(Exception): rp = path.resolve() if path.exists() else (path.parent.resolve() / path.name if path.parent.exists() else Path(os.path.normpath(str(path)))); return rp.relative_to(root.resolve()).as_posix()
+    with contextlib.suppress(Exception): rp = path.resolve() if cg._safe_exists(path) else (path.parent.resolve() / path.name if cg._safe_exists(path.parent) else Path(os.path.normpath(str(path)))); return rp.relative_to(root.resolve()).as_posix()
     return None
 def _collect_strings(obj: Any, out: list[str]) -> None:
     if isinstance(obj, str): out.append(obj)
@@ -93,10 +91,8 @@ def _handle_session_start(payload: dict[str, Any], ctx: HarnessContext, conv_id:
     ref_st = state_mod.install_reference_transaction(ctx.workspace, strict=False) if ctx.git_common_dir is not None else "not_git"
     if ctx.git_common_dir is not None and not (ctx.state_root / "pinned-origin.json").is_file():
         u_res = state_mod.run_git(ctx.workspace, ["remote", "get-url", "origin"])
-        if u_res.returncode == 0 and u_res.stdout.strip() and not cg._is_local_or_same_repo_url(u_res.stdout.strip(), ctx.workspace, ctx.git_common_dir, is_remote_url=True):
-            state_mod.atomic_write_json(ctx.state_root, "pinned-origin.json", {"originUrl": u_res.stdout.strip(), "pinnedAt": state_mod.utc_now_iso()})
-    closed = state_mod.detect_merged_lifecycles(ctx); refreshed = plan_guard.refresh_phase_brief_if_stale(ctx); has_agents = (ctx.main_project_root / "AGENTS.md").is_file()
-    track = state_mod.read_json_file(ctx.branch_state_dir / "track.json") or {}; t_cls = str(track.get("class") or "unset")
+        if u_res.returncode == 0 and u_res.stdout.strip() and not cg._is_local_or_same_repo_url(u_res.stdout.strip(), ctx.workspace, ctx.git_common_dir, is_remote_url=True): state_mod.atomic_write_json(ctx.state_root, "pinned-origin.json", {"originUrl": u_res.stdout.strip(), "pinnedAt": state_mod.utc_now_iso()})
+    closed = state_mod.detect_merged_lifecycles(ctx); refreshed = plan_guard.refresh_phase_brief_if_stale(ctx); has_agents = (ctx.main_project_root / "AGENTS.md").is_file(); track = state_mod.read_json_file(ctx.branch_state_dir / "track.json") or {}; t_cls = str(track.get("class") or "unset")
     brief_rel = f".harness/state/{ctx.branch_slug}/phase-brief.md" if (ctx.branch_state_dir / "phase-brief.md").is_file() else ""; cli = f"python3 {ctx.cli_path}"; warns: list[str] = []
     if not has_agents: warns.append(f"AGENTS.md missing (Run: {cli} doctor --fix --only agents-md)")
     if (ctx.branch_state_dir / "pr-audit-pending.json").is_file(): warns.append("pending Post-PR audit")
@@ -115,8 +111,7 @@ def _handle_session_start(payload: dict[str, Any], ctx: HarnessContext, conv_id:
         msg_obj["metadata"] = {"user_markdown": "### Alps Antigravity Harness\n" + "\n".join(extra)}
     return {"injectSteps": [{"systemMessage": msg_obj}]}
 def _handle_pre_invocation(ctx: HarnessContext, conv_id: str) -> dict[str, Any]:
-    cid = conv_id or "default"; conv = state_mod.load_conv_state(ctx.main_project_root, cid); injected_prev = list(conv.get("injectedPlatforms") or [])
-    pending = [p for p in (conv.get("pendingPlatforms") or []) if p in PLATFORM_IDS and p not in injected_prev]; blocks, newly_inj = [], []
+    cid = conv_id or "default"; conv = state_mod.load_conv_state(ctx.main_project_root, cid); injected_prev = list(conv.get("injectedPlatforms") or []); pending = [p for p in (conv.get("pendingPlatforms") or []) if p in PLATFORM_IDS and p not in injected_prev]; blocks, newly_inj = [], []
     if pending:
         pfile = ctx.plugin_root / "skills" / "spec-governance" / "references" / "platform-contracts.md"
         if pfile.is_file():
@@ -131,8 +126,7 @@ def _handle_pre_invocation(ctx: HarnessContext, conv_id: str) -> dict[str, Any]:
     if blocks and _caps(ctx).get("preInvocationInjectSupported") is not False: return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(blocks)}}]}
     return {}
 def _extract_call(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}; name = str(tc.get("name") or payload.get("tool_name") or "").strip()
-    targs = tc.get("args") if isinstance(tc.get("args"), dict) else (payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}); return name, targs
+    tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}; name = str(tc.get("name") or payload.get("tool_name") or "").strip(); targs = tc.get("args") if isinstance(tc.get("args"), dict) else (payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}); return name, targs
 def _handle_pre_tool(payload: dict[str, Any], ctx: HarnessContext, conv_id: str) -> tuple[str, dict[str, Any]]:
     tool_name, tool_args = _extract_call(payload); cid, cli = (conv_id or "default"), f"python3 {ctx.cli_path}"; conv = state_mod.load_conv_state(ctx.main_project_root, cid); detected_plat: Optional[str] = None
     def _finalize(decision: str, out: dict[str, Any], rule_id: str = "") -> tuple[str, dict[str, Any]]:
@@ -162,8 +156,7 @@ def _handle_pre_tool(payload: dict[str, Any], ctx: HarnessContext, conv_id: str)
         logical_p, real_p = _resolve_file_target(raw_p, ctx.workspace); rels_low = [normalize_rel_path(r).lower() for p in (logical_p, real_p) for root in (ctx.main_project_root, ctx.workspace) for r in (_rel_under(p, root),) if r]
         git_rels = [normalize_rel_path(r).lower() for p in (logical_p, real_p) for r in (_rel_under(p, ctx.git_common_dir),) if r]; ws_rel = _rel_under(real_p, ctx.workspace) or _rel_under(logical_p, ctx.workspace) or normalize_rel_path(raw_p)
         main_rel = _rel_under(real_p, ctx.main_project_root) or _rel_under(logical_p, ctx.main_project_root) or ""; detected_plat = detect_platform_for_path(ws_rel)
-        if any(r == ".harness/secrets.env" or r.endswith("/.harness/secrets.env") for r in rels_low) or logical_p.name.lower() == "secrets.env" and ".harness" in [x.lower() for x in logical_p.parts]:
-            return _deny_t("Agent access to .harness/secrets.env is strictly forbidden.", f"{cli} doctor", "HOOK-SECRETS-ENV")
+        if any(r == ".harness/secrets.env" or r.endswith("/.harness/secrets.env") for r in rels_low) or logical_p.name.lower() == "secrets.env" and ".harness" in [x.lower() for x in logical_p.parts]: return _deny_t("Agent access to .harness/secrets.env is strictly forbidden.", f"{cli} doctor", "HOOK-SECRETS-ENV")
         if tool_name == "read_file": return _finalize("allow", {})
         if conv.get("subagentTier") == "auditor" or str(conv.get("activeSubagentRole") or "").endswith(("auditor", "reviewer")): return _deny_t(f"Read-only auditor cannot invoke '{tool_name}'.", "git status", "HOOK-AUDITOR-READONLY")
         hook_dirs = cg.resolve_git_hooks_dirs(ctx); hits_hook_dir = any(_is_under_any_root(p, hook_dirs) for p in (logical_p, real_p)) if hook_dirs else False
@@ -171,14 +164,11 @@ def _handle_pre_tool(payload: dict[str, Any], ctx: HarnessContext, conv_id: str)
             return _deny_t("Direct modification of git refs, active hooks directory, or git config is forbidden.", "git status", "direct_write_dot_git_refs_or_packed_refs")
         allowed_roots = cg.resolve_allowed_project_roots(ctx); is_artifact_write = False
         if isinstance(tool_args.get("ArtifactMetadata"), dict): brain_root = Path(os.path.normpath(os.path.expanduser("~/.gemini/antigravity/brain"))); is_artifact_write = _is_under_any_root(logical_p, (brain_root,)) and _is_under_any_root(real_p, (brain_root,))
-        if not is_artifact_write and not (_is_under_any_root(logical_p, allowed_roots) and _is_under_any_root(real_p, allowed_roots)):
-            return _deny_t(f"Direct file write outside allowed project/worktree roots ('{raw_p}') is forbidden.", "git status", "HOOK-WRITE-OUTSIDE-PROJECT")
-        if any(r in (".harness", ".harness/config.json", ".harness/evolution.jsonl", ".harness/mutation.json", ".harness/metrics.jsonl", ".harness/state") or r.startswith(".harness/state/") for r in rels_low):
-            return _deny_t(f"Direct agent modification of protected harness file '{raw_p}' is forbidden.", f"{cli} doctor", "HOOK-HARNESS-WRITE")
+        if not is_artifact_write and not (_is_under_any_root(logical_p, allowed_roots) and _is_under_any_root(real_p, allowed_roots)): return _deny_t(f"Direct file write outside allowed project/worktree roots ('{raw_p}') is forbidden.", "git status", "HOOK-WRITE-OUTSIDE-PROJECT")
+        if any(r in (".harness", ".harness/config.json", ".harness/evolution.jsonl", ".harness/mutation.json", ".harness/metrics.jsonl", ".harness/state") or r.startswith(".harness/state/") for r in rels_low): return _deny_t(f"Direct agent modification of protected harness file '{raw_p}' is forbidden.", f"{cli} doctor", "HOOK-HARNESS-WRITE")
         before_txt = real_p.read_text(encoding="utf-8", errors="replace") if real_p.is_file() else ""; added_frags: list[str] = []
         if tool_name == "write_file":
-            if not set(tool_args.keys()).issubset({"Path", "Content", "Overwrite", "Append", "ArtifactMetadata"}) or not isinstance(tool_args.get("Content"), str):
-                return _deny_t("write_file requires strict {Path, Content, ...} schema without ambiguous content keys.", f"{cli} doctor", "HOOK-FILE-SCHEMA")
+            if not set(tool_args.keys()).issubset({"Path", "Content", "Overwrite", "Append", "ArtifactMetadata"}) or not isinstance(tool_args.get("Content"), str): return _deny_t("write_file requires strict {Path, Content, ...} schema without ambiguous content keys.", f"{cli} doctor", "HOOK-FILE-SCHEMA")
             cnt = tool_args["Content"]; after_txt = (before_txt + cnt) if tool_args.get("Append") is True else cnt; added_frags.append(cnt)
         else:
             after_txt = before_txt
@@ -204,8 +194,7 @@ def _handle_pre_tool(payload: dict[str, Any], ctx: HarnessContext, conv_id: str)
         if eff_branch.lower() in PROTECTED_BRANCHES:
             n_ws, n_main = normalize_rel_path(ws_rel).lower(), normalize_rel_path(main_rel).lower(); is_allowed_on_main = (n_main == "agents.md" and n_ws == "agents.md") or n_ws in ("product.md", "design.md") or n_ws.startswith(("docs/superpowers/specs/", "docs/canon/"))
             if not is_allowed_on_main: return _deny_t(f"Direct writes to '{normalize_rel_path(ws_rel)}' on protected branch '{eff_branch}' are forbidden.", "git switch -c feat/topic", "HOOK-PROTECTED-BRANCH-WRITE")
-        if ctx.config.get("glossary") == "on" and stamps_mod.is_glossary_scoped_doc(ws_rel) and not stamps_mod.has_glossary_section(after_txt):
-            return _deny_t(f"Document '{ws_rel}' must end with a non-empty Technical Glossary / Teknik Terimler Sözlüğü section.", f"{cli} verify-pr-stamps", "HOOK-GLOSSARY-REQUIRED")
+        if ctx.config.get("glossary") == "on" and stamps_mod.is_glossary_scoped_doc(ws_rel) and not stamps_mod.has_glossary_section(after_txt): return _deny_t(f"Document '{ws_rel}' must end with a non-empty Technical Glossary / Teknik Terimler Sözlüğü section.", f"{cli} verify-pr-stamps", "HOOK-GLOSSARY-REQUIRED")
         norm_ws = normalize_rel_path(ws_rel)
         if not stamps_mod.is_test_file(norm_ws):
             before_lines = set(before_txt.splitlines()); delta_lines = "\n".join(ln for ln in after_txt.splitlines() if ln not in before_lines); scan_blob = "\n".join([*added_frags, delta_lines])
@@ -228,10 +217,10 @@ def _handle_pre_tool(payload: dict[str, Any], ctx: HarnessContext, conv_id: str)
             if "UNBORN" not in (h_oid, c_sha):
                 _write_checked_stamp(p_dir, "pr-create-intent", "pr-create-intent.json", {"branch": p_br, "headOid": h_oid, "codeTreeSha": c_sha, "mode": dec.pr_intent_mode, "conversationId": cid, "timestamp": now})
                 _write_checked_stamp(p_dir, "pr-lifecycle", "pr-lifecycle.json", {"branch": p_br, "headOid": h_oid, "mode": dec.pr_intent_mode, "status": "open", "timestamp": now})
-                if dec.pr_intent_mode == "local" and state_mod.HEX_OID_RE.fullmatch(h_oid) and _caps(ctx).get("preToolUseOverwriteSupported") is not False:
-                    pin_cmd = re.sub(r"(?<=\s)(?:refs/heads/)?" + re.escape(p_br) + r"(?=\s|$)", h_oid, cmd_str.strip(), count=1)
-                    if pin_cmd != cmd_str.strip() and cg.evaluate_command(pin_cmd, ctx, conv_state=conv, is_second_pass=True, base_cwd=cmd_cwd).decision == "allow":
-                        cmd_key = "command" if ("command" in tool_args and "CommandLine" not in tool_args) else "CommandLine"; return _finalize("allow", {"decision": "allow", "overwrite": {**tool_args, cmd_key: pin_cmd}})
+                if dec.pr_intent_mode == "local" and _caps(ctx).get("preToolUseOverwriteSupported") is not False:
+                    pin_cmd = re.sub(r"(?<=\s)(['\"]?)(?:refs/heads/)?" + re.escape(p_br) + r"\1(?=\s|$)", h_oid, cmd_str.strip(), count=1) if state_mod.HEX_OID_RE.fullmatch(h_oid) else cmd_str.strip()
+                    if pin_cmd == cmd_str.strip() or cg.evaluate_command(pin_cmd, ctx, conv_state=conv, is_second_pass=True, base_cwd=cmd_cwd).decision != "allow": return _deny_t("Failed to bind local fast-forward merge to verified commit OID.", "git status", "HOOK-MERGE-PIN-FAILED")
+                    cmd_key = "command" if ("command" in tool_args and "CommandLine" not in tool_args) else "CommandLine"; return _finalize("allow", {"decision": "allow", "overwrite": {**tool_args, cmd_key: pin_cmd}})
         if dec.overwrite_command: cmd_key = "command" if ("command" in tool_args and "CommandLine" not in tool_args) else "CommandLine"; return _finalize("allow", {"decision": "allow", "overwrite": {**tool_args, cmd_key: dec.overwrite_command}})
         return _finalize("allow", {})
     if tool_name == "invoke_subagent":
@@ -256,21 +245,18 @@ def _handle_pre_tool(payload: dict[str, Any], ctx: HarnessContext, conv_id: str)
             kind = str(a_step.get("kind") or "pre-pr")
             if tool_args.get("Script"): return _deny_t("Inline run_workflow 'Script' is forbidden while agent-step.json is pending; pass ScriptPath.", f"{cli} review --kind {kind} --resume", "HOOK-WORKFLOW-INLINE")
             inflight_p = t_ctx.branch_state_dir / "workflow-inflight.json"; inflight = state_mod.read_json_file(inflight_p); now_ep = time.time()
-            if isinstance(inflight, dict) and inflight.get("nonce") == a_step.get("nonce") and (now_ep - float(inflight.get("startedAtEpoch") or 0.0)) < INFLIGHT_TTL_SEC:
-                return _deny_t("Concurrent second run_workflow call is forbidden while agent-step is in flight.", f"{cli} review --kind {kind} --resume", "HOOK-WORKFLOW-CONCURRENT")
+            if isinstance(inflight, dict) and inflight.get("nonce") == a_step.get("nonce") and (now_ep - float(inflight.get("startedAtEpoch") or 0.0)) < INFLIGHT_TTL_SEC: return _deny_t("Concurrent second run_workflow call is forbidden while agent-step is in flight.", f"{cli} review --kind {kind} --resume", "HOOK-WORKFLOW-CONCURRENT")
             raw_sp, exp_sp = str(tool_args.get("ScriptPath") or "").strip(), str(a_step.get("scriptPath") or "").strip()
             if not raw_sp or not exp_sp: return _deny_t("run_workflow missing ScriptPath for pending agent-step.json.", f"{cli} review --kind {kind} --prepare", "HOOK-WORKFLOW-PATH")
             _, real_sp = _resolve_file_target(raw_sp, wf_cwd); _, real_exp = _resolve_file_target(exp_sp, t_ctx.workspace)
-            if real_sp != real_exp or not real_sp.is_file() or state_mod.sha256_bytes(real_sp.read_bytes()) != a_step.get("scriptSha256"):
-                return _deny_t("run_workflow ScriptPath or scriptSha256 does not match pending agent-step.json.", f"{cli} review --kind {kind} --prepare", "HOOK-WORKFLOW-SHA256")
+            if real_sp != real_exp or not real_sp.is_file() or state_mod.sha256_bytes(real_sp.read_bytes()) != a_step.get("scriptSha256"): return _deny_t("run_workflow ScriptPath or scriptSha256 does not match pending agent-step.json.", f"{cli} review --kind {kind} --prepare", "HOOK-WORKFLOW-SHA256")
             with contextlib.suppress(OSError): (t_ctx.branch_state_dir / "workflow-verdict.json").unlink()
             state_mod.atomic_write_json(t_ctx.branch_state_dir, "workflow-inflight.json", {"nonce": str(a_step.get("nonce") or ""), "conversationId": cid, "stepIdx": payload.get("stepIdx"), "startedAtEpoch": now_ep})
         return _finalize("allow", {})
     return _ask_t(f"Unrecognized mutating tool '{tool_name}' requires explicit user approval.", "HOOK-UNKNOWN-TOOL")
 def _handle_post_tool(payload: dict[str, Any], ctx: HarnessContext, conv_id: str) -> tuple[str, dict[str, Any]]:
     tool_name, tool_args = _extract_call(payload); cid, err_s = (conv_id or "default"), str(payload.get("error") or "").strip(); raw_res = payload.get("result") if "result" in payload else payload.get("tool_response")
-    res_txt = raw_res if isinstance(raw_res, str) else json.dumps(raw_res or "", ensure_ascii=False); res_bytes = len(res_txt.encode("utf-8"))
-    state_mod.update_conv_state(ctx.main_project_root, cid, lambda d: d.__setitem__("toolResultBytesEst", int(d.get("toolResultBytesEst", 0)) + res_bytes))
+    res_txt = raw_res if isinstance(raw_res, str) else json.dumps(raw_res or "", ensure_ascii=False); res_bytes = len(res_txt.encode("utf-8")); state_mod.update_conv_state(ctx.main_project_root, cid, lambda d: d.__setitem__("toolResultBytesEst", int(d.get("toolResultBytesEst", 0)) + res_bytes))
     if tool_name == "run_workflow":
         wf_cwd, _ = _resolve_run_command_cwd(tool_args, ctx); eff_wf_cwd = wf_cwd or ctx.workspace; t_ctx = cg._target_ctx_for(ctx, eff_wf_cwd); inflight_p = t_ctx.branch_state_dir / "workflow-inflight.json"; inflight = state_mod.read_json_file(inflight_p)
         with contextlib.suppress(OSError): inflight_p.unlink()
@@ -288,28 +274,23 @@ def _handle_post_tool(payload: dict[str, Any], ctx: HarnessContext, conv_id: str
                     and _is_valid_verdict_obj(verdict_obj) and r_sha in _verdict_sha256_candidates(verdict_obj) and stdout_sha_ok
                 ); now = state_mod.utc_now_iso()
                 with contextlib.suppress(OSError): wv_path.unlink()
-                if not wv_ok:
-                    state_mod.update_conv_state(ctx.main_project_root, cid, lambda d: d.__setitem__("lastAgentStep", {"status": "failed", "reason": "insufficient_evidence", "error": err_s or "invalid_workflow_verdict", "nonce": a_step.get("nonce"), "updatedAt": now}))
+                if not wv_ok: state_mod.update_conv_state(ctx.main_project_root, cid, lambda d: d.__setitem__("lastAgentStep", {"status": "failed", "reason": "insufficient_evidence", "error": err_s or "invalid_workflow_verdict", "nonce": a_step.get("nonce"), "updatedAt": now}))
                 else:
-                    assert isinstance(wv, dict) and isinstance(step_idx, int)
-                    wf_exec = {"kind": str(a_step.get("kind") or "pre-pr"), "nonce": str(a_step["nonce"]), "stepIdx": step_idx, "scriptSha256": str(a_step["scriptSha256"]), "verdict": wv["verdict"], "resultSha256": r_sha, "verifiedAt": now}
-                    _write_checked_stamp(t_ctx.branch_state_dir, "workflow-executed", "workflow-executed.json", wf_exec)
-                    state_mod.update_conv_state(ctx.main_project_root, cid, lambda d: d.__setitem__("lastAgentStep", {"status": "ok", "nonce": a_step["nonce"], "updatedAt": now}))
+                    assert isinstance(wv, dict) and isinstance(step_idx, int); wf_exec = {"kind": str(a_step.get("kind") or "pre-pr"), "nonce": str(a_step["nonce"]), "stepIdx": step_idx, "scriptSha256": str(a_step["scriptSha256"]), "verdict": wv["verdict"], "resultSha256": r_sha, "verifiedAt": now}
+                    _write_checked_stamp(t_ctx.branch_state_dir, "workflow-executed", "workflow-executed.json", wf_exec); state_mod.update_conv_state(ctx.main_project_root, cid, lambda d: d.__setitem__("lastAgentStep", {"status": "ok", "nonce": a_step["nonce"], "updatedAt": now}))
         return tool_name, {}
     if tool_name == "run_command" and not _result_failed(err_s, raw_res):
         cmd_cwd, _ = _resolve_run_command_cwd(tool_args, ctx); eff_cmd_cwd = cmd_cwd or ctx.workspace; cmd_str = str(tool_args.get("CommandLine") or tool_args.get("command") or "").strip()
         try: parsed = sp.analyze_shell_command(cmd_str, eff_cmd_cwd) if cmd_str else None
-        except sp.ShellSecurityError: parsed = None
+        except Exception: parsed = None
         segs = parsed.segments if parsed else []; m_url = re.search(r"https://github\.com/[^\s\"']+/pull/\d+", res_txt)
         for seg in segs:
             if not seg.argv: continue
             cb = os.path.basename(seg.argv[0]); gh_kind = sp.parse_gh_invocation(seg.argv, seg.arg_dynamic).get("kind") if cb == "gh" else ""; git_inv = sp.parse_git_invocation(seg)
             if gh_kind == "pr_create":
-                t_ctx = cg._target_ctx_for(ctx, seg.cwd); p_dir = ctx.state_root / state_mod.slugify_branch(t_ctx.branch); ip = p_dir / "pr-create-intent.json"; intent = state_mod.read_json_file(ip)
-                now, h_oid, c_sha = state_mod.utc_now_iso(), state_mod.get_head_oid(t_ctx.workspace), state_mod.compute_code_tree_sha(t_ctx.workspace)
+                t_ctx = cg._target_ctx_for(ctx, seg.cwd); p_dir = ctx.state_root / state_mod.slugify_branch(t_ctx.branch); ip = p_dir / "pr-create-intent.json"; intent = state_mod.read_json_file(ip); now, h_oid, c_sha = state_mod.utc_now_iso(), state_mod.get_head_oid(t_ctx.workspace), state_mod.compute_code_tree_sha(t_ctx.workspace)
                 if isinstance(intent, dict) and intent.get("headOid") != h_oid: _emit_hit(ctx, "HOOK-PR-OID-DRIFT"); base_int = None
-                else:
-                    base_int = intent if (isinstance(intent, dict) and intent.get("conversationId") in (cid, "")) else ({"branch": t_ctx.branch, "headOid": h_oid, "codeTreeSha": c_sha, "mode": "remote", "conversationId": cid, "timestamp": now} if (intent is None and "UNBORN" not in (h_oid, c_sha)) else None)
+                else: base_int = intent if (isinstance(intent, dict) and intent.get("conversationId") in (cid, "")) else ({"branch": t_ctx.branch, "headOid": h_oid, "codeTreeSha": c_sha, "mode": "remote", "conversationId": cid, "timestamp": now} if (intent is None and "UNBORN" not in (h_oid, c_sha)) else None)
                 with contextlib.suppress(OSError): ip.unlink()
                 if base_int is not None:
                     _write_checked_stamp(p_dir, "pr-audit-pending", "pr-audit-pending.json", {**base_int, "stopRetries": 0, "auditDispatched": False, **({"prUrl": m_url.group(0)} if m_url else {})})
@@ -325,15 +306,11 @@ def _handle_post_tool(payload: dict[str, Any], ctx: HarnessContext, conv_id: str
                     for tdir in git_inv.target_dirs:
                         b_res = cg._run_git_target(tdir, git_inv.git_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])
                         if b_res.returncode == 0 and b_res.stdout.strip().lower() in PROTECTED_BRANCHES and dal.lower() not in PROTECTED_BRANCHES:
-                            p_dir = ctx.state_root / state_mod.slugify_branch(dal); ip = p_dir / "pr-create-intent.json"; intent = state_mod.read_json_file(ip); t_ctx = cg._target_ctx_for(ctx, tdir)
-                            now, h_oid, c_sha = state_mod.utc_now_iso(), state_mod.get_head_oid(t_ctx.workspace, dal), state_mod.compute_code_tree_sha(t_ctx.workspace, dal)
+                            p_dir = ctx.state_root / state_mod.slugify_branch(dal); ip = p_dir / "pr-create-intent.json"; intent = state_mod.read_json_file(ip); t_ctx = cg._target_ctx_for(ctx, tdir); now, h_oid, c_sha = state_mod.utc_now_iso(), state_mod.get_head_oid(t_ctx.workspace, dal), state_mod.compute_code_tree_sha(t_ctx.workspace, dal)
                             if isinstance(intent, dict) and intent.get("headOid") != h_oid: _emit_hit(ctx, "HOOK-PR-OID-DRIFT"); base_int = None
-                            else:
-                                base_int = intent if (isinstance(intent, dict) and intent.get("conversationId") in (cid, "")) else ({"branch": dal, "headOid": h_oid, "codeTreeSha": c_sha, "mode": "local", "conversationId": cid, "timestamp": now} if (intent is None and "UNBORN" not in (h_oid, c_sha)) else None)
+                            else: base_int = intent if (isinstance(intent, dict) and intent.get("conversationId") in (cid, "")) else ({"branch": dal, "headOid": h_oid, "codeTreeSha": c_sha, "mode": "local", "conversationId": cid, "timestamp": now} if (intent is None and "UNBORN" not in (h_oid, c_sha)) else None)
                             with contextlib.suppress(OSError): ip.unlink()
-                            if base_int is not None:
-                                _write_checked_stamp(p_dir, "pr-audit-pending", "pr-audit-pending.json", {**base_int, "stopRetries": 0, "auditDispatched": False})
-                                _write_checked_stamp(p_dir, "pr-lifecycle", "pr-lifecycle.json", {"branch": dal, "headOid": h_oid, "mode": "local", "status": "open", "timestamp": now})
+                            if base_int is not None: _write_checked_stamp(p_dir, "pr-audit-pending", "pr-audit-pending.json", {**base_int, "stopRetries": 0, "auditDispatched": False}); _write_checked_stamp(p_dir, "pr-lifecycle", "pr-lifecycle.json", {"branch": dal, "headOid": h_oid, "mode": "local", "status": "open", "timestamp": now})
             elif gh_kind == "pr_merge":
                 t_ctx = cg._target_ctx_for(ctx, seg.cwd); cres = close_lifecycle(t_ctx, branch=t_ctx.branch, mode="remote")
                 if cres.ok or cres.summary == "module-not-loaded":
@@ -346,8 +323,7 @@ def _handle_post_tool(payload: dict[str, Any], ctx: HarnessContext, conv_id: str
                         ctx.logs_dir.mkdir(parents=True, exist_ok=True); gp = subprocess.run([g_bin, "--update", "--no-viz"], cwd=t_ctx.workspace, capture_output=True, text=True, timeout=15)
                         with open(ctx.logs_dir / "graphify-hook.log", "a", encoding="utf-8") as lfh: lfh.write(f"[{state_mod.utc_now_iso()}] rc={gp.returncode}\n{gp.stdout}{gp.stderr}\n")
         if len(segs) == 1 and segs[0].argv and _caps(ctx).get("postToolUseOverwriteResultSupported") is not False:
-            a0, rest_a = os.path.basename(segs[0].argv[0]), segs[0].argv[1:]; pkgs, _ = sp.extract_install_packages(segs[0].argv, segs[0].cwd)
-            is_comp = (a0 in ("npm", "pnpm", "yarn", "bun") and rest_a[:1] in (["install"], ["ci"], ["i"]) and not pkgs) or (a0 == "dotnet" and rest_a[:1] == ["restore"]) or (a0 == "git" and rest_a[:1] == ["fetch"])
+            a0, rest_a = os.path.basename(segs[0].argv[0]), segs[0].argv[1:]; pkgs, _ = sp.extract_install_packages(segs[0].argv, segs[0].cwd); is_comp = (a0 in ("npm", "pnpm", "yarn", "bun") and rest_a[:1] in (["install"], ["ci"], ["i"]) and not pkgs) or (a0 == "dotnet" and rest_a[:1] == ["restore"]) or (a0 == "git" and rest_a[:1] == ["fetch"])
             if is_comp: return tool_name, {"overwriteResult": f"OK ({' '.join(segs[0].argv[:2])})"}
     return tool_name, {}
 def _handle_stop(payload: dict[str, Any], ctx: HarnessContext, conv_id: str) -> dict[str, Any]:
@@ -357,8 +333,7 @@ def _handle_stop(payload: dict[str, Any], ctx: HarnessContext, conv_id: str) -> 
         for entry in sorted(ctx.state_root.iterdir()):
             pp = entry / "pr-audit-pending.json"; pend = state_mod.read_json_file(pp) if (entry.is_dir() and not entry.is_symlink()) else None
             if isinstance(pend, dict) and pend.get("conversationId") in (cid, "") and int(pend.get("stopRetries", 0)) < 2:
-                pend["stopRetries"] = int(pend.get("stopRetries", 0)) + 1; _write_checked_stamp(entry, "pr-audit-pending", "pr-audit-pending.json", pend)
-                state_mod.update_conv_state(ctx.main_project_root, cid, lambda d: d.__setitem__("stopContinueRetries", int(d.get("stopContinueRetries", 0)) + 1))
+                pend["stopRetries"] = int(pend.get("stopRetries", 0)) + 1; _write_checked_stamp(entry, "pr-audit-pending", "pr-audit-pending.json", pend); state_mod.update_conv_state(ctx.main_project_root, cid, lambda d: d.__setitem__("stopContinueRetries", int(d.get("stopContinueRetries", 0)) + 1))
                 return {"decision": "continue", "reason": "PR açıldı; oturumu kapatmadan önce review-pr skill'i ile pr-auditor denetimini tamamla."}
     return {}
 def cmd_hook(args: Any, ctx: HarnessContext) -> GateResult:
