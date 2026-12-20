@@ -610,8 +610,9 @@ def _build_reviewer_prompt(kind: str, mode: str, round_num: int, max_rounds: int
             "(c) 7-Surface Security, (d) Runtime error/resource semantics (RFC 7807 ProblemDetails, HTTP 2xx in-body error checks, deterministic `using`/`with`/`finally`/`defer` release), "
             "and (e) TDD behavioral coverage (inspecting 100%-preserved production deletion hunks).")
     rule_note = 'Include `ruleId: "AGR-NNN"` when a project AGENTS.md rule matches.'
+    budget_note = "STRICT TURN BUDGET: The complete pre-indexed context pack is already inlined below — do NOT re-read diffed files; use at most 3 Read/Grep calls ONLY for external callers, then emit VERDICT_JSON immediately."
     if omit_body: return f"{scope}\n{rule_note}\nUse Read/Grep/Glob ONLY for external callers outside the inlined context pack below.\n\n{verdict_line}"
-    if inline_pack: return f"{scope}\n{rule_note}\n\n{pack_path.read_text(encoding='utf-8', errors='replace')}\n\n{verdict_line}\n"
+    if inline_pack: return f"{scope}\n{rule_note}\n{budget_note}\n\n{pack_path.read_text(encoding='utf-8', errors='replace')}\n\n{budget_note}\n{verdict_line}\n"
     return f"{scope}\n{rule_note}\nPre-indexed review context pack (complete): {pack_path}\nRead the pack first; use Read/Grep/Glob ONLY for external callers outside the pack.\n\n{verdict_line}\n"
 def _generate_agy_opus_workflow(
     ctx: HarnessContext, kind: str, round_num: int, max_rounds: int, mode: str,
