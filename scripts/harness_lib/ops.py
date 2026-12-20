@@ -19,10 +19,12 @@ DUR_RE = re.compile(r"^(\d+)([smhd])?$")
 RESERVED_EXIT_CODES = frozenset({EXIT_PROVIDER_UNAVAILABLE, EXIT_CIRCUIT_BREAKER, EXIT_AGENT_STEP_REQUIRED})
 PINNED_LOG_NAMES = frozenset({"last.log", "mobile-ios-last.log", "mobile-android-last.log"})
 def _num_int(val: Any, default: int = 0) -> int:
-    try: return default if isinstance(val, bool) else int(val or 0)
+    if val is None or isinstance(val, bool) or (isinstance(val, str) and not val.strip()): return default
+    try: return int(val)
     except (TypeError, ValueError): return default
 def _num_float(val: Any, default: float = 0.0) -> float:
-    try: return default if isinstance(val, bool) else float(val or 0.0)
+    if val is None or isinstance(val, bool) or (isinstance(val, str) and not val.strip()): return default
+    try: return float(val)
     except (TypeError, ValueError): return default
 def _lexical_safe_path(raw_path: str, default_base: Path, allowed_roots: Sequence[Path]) -> tuple[Optional[Path], str]:
     """Validate lexical containment inside allowed_roots BEFORE calling lstat/is_symlink/resolve."""

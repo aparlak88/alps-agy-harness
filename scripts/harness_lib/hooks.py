@@ -342,7 +342,7 @@ def _handle_stop(payload: dict[str, Any], ctx: HarnessContext, conv_id: str) -> 
 def cmd_hook(args: Any, ctx: HarnessContext) -> GateResult:
     """Dispatch Antigravity lifecycle hook event and serialize strict protojson response."""
     event = str(getattr(args, "event", "pre-tool") or "pre-tool"); payload = getattr(args, "hook_payload", None); p_dict = payload if isinstance(payload, dict) else {}; conv_id = str(p_dict.get("conversationId") or "").strip(); t0 = time.perf_counter()
-    if event == "pre-invocation": out = _handle_pre_invocation(ctx, conv_id); _emit_latency(ctx, event, "pre-invocation", t0)
+    if event == "pre-invocation": out = _handle_pre_invocation(ctx, conv_id); _emit_latency(ctx, "PreInvocation", "pre-invocation", t0)
     elif event == "session-start": out = _handle_session_start(p_dict, ctx, conv_id); _emit_latency(ctx, event, "session", t0)
     elif event == "pre-tool": t_name, out = _handle_pre_tool(p_dict, ctx, conv_id); _emit_latency(ctx, event, t_name, t0)
     elif event == "post-tool": t_name, out = _handle_post_tool(p_dict, ctx, conv_id); _emit_latency(ctx, event, t_name, t0)
