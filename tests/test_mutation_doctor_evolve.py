@@ -581,30 +581,35 @@ class EvolveTests(_Faz3TestCase):
 
         ws = self._repo("floor")
         (ws / ".harness" / "state").mkdir(parents=True, exist_ok=True)
+        state_mod.atomic_write_json(ws / ".harness", "config.json", {"review": {"prAuditorMode": "full"}})
         state_mod.atomic_write_json(ws / ".harness" / "state", "evolve-proposals.json", {"proposals": [
             {"proposalId": "bad-hook", "target": "command_guard.py", "kind": "file", "content": "# weaken"},
             {"proposalId": "bad-thresh", "target": ".harness/config.json", "kind": "config", "patch": {"mutationThreshold": 50}},
             {"proposalId": "bad-rounds", "target": ".harness/config.json", "kind": "config", "patch": {"review": {"maxReviewRounds": 0}}},
             {"proposalId": "bad-relax", "target": ".harness/config.json", "kind": "config", "userApprovedRelaxation": True, "patch": {"review": {"prAuditorFullDimensions": [1]}}},
+            {"proposalId": "bad-mode", "target": ".harness/config.json", "kind": "config", "patch": {"review": {"prAuditorMode": "hybrid"}}},
             {"proposalId": "bad-secrets", "target": ".harness/secrets.env", "kind": "file", "content": "OPENROUTER_API_KEY=x"},
             {"proposalId": "good-econ", "target": ".harness/config.json", "kind": "config", "category": "economy", "patch": {"routingProfile": "economy"}},
         ]})
-        for pid in ("bad-hook", "bad-thresh", "bad-rounds", "bad-relax", "bad-secrets"):
+        for pid in ("bad-hook", "bad-thresh", "bad-rounds", "bad-relax", "bad-mode", "bad-secrets"):
             rej = cmd_evolve(self._evo_args(apply_id=pid), self._ctx(ws))
             self.assertFalse(rej.ok, msg=pid)
             self.assertIn("security-floor", rej.summary)
 
         ok_econ = cmd_evolve(self._evo_args(apply_id="good-econ"), self._ctx(ws))
         self.assertTrue(ok_econ.ok)
+        # Remote squash-merge close (unmerged local branch ref, mode='remote') emits standalone code_footprint & token_ledger (F3-R3-M3)
         state_mod.append_metric(ws, "escapeCount", {"branch": "feat-reg", "postPrCritical": 1, "postPrImportant": 0, "escapedDimensions": ["d2"], "postPrFixCommits": 1})
-        close_lifecycle(self._ctx(ws), branch="feat-reg", mode="local")
+        self.assertTrue(close_lifecycle(self._ctx(ws), branch="feat-reg", mode="remote").ok)
+        kinds_after = [m["kind"] for m in state_mod.read_metrics(ws)]
+        self.assertTrue("code_footprint" in kinds_after and "token_ledger" in kinds_after)
         self.assertEqual(cmd_evolve(self._evo_args(check=True), self._ctx(ws)).data.get("recommendedRollbackId"), ok_econ.data["evolutionId"])
 
-        # Rolling back economy config MUST restore routingProfile='quality' WITHOUT undoing post-apply d2 ratchet! (F3-C1)
+        # Rolling back economy config MUST restore routingProfile='quality' WITHOUT undoing post-apply d2 ratchet or prAuditorMode='full' (F3-C1, F3-R3-M2)
         rb_cfg = cmd_evolve(self._evo_args(rollback_id=ok_econ.data["evolutionId"]), self._ctx(ws))
         self.assertTrue(rb_cfg.ok, msg=rb_cfg.summary)
         final_cfg = state_mod.read_json_file(ws / ".harness" / "config.json")
-        self.assertEqual(final_cfg["routingProfile"], "quality")
+        self.assertEqual((final_cfg["routingProfile"], final_cfg["review"]["prAuditorMode"]), ("quality", "full"))
         self.assertEqual(sorted(final_cfg["review"]["prAuditorFullDimensions"]), [1, 2, 3, 4])
 
 

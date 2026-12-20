@@ -366,7 +366,7 @@ def _build_agents_md_proposal(ctx: HarnessContext, metrics: Sequence[dict[str, A
         candidates.append(("review", "Run pre-commit self-audit against recurring Pre-PR round-1 boundary findings before review."))
     _, _, det_cmds = doctor_mod.detect_project_profile(ctx.main_project_root, ctx.cli_path)
     if existed and last_cmds is not None and det_cmds != last_cmds:
-        for dc in det_cmds:
+        for dc in [c for c in det_cmds if c not in set(last_cmds)]:
             tail_cmd = dc.split(" -- ", 1)[-1].strip()
             cand_txt = f"Run verified suite `{tail_cmd}` via harness quiet before stamping Pre-PR."
             if "<" not in tail_cmd and tail_cmd not in user_sec and cand_txt.lower() not in lessons_low:
@@ -617,6 +617,8 @@ def cmd_evolve(args: Any, ctx: HarnessContext) -> GateResult:
             restored_cfg = _apply_inverse_patch(live_cfg, inv)
             restored_dims = set(restored_cfg.get("review", {}).get("prAuditorFullDimensions") or [])
             restored_cfg.setdefault("review", {})["prAuditorFullDimensions"] = sorted(live_dims | restored_dims)
+            if live_cfg.get("review", {}).get("prAuditorMode") == "full":
+                restored_cfg["review"]["prAuditorMode"] = "full"
             f_ok, f_err = validate_proposal_security_floor({"target": ".harness/config.json", "kind": "config", "patch": restored_cfg}, live_cfg)
             if not f_ok:
                 return GateResult(ok=False, gate="evolve", summary=f_err)
