@@ -222,6 +222,14 @@ class FullLifecycleSelfHostingTests(unittest.TestCase):
         }), encoding="utf-8")
 
         ctx_wt = state_mod.build_context(plugin_root=sym_plug, cwd=wt)
+        captured_cmds: list[list[str]] = []
+        fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout=json.dumps({"type": "result", "subtype": "success", "num_turns": 1, "usage": {}, "result": 'VERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"ok","findings":[]}'}), stderr="")
+        pack_tmp = rev_mod.build_review_context_pack(ctx_wt, kind="pre-pr", round_num=1, max_rounds=2, mode="full")
+        with mock.patch("subprocess.run", side_effect=lambda c, **kw: (captured_cmds.append(list(c)), fake_proc)[1]):
+            rev_mod._invoke_claude_cli(ctx_wt, "pre-pr", "full", 1, 2, "claude-opus-5-5", pack_tmp, "/usr/local/bin/claude")
+        add_dirs = [captured_cmds[0][i + 1] for i, tok in enumerate(captured_cmds[0][:-1]) if tok == "--add-dir"]
+        self.assertEqual(add_dirs, [str(ctx_wt.branch_state_dir)])
+        self.assertNotIn(str(main_ws), add_dirs)
         ppr1 = ops_mod.cmd_pre_pr_run(type("P", (), {"plan": "PLAN.md", "target": [], "resume": False, "json": False})(), ctx_wt)
         self.assertEqual(ppr1.exit_code, EXIT_AGENT_STEP_REQUIRED, msg=f"{ppr1.summary} {ppr1.details}")
         a_step = state_mod.read_json_file(ctx_wt.branch_state_dir / "agent-step.json")
