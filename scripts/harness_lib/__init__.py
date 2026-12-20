@@ -20,25 +20,16 @@ VERIFY_STATUS_BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
 
 PROTECTED_BRANCHES: tuple[str, ...] = ("main", "master", "trunk")
 TRACK_CLASSES: tuple[str, ...] = (
-    "quick_fix",
-    "bug_investigation",
-    "small_change",
-    "full_project",
-    "pr_review",
-    "entropy_sweep",
+    "quick_fix", "bug_investigation", "small_change", "full_project", "pr_review", "entropy_sweep"
 )
 REVIEW_KINDS: tuple[str, ...] = ("spec-plan", "pre-pr", "tdd")
 REVIEW_PROVIDERS: tuple[str, ...] = ("agy_opus", "claude_cli", "openrouter")
 PR_AUDIT_DIMENSIONS: tuple[str, ...] = ("d1", "d2", "d3", "d4", "d5", "d6", "d7")
 
 TOOL_NAMES: dict[str, str] = {
-    "write": "write_file",
-    "edit": "edit_file",
-    "read": "read_file",
-    "command": "run_command",
-    "subagent": "invoke_subagent",
-    "workflow": "run_workflow",
-    "mcp": "call_mcp_tool",
+    "write": "write_file", "edit": "edit_file", "read": "read_file",
+    "command": "run_command", "subagent": "invoke_subagent",
+    "workflow": "run_workflow", "mcp": "call_mcp_tool",
 }
 
 PLATFORM_IDS: tuple[str, ...] = ("dotnet", "android", "angular", "ios")
@@ -55,32 +46,21 @@ JIT_START_FMT = "<!-- JIT_START:{platform_id} -->"
 JIT_END_FMT = "<!-- JIT_END:{platform_id} -->"
 
 COMMANDS: dict[str, tuple[str, str]] = {
-    "hook": ("harness_lib.hooks", "cmd_hook"),
-    "validate-plan": ("harness_lib.plan_guard", "cmd_validate_plan"),
-    "init-worktrees": ("harness_lib.plan_guard", "cmd_init_worktrees"),
-    "track": ("harness_lib.stamps", "cmd_track"),
-    "quick-fix": ("harness_lib.stamps", "cmd_quick_fix"),
-    "context7": ("harness_lib.stamps", "cmd_context7"),
-    "ui": ("harness_lib.stamps", "cmd_ui"),
-    "security-scope": ("harness_lib.stamps", "cmd_security_scope"),
-    "security": ("harness_lib.stamps", "cmd_security"),
-    "verify-pr-stamps": ("harness_lib.stamps", "cmd_verify_pr_stamps"),
-    "clear-pr-audit": ("harness_lib.stamps", "cmd_clear_pr_audit"),
-    "review": ("harness_lib.review", "cmd_review"),
-    "pr-review": ("harness_lib.review", "cmd_pr_review"),
-    "pre-pr-run": ("harness_lib.ops", "cmd_pre_pr_run"),
-    "quiet": ("harness_lib.ops", "cmd_quiet"),
-    "mobile-logs": ("harness_lib.ops", "cmd_mobile_logs"),
-    "retro": ("harness_lib.ops", "cmd_retro"),
-    "lessons-suggest": ("harness_lib.ops", "cmd_lessons_suggest"),
-    "mutation": ("harness_lib.mutation", "cmd_mutation"),
-    "doctor": ("harness_lib.doctor", "cmd_doctor"),
+    "hook": ("harness_lib.hooks", "cmd_hook"), "validate-plan": ("harness_lib.plan_guard", "cmd_validate_plan"),
+    "init-worktrees": ("harness_lib.plan_guard", "cmd_init_worktrees"), "track": ("harness_lib.stamps", "cmd_track"),
+    "quick-fix": ("harness_lib.stamps", "cmd_quick_fix"), "context7": ("harness_lib.stamps", "cmd_context7"),
+    "ui": ("harness_lib.stamps", "cmd_ui"), "security-scope": ("harness_lib.stamps", "cmd_security_scope"),
+    "security": ("harness_lib.stamps", "cmd_security"), "verify-pr-stamps": ("harness_lib.stamps", "cmd_verify_pr_stamps"),
+    "clear-pr-audit": ("harness_lib.stamps", "cmd_clear_pr_audit"), "review": ("harness_lib.review", "cmd_review"),
+    "pr-review": ("harness_lib.review", "cmd_pr_review"), "pre-pr-run": ("harness_lib.ops", "cmd_pre_pr_run"),
+    "quiet": ("harness_lib.ops", "cmd_quiet"), "mobile-logs": ("harness_lib.ops", "cmd_mobile_logs"),
+    "retro": ("harness_lib.ops", "cmd_retro"), "lessons-suggest": ("harness_lib.ops", "cmd_lessons_suggest"),
+    "mutation": ("harness_lib.mutation", "cmd_mutation"), "doctor": ("harness_lib.doctor", "cmd_doctor"),
     "evolve": ("harness_lib.evolve", "cmd_evolve"),
 }
 
 VERDICT_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
+    "type": "object", "additionalProperties": False,
     "required": ["verdict", "criticalCount", "importantCount", "summary", "findings"],
     "properties": {
         "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
@@ -90,8 +70,7 @@ VERDICT_SCHEMA: dict[str, Any] = {
         "findings": {
             "type": "array",
             "items": {
-                "type": "object",
-                "additionalProperties": False,
+                "type": "object", "additionalProperties": False,
                 "required": ["id", "severity", "file", "line", "message"],
                 "properties": {
                     "id": {"type": "string"},
@@ -137,11 +116,16 @@ STAMP_SCHEMAS: dict[str, tuple[str, ...]] = {
     "workflow-executed": ("kind", "nonce", "stepIdx", "scriptSha256", "verdict", "resultSha256", "verifiedAt"),
 }
 
+def normalize_rel_path(raw_path: str) -> str:
+    """Normalize a workspace-relative path without stripping leading dotfile dots."""
+    norm = (raw_path or "").replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
 
 @dataclass
 class HarnessContext:
     """Resolved execution context shared across all CLI commands and lifecycle hooks."""
-
     plugin_root: Path
     workspace: Path
     main_project_root: Path
@@ -155,34 +139,21 @@ class HarnessContext:
     cli_path: Path
 
     @property
-    def is_valid_scope(self) -> bool:
-        return self.scope_mode in ("target_project", "self_host_root", "self_host_worktree")
-
+    def is_valid_scope(self) -> bool: return self.scope_mode in ("target_project", "self_host_root", "self_host_worktree")
     @property
-    def harness_dir(self) -> Path:
-        return self.main_project_root / ".harness"
-
+    def harness_dir(self) -> Path: return self.main_project_root / ".harness"
     @property
-    def state_root(self) -> Path:
-        return self.harness_dir / "state"
-
+    def state_root(self) -> Path: return self.harness_dir / "state"
     @property
-    def branch_state_dir(self) -> Path:
-        return self.state_root / self.branch_slug
-
+    def branch_state_dir(self) -> Path: return self.state_root / self.branch_slug
     @property
-    def logs_dir(self) -> Path:
-        return self.harness_dir / "logs"
-
+    def logs_dir(self) -> Path: return self.harness_dir / "logs"
     @property
-    def cache_dir(self) -> Path:
-        return self.harness_dir / "cache"
-
+    def cache_dir(self) -> Path: return self.harness_dir / "cache"
 
 @dataclass
 class GateResult:
     """Standardized return envelope for every harness CLI subcommand."""
-
     ok: bool
     gate: str
     summary: str
@@ -199,89 +170,60 @@ class GateResult:
         if not self.status:
             self.status = "OK" if self.ok else "FAIL"
 
-
 def detect_platform_for_path(rel_path: str) -> Optional[str]:
     """Map a workspace-relative path to one of PLATFORM_IDS when applicable."""
-    norm = rel_path.replace("\\", "/").lstrip("./")
-    lower = norm.lower()
+    lower = normalize_rel_path(rel_path).lower()
     if lower.endswith("androidmanifest.xml") or re.search(r"(?:^|/)res/layout/[^/]+\.xml$", lower):
         return "android"
     if lower.endswith(".xcodeproj") or "/.xcodeproj/" in lower:
         return "ios"
-    for platform_id in ("angular", "dotnet", "android", "ios"):
-        for ext in PLATFORM_EXTENSIONS[platform_id]:
-            if lower.endswith(ext):
-                return platform_id
-    return None
-
+    return next((pid for pid in ("angular", "dotnet", "android", "ios") if any(lower.endswith(ext) for ext in PLATFORM_EXTENSIONS[pid])), None)
 
 def extract_jit_block(markdown_text: str, platform_id: str) -> str:
     """Extract the concise JIT contract slice for platform_id from platform-contracts.md."""
     if platform_id not in PLATFORM_IDS:
         raise ValueError(f"Unknown platform_id: {platform_id}")
-    start_tag = JIT_START_FMT.format(platform_id=platform_id)
-    end_tag = JIT_END_FMT.format(platform_id=platform_id)
-    start_idx = markdown_text.find(start_tag)
-    if start_idx < 0:
-        return ""
-    end_idx = markdown_text.find(end_tag, start_idx + len(start_tag))
-    if end_idx < 0:
-        return ""
-    return markdown_text[start_idx + len(start_tag) : end_idx].strip()
-
+    s_tag, e_tag = JIT_START_FMT.format(platform_id=platform_id), JIT_END_FMT.format(platform_id=platform_id)
+    s_idx = markdown_text.find(s_tag)
+    e_idx = markdown_text.find(e_tag, s_idx + len(s_tag)) if s_idx >= 0 else -1
+    return "" if (s_idx < 0 or e_idx < 0) else markdown_text[s_idx + len(s_tag) : e_idx].strip()
 
 def validate_metric_payload(kind: str, payload: dict[str, Any]) -> tuple[bool, str]:
     """Verify required keys for a telemetry record before appending to metrics.jsonl."""
-    required = METRIC_SCHEMAS.get(kind)
-    if required is None:
+    req = METRIC_SCHEMAS.get(kind)
+    if req is None:
         return False, f"Unknown metric kind '{kind}'"
-    missing = [k for k in required if k not in payload]
-    if missing:
-        return False, f"Metric '{kind}' missing keys: {', '.join(missing)}"
-    return True, ""
-
+    miss = [k for k in req if k not in payload]
+    return (False, f"Metric '{kind}' missing keys: {', '.join(miss)}") if miss else (True, "")
 
 def validate_stamp_payload(stamp_name: str, payload: dict[str, Any]) -> tuple[bool, str]:
     """Verify required keys for one of the 14 frozen stamp schemas."""
-    key = "review-rounds" if stamp_name.startswith("review-rounds-") else stamp_name
-    required = STAMP_SCHEMAS.get(key)
-    if required is None:
+    req = STAMP_SCHEMAS.get("review-rounds" if stamp_name.startswith("review-rounds-") else stamp_name)
+    if req is None:
         return False, f"Unknown stamp schema '{stamp_name}'"
-    missing = [k for k in required if k not in payload]
-    if missing:
-        return False, f"Stamp '{stamp_name}' missing keys: {', '.join(missing)}"
-    return True, ""
-
+    miss = [k for k in req if k not in payload]
+    return (False, f"Stamp '{stamp_name}' missing keys: {', '.join(miss)}") if miss else (True, "")
 
 def format_gate_result(result: GateResult, as_json: bool = False) -> str:
     """Render compact single-line output (with bounded FAIL details) or structured JSON."""
     if result.raw_stdout is not None:
         return result.raw_stdout
     if as_json:
-        envelope: dict[str, Any] = {
-            "ok": result.ok,
-            "gate": result.gate,
-            "status": result.status,
-            "summary": result.summary,
-            "exitCode": result.exit_code,
+        env: dict[str, Any] = {
+            "ok": result.ok, "gate": result.gate, "status": result.status,
+            "summary": result.summary, "exitCode": result.exit_code,
         }
         if result.next_cmd:
-            envelope["next"] = result.next_cmd
+            env["next"] = result.next_cmd
         if result.details:
-            envelope["details"] = result.details[:60]
+            env["details"] = result.details[:60]
         if result.data:
-            envelope["data"] = result.data
-        return json.dumps(envelope, ensure_ascii=False)
-
-    prefix = "OK" if result.ok else "FAIL"
-    head = f"{prefix} {result.gate} {result.summary}".rstrip()
+            env["data"] = result.data
+        return json.dumps(env, ensure_ascii=False)
+    head = f"{'OK' if result.ok else 'FAIL'} {result.gate} {result.summary}".rstrip()
     if result.next_cmd:
         head = f"{head} next={result.next_cmd}"
-    if not result.ok and result.details:
-        bounded = "\n".join(result.details[:60])
-        return f"{head}\n{bounded}"
-    return head
-
+    return f"{head}\n" + "\n".join(result.details[:60]) if (not result.ok and result.details) else head
 
 def dispatch_command(cmd_name: str, args: Any, ctx: HarnessContext) -> GateResult:
     """Lazily import and invoke a registered command handler from COMMANDS."""
@@ -300,19 +242,9 @@ def dispatch_command(cmd_name: str, args: Any, ctx: HarnessContext) -> GateResul
         return GateResult(ok=False, gate=cmd_name, summary="module-not-loaded", exit_code=EXIT_FAIL)
     return handler(args, ctx)
 
-
 def close_lifecycle(ctx: HarnessContext, branch: str, mode: str = "local") -> GateResult:
     """Shared protocol entrypoint to close a merged branch lifecycle via evolve."""
     if mode not in ("local", "remote"):
         return GateResult(ok=False, gate="evolve", summary=f"invalid-lifecycle-mode:{mode}")
-
-    class _CloseArgs:
-        check = False
-        propose = False
-        apply = None
-        rollback = None
-        close_branch = branch
-        lifecycle_mode = mode
-        json = False
-
-    return dispatch_command("evolve", _CloseArgs(), ctx)
+    ns = type("_CloseArgs", (), {"check": False, "propose": False, "apply": None, "rollback": None, "close_branch": branch, "lifecycle_mode": mode, "json": False})()
+    return dispatch_command("evolve", ns, ctx)

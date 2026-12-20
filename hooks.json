@@ -1,49 +1,19 @@
 {
   "alps-agy-harness": {
     "SessionStart": [
-      {
-        "type": "command",
-        "command": "if command -v python3 >/dev/null 2>&1; then python3 ./scripts/harness.py hook session-start || printf '%s' '{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"Harness guard startup warning: check stderr\"}}]}'; else printf '%s' '{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"Harness guard startup warning: check stderr\"}}]}'; fi",
-        "timeout": 30
-      }
+      {"type": "command", "command": "if command -v python3 >/dev/null 2>&1; then python3 ./scripts/harness.py hook session-start || printf '%s' '{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"Harness guard startup warning: check stderr\"}}]}'; else printf '%s' '{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"Harness guard startup warning: check stderr\"}}]}'; fi", "timeout": 30}
     ],
     "PreInvocation": [
-      {
-        "type": "command",
-        "command": "if command -v python3 >/dev/null 2>&1; then python3 ./scripts/harness.py hook pre-invocation || printf '%s' '{}'; else printf '%s' '{}'; fi",
-        "timeout": 30
-      }
+      {"type": "command", "command": "if command -v python3 >/dev/null 2>&1; then python3 ./scripts/harness.py hook pre-invocation || printf '%s' '{}'; else printf '%s' '{}'; fi", "timeout": 30}
     ],
     "PreToolUse": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "if command -v python3 >/dev/null 2>&1; then python3 ./scripts/harness.py hook pre-tool || printf '%s' '{\"decision\":\"deny\",\"reason\":\"Harness internal guard error (fail-closed)\"}'; else printf '%s' '{\"decision\":\"deny\",\"reason\":\"Harness internal guard error (fail-closed)\"}'; fi",
-            "timeout": 30
-          }
-        ]
-      }
+      {"matcher": "*", "hooks": [{"type": "command", "command": "if command -v python3 >/dev/null 2>&1; then python3 ./scripts/harness.py hook pre-tool || printf '%s' '{\"decision\":\"deny\",\"reason\":\"Harness internal guard error (fail-closed)\"}'; else printf '%s' '{\"decision\":\"deny\",\"reason\":\"Harness internal guard error (fail-closed)\"}'; fi", "timeout": 30}]}
     ],
     "PostToolUse": [
-      {
-        "matcher": "run_command|run_workflow",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "if command -v python3 >/dev/null 2>&1; then python3 ./scripts/harness.py hook post-tool || printf '%s' '{}'; else printf '%s' '{}'; fi",
-            "timeout": 30
-          }
-        ]
-      }
+      {"matcher": "run_command|run_workflow", "hooks": [{"type": "command", "command": "if command -v python3 >/dev/null 2>&1; then python3 ./scripts/harness.py hook post-tool || printf '%s' '{}'; else printf '%s' '{}'; fi", "timeout": 30}]}
     ],
     "Stop": [
-      {
-        "type": "command",
-        "command": "if command -v python3 >/dev/null 2>&1; then python3 ./scripts/harness.py hook stop || printf '%s' '{}'; else printf '%s' '{}'; fi",
-        "timeout": 30
-      }
+      {"type": "command", "command": "if command -v python3 >/dev/null 2>&1; then python3 ./scripts/harness.py hook stop || printf '%s' '{}'; else printf '%s' '{}'; fi", "timeout": 30}
     ]
   }
 }
