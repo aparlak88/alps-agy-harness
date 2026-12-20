@@ -663,4 +663,26 @@ class OpsShieldsAndPrePrRunTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"harness_lib.mutation": fake_mut}):
             p2 = ops_mod.cmd_pre_pr_run(type("P", (), {"plan": None, "target": [], "resume": True, "json": False})(), ctx)
         self.assertTrue(p2.ok and (ctx.branch_state_dir / "pr-review-pass.json").is_file() and (ctx.branch_state_dir / "mutation.json").is_file())
+
+    def test_retro_and_lessons_suggest_surface_self_diagnostic_signals(self) -> None:
+        from harness_lib import ops as ops_mod, state as state_mod
+        ws, mount, _ = self._new_ctx("retro-diag")
+        ctx = state_mod.build_context(plugin_root=mount, cwd=ws)
+        state_mod.append_metric(ws, "context_shield", {"label": "big-fail", "rawBytes": 35000, "emittedBytes": 35010, "exitCode": 1})
+        state_mod.append_metric(ws, "provider_attempt", {"kind": "pre-pr", "provider": "agy_opus", "model": "m", "status": "unavailable", "durationMs": 4.0})
+        state_mod.append_metric(ws, "provider_attempt", {"kind": "pre-pr", "provider": "openrouter", "model": "m", "status": "insufficient_evidence", "durationMs": 9.0})
+        state_mod.append_metric(ws, "lifecycle_closed", {"branch": "feat-ui", "mode": "local", "escapeCount": 0, "nanoFileCount": 0, "netLocDelta": 400})
+        state_mod.append_metric(ws, "mutation_efficiency", {"mode": "skipped", "totalUnits": 0, "executedUnits": 0, "score": 100.0, "verdict": "skipped", "branch": "feat-ui"})
+
+        retro_res = ops_mod.cmd_retro(type("R", (), {"last": 10, "out": "", "json": False})(), ctx)
+        self.assertTrue(retro_res.ok)
+        rep = retro_res.data["report"]
+        self.assertIn("[context_shield] big-fail: emitted 35010B (raw 35000B)", rep)
+        self.assertIn("[provider] agy_opus,openrouter: 2 unavailable/insufficient_evidence attempt(s)", rep)
+        self.assertIn("[mutation_blind_spot] 1 run(s) reported needs_llm/skipped on production diff", rep)
+
+        sugg = "\n".join(ops_mod.cmd_lessons_suggest(type("L", (), {"json": False})(), ctx).data["suggestions"])
+        self.assertIn("[context_shield]", sugg)
+        self.assertIn("[provider]", sugg)
+        self.assertIn("[mutation_blind_spot]", sugg)
 if __name__ == "__main__": unittest.main()

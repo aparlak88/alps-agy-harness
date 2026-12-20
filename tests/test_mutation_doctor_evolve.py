@@ -635,6 +635,32 @@ class EvolveTests(_Faz3TestCase):
         self.assertEqual((final_cfg["routingProfile"], final_cfg["review"]["prAuditorMode"]), ("quality", "full"))
         self.assertEqual(sorted(final_cfg["review"]["prAuditorFullDimensions"]), [1, 2, 3, 4])
 
+    def test_evolve_check_diagnostic_signals_leak_provider_and_mutation_blind_spot(self) -> None:
+        from harness_lib import state as state_mod
+        from harness_lib.evolve import cmd_evolve
+
+        ws = self._repo("diag-signals")
+        (ws / ".harness" / "state").mkdir(parents=True, exist_ok=True)
+        # Clean baseline stays untriggered
+        state_mod.append_metric(ws, "context_shield", {"label": "test", "rawBytes": 8000, "emittedBytes": 120, "exitCode": 0})
+        state_mod.append_metric(ws, "provider_attempt", {"kind": "pre-pr", "provider": "agy_opus", "model": "m", "status": "unavailable", "durationMs": 5.0})
+        state_mod.append_metric(ws, "mutation_efficiency", {"mode": "full", "totalUnits": 1, "executedUnits": 0, "score": 0.0, "verdict": "needs_llm", "branch": "feat-small"})
+        base_chk = cmd_evolve(self._evo_args(check=True), self._ctx(ws)).data
+        self.assertFalse(base_chk["triggered"], msg=base_chk)
+
+        # Trigger all 3 self-diagnostic signals
+        state_mod.append_metric(ws, "context_shield", {"label": "quiet-fail", "rawBytes": 33000, "emittedBytes": 33050, "exitCode": 1})
+        state_mod.append_metric(ws, "provider_attempt", {"kind": "pre-pr", "provider": "openrouter", "model": "m", "status": "insufficient_evidence", "durationMs": 12.0})
+        state_mod.append_metric(ws, "lifecycle_closed", {"branch": "feat-html", "mode": "local", "escapeCount": 0, "nanoFileCount": 0, "netLocDelta": 841, "hookLatencyMs": {"p95": 10.0}, "tokenLedger": {"toolCalls": 4, "denyRetryTurns": 0, "tokensPerNetLoc": 5.0}})
+        state_mod.append_metric(ws, "mutation_efficiency", {"mode": "skipped", "totalUnits": 0, "executedUnits": 0, "score": 100.0, "verdict": "skipped", "branch": "feat-html"})
+
+        chk = cmd_evolve(self._evo_args(check=True), self._ctx(ws)).data
+        self.assertTrue(chk["triggered"])
+        joined = " ".join(chk["reasons"])
+        self.assertIn("contextShieldLeak=33050B", joined)
+        self.assertIn("providerDegraded=2", joined)
+        self.assertIn("mutationBlindSpot=2", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

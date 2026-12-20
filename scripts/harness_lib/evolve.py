@@ -265,6 +265,36 @@ def _evaluate_triggers(ctx: HarnessContext) -> dict[str, Any]:
                 reasons.append("tokensPerNetLoc>1.5x_p95")
     if len(recent_closed) >= win_merges:
         reasons.append(f"windowMerges={len(recent_closed)}>={win_merges}")
+    recent_metrics = [m for m in metrics if str(m.get("ts") or "") >= last_ts] if last_ts else metrics
+    leaks = [
+        int(m.get("emittedBytes", 0) or 0)
+        for m in recent_metrics
+        if m.get("kind") == "context_shield"
+        and (
+            int(m.get("emittedBytes", 0) or 0) > 12_288
+            or (int(m.get("rawBytes", 0) or 0) >= 4_096 and int(m.get("emittedBytes", 0) or 0) >= int(m.get("rawBytes", 0) or 0))
+        )
+    ]
+    if leaks:
+        reasons.append(f"contextShieldLeak={max(leaks)}B")
+    bad_prov_count = sum(
+        1 for m in recent_metrics
+        if m.get("kind") == "provider_attempt" and m.get("status") in ("unavailable", "insufficient_evidence")
+    )
+    if bad_prov_count >= 2:
+        reasons.append(f"providerDegraded={bad_prov_count}")
+    big_branches = {str(m.get("branch") or "") for m in recent_closed if int(m.get("netLocDelta", 0) or 0) > 50 and m.get("branch")}
+    needs_llm_cnt = 0
+    skipped_big_cnt = 0
+    for m in recent_metrics:
+        if m.get("kind") == "mutation_efficiency":
+            v = str(m.get("verdict") or "")
+            if v == "needs_llm":
+                needs_llm_cnt += 1
+            elif v == "skipped" and str(m.get("branch") or "") in big_branches:
+                skipped_big_cnt += 1
+    if needs_llm_cnt >= 2 or skipped_big_cnt >= 1:
+        reasons.append(f"mutationBlindSpot={needs_llm_cnt + skipped_big_cnt}")
     rec_rb = None
     for app in reversed(active_applies):
         if app.get("category") == "economy":

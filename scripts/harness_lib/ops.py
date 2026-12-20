@@ -205,6 +205,10 @@ def _percentile(vals: Sequence[float], pct: float) -> float:
     return round(s[min(len(s) - 1, max(0, int(round((pct / 100.0) * (len(s) - 1)))))], 2)
 def _collect_lesson_candidates(records: Sequence[dict[str, Any]]) -> list[str]:
     escapes, rule_counts, survivors, catch_branches = [], {}, {}, {}
+    shield_leaks, bad_provs, big_branches, mut_needs_llm, mut_skipped_big = [], {}, set(), 0, 0
+    for rec in records:
+        if str(rec.get("kind") or "") == "lifecycle_closed" and _num_int(rec.get("netLocDelta")) > 50 and rec.get("branch"):
+            big_branches.add(str(rec["branch"]))
     for rec in records:
         kind = str(rec.get("kind") or rec.get("gate") or "")
         if kind == "escapeCount":
@@ -223,7 +227,25 @@ def _collect_lesson_candidates(records: Sequence[dict[str, Any]]) -> list[str]:
                 if isinstance(s, dict) and s.get("file"):
                     key = (_sanitize_md(s.get("mutator") or "unknown"), _sanitize_md(s["file"]))
                     survivors[key] = survivors.get(key, 0) + 1
+            verdict = str(rec.get("verdict") or "")
+            if verdict == "needs_llm":
+                mut_needs_llm += 1
+            elif verdict == "skipped" and str(rec.get("branch") or "") in big_branches:
+                mut_skipped_big += 1
+        elif kind == "context_shield":
+            emitted_b, raw_b = _num_int(rec.get("emittedBytes")), _num_int(rec.get("rawBytes"))
+            if emitted_b > 12_288 or (raw_b >= 4_096 and emitted_b >= raw_b):
+                shield_leaks.append(f"- [context_shield] {_sanitize_md(rec.get('label') or 'cmd')}: emitted {emitted_b}B (raw {raw_b}B) — inspect quiet/mobile-logs truncation ceiling.")
+        elif kind == "provider_attempt" and rec.get("status") in ("unavailable", "insufficient_evidence"):
+            pname = _sanitize_md(rec.get("provider") or "unknown")
+            bad_provs[pname] = bad_provs.get(pname, 0) + 1
     out = list(escapes)
+    out.extend(shield_leaks)
+    total_bad_prov = sum(bad_provs.values())
+    if total_bad_prov >= 2:
+        out.append(f"- [provider] {','.join(sorted(bad_provs))}: {total_bad_prov} unavailable/insufficient_evidence attempt(s) — verify doctor readiness and provider keys.")
+    if mut_needs_llm >= 2 or mut_skipped_big >= 1:
+        out.append(f"- [mutation_blind_spot] {mut_needs_llm + mut_skipped_big} run(s) reported needs_llm/skipped on production diff — configure .harness/mutation.json or profile coverage.")
     out.extend(f"- [mutation] {fp}: `{m}` mutant survived x{n} — pin exact boundary/branch values in unit tests." for (m, fp), n in sorted(survivors.items(), key=lambda kv: (-kv[1], kv[0])) if n >= 2)
     out.extend(f"- [rule_hit] {r} triggered x{n} — codify as a deterministic CI architectural fitness test." for r, n in sorted(rule_counts.items(), key=lambda kv: (-kv[1], kv[0])) if n >= 2)
     out.extend(f"- [pre-pr] {b}: {n} blocking Pre-PR rounds — add recurring failure pattern to TDD checklist." for b, n in sorted(catch_branches.items(), key=lambda kv: (-kv[1], kv[0])) if n >= 2)
