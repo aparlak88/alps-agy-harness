@@ -891,14 +891,12 @@ def _unquote_cfg_val(raw_v: str) -> str:
             else: buf.append(raw_v[i]); i += 1
         return "".join(buf)
     return raw_v[1:-1] if (raw_v.startswith("'") and raw_v.endswith("'") and len(raw_v) >= 2) else raw_v.split()[0]
-
 def _read_checked_cfg(path: Path, prior_written: set[Path], label: str) -> str:
     try: st = os.stat(path)
     except OSError as exc: raise ShellSecurityError(f"Blocked uninspectable '{label}'") from exc
     if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_CONFIG_FILE_BYTES or path.resolve() in prior_written or Path(os.path.normpath(str(path))) in prior_written:
         raise ShellSecurityError(f"Blocked uninspectable '{label}'")
     return path.read_text(encoding="utf-8", errors="replace")
-
 def _parse_curl_cfg(cfg_path: Path, curl_cwd: Path, prior_written: set[Path], depth: int = 0) -> list[tuple[str, bool]]:
     if depth > 4: raise ShellSecurityError("Blocked uninspectable 'curl --config' exceeding max nesting")
     tokens: list[tuple[str, bool]] = []
@@ -915,9 +913,7 @@ def _parse_curl_cfg(cfg_path: Path, curl_cwd: Path, prior_written: set[Path], de
                     while i < n and s[i] != '"': i += 2 if s[i] == "\\" else 1
                     i += 1
                 elif s[i] == "'":
-                    eq = s.find("'", i + 1)
-                    tokens.append((s[i + 1 :] if eq < 0 else s[i + 1 : eq], True))
-                    i = n if eq < 0 else eq + 1
+                    eq = s.find("'", i + 1); tokens.append((s[i + 1 :] if eq < 0 else s[i + 1 : eq], True)); i = n if eq < 0 else eq + 1
                 else:
                     j = i
                     while j < n and s[j] not in (" ", "\t"): j += 1
@@ -930,21 +926,17 @@ def _parse_curl_cfg(cfg_path: Path, curl_cwd: Path, prior_written: set[Path], de
             if opt_n in ("config", "k"): tokens.extend(_parse_curl_cfg(Path(val) if os.path.isabs(val) else (curl_cwd / val), curl_cwd, prior_written, depth + 1))
             else: tokens.extend(((f"--{opt_n}", True), (val, True)))
     return tokens
-
 def _validate_curl(argv: list[str], curl_cwd: Path, prior_written: set[Path], in_pipeline: bool) -> None:
     stream: list[tuple[str, bool]] = [(a, False) for a in argv[1:]]
     idx, stop, glob_on, get_f, exp_m, has_d, has_u = 0, False, True, False, None, False, False
-    vars_map: dict[str, str] = {}
-    urls: list[tuple[str, bool]] = []
+    vars_map, urls = {}, []
     def _check_op() -> None:
         eff = "PUT" if has_u else (exp_m or ("GET" if get_f else ("POST" if has_d else "GET")))
         for u, fcfg in urls:
             if _url_targets_github_mutation(u, globbing_on=glob_on):
                 if fcfg: raise ShellSecurityError("Blocked 'curl' config file targeting GitHub API")
                 if eff not in ("GET", "HEAD"): raise ShellSecurityError("Blocked 'curl' write request to GitHub API")
-    def _exp_v(s: str) -> str:
-        return re.sub(r"\{\{([A-Za-z0-9_]+)\}\}", lambda m: vars_map.get(m.group(1), m.group(0)), s)
-
+    def _exp_v(s: str) -> str: return re.sub(r"\{\{([A-Za-z0-9_]+)\}\}", lambda m: vars_map.get(m.group(1), m.group(0)), s)
     while idx < len(stream):
         tok, fcfg = stream[idx]; idx += 1
         if not stop and tok in ("--next", "-:"): _check_op(); get_f, exp_m, has_d, has_u, urls = False, None, False, False, []
@@ -989,7 +981,6 @@ def _validate_curl(argv: list[str], curl_cwd: Path, prior_written: set[Path], in
                     break
                 else: break
     _check_op()
-
 def _validate_wget(argv: list[str], wget_cwd: Path, prior_written: set[Path]) -> None:
     args, is_write, urls, input_files, stop, idx = argv[1:], False, [], [], False, 0
     def _apply_kv(key: str, val: str) -> None:
@@ -998,7 +989,6 @@ def _validate_wget(argv: list[str], wget_cwd: Path, prior_written: set[Path]) ->
         v = _unquote_cfg_val(val.strip()) if val.strip()[:1] in ('"', "'") else val.strip()
         if nk in ("postdata", "postfile", "bodydata", "bodyfile") or (nk in ("method", "request") and v.upper() not in ("GET", "HEAD", "")): is_write = True
         elif nk in ("input", "inputfile") and v: input_files.append(v)
-
     while idx < len(args):
         a = args[idx]; idx += 1
         if not stop and a == "--": stop = True
@@ -1025,7 +1015,6 @@ def _validate_wget(argv: list[str], wget_cwd: Path, prior_written: set[Path]) ->
                     if cw == "i": input_files.append(av)
                     elif cw == "e" and "=" in av: _apply_kv(*av.split("=", 1))
                     break
-
     for inf in input_files:
         for ru in _read_checked_cfg(Path(inf) if os.path.isabs(inf) else (wget_cwd / inf), prior_written, "wget --input-file").splitlines():
             if is_write and ru.strip() and not ru.strip().startswith("#") and _url_targets_github_mutation(ru.strip(), globbing_on=False):
@@ -1145,12 +1134,10 @@ def _validate_git_config_subcommand(sub_args: list[str]) -> None:
             elif not a.startswith("-"): pos.append(a)
             idx += 1; continue
         pos.append(a); idx += 1
-
     if pos and pos[0] in ("get", "list"): return
     if pos and pos[0] == "rename-section": is_rename, pos = True, pos[1:]
     if is_rename:
-        if any(s.strip().lower().split(".", 1)[0] in GIT_SENSITIVE_SECTIONS for s in pos[:2]):
-            raise ShellSecurityError("Blocked 'git config rename-section' on protected section")
+        if any(s.strip().lower().split(".", 1)[0] in GIT_SENSITIVE_SECTIONS for s in pos[:2]): raise ShellSecurityError("Blocked 'git config rename-section' on protected section")
         return
     if pos and pos[0] in ("set", "unset"):
         rem, clean_p, ri = pos[1:], [], 0
@@ -1158,12 +1145,10 @@ def _validate_git_config_subcommand(sub_args: list[str]) -> None:
             if rem[ri] in arg_opts and ri + 1 < len(rem): ri += 2
             elif rem[ri].startswith("-"): ri += 1
             else: clean_p.append(rem[ri]); ri += 1
-        if clean_p and _is_dangerous_git_config_key(clean_p[0]):
-            raise ShellSecurityError(f"Blocked 'git config' {pos[0]} on '{clean_p[0]}'")
+        if clean_p and _is_dangerous_git_config_key(clean_p[0]): raise ShellSecurityError(f"Blocked 'git config' {pos[0]} on '{clean_p[0]}'")
         return
     if not (is_read and not is_write) and ((is_write and pos) or len(pos) >= 2) and _is_dangerous_git_config_key(pos[0]):
         raise ShellSecurityError(f"Blocked 'git config' mutation on '{pos[0]}'")
-
 def extract_install_packages(argv: list[str], default_cwd: Optional[Path] = None) -> tuple[list[str], Path]:
     """Extract newly installed package names and target project directory for Context7 verification."""
     base_dir = Path(default_cwd) if default_cwd is not None else Path.cwd()
@@ -1174,15 +1159,11 @@ def extract_install_packages(argv: list[str], default_cwd: Optional[Path] = None
         if not s or s.startswith(("-", ".", "/", "file:", "link:", "workspace:")) or (s.startswith("@") and "/" not in s): return ""
         at = s.find("@", s.find("/") + 1) if s.startswith("@") else s.find("@")
         return s[:at] if at > 0 else s
-
     py_skip = ("-r", "--requirement", "-c", "--constraint", "-i", "--index-url", "--extra-index-url")
     specs: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
         "npm": (("-C",), ("--prefix", "--dir", "--cwd"), (), ("install", "i", "add", "in", "ins", "inst", "insta", "instal")),
-        "pnpm": (("-C",), ("--prefix", "--dir", "--cwd"), (), ("add", "install", "i")),
-        "yarn": (("-C",), ("--prefix", "--dir", "--cwd"), (), ("add", "install", "i")),
-        "uv": ((), ("--directory", "--project"), py_skip, ("add",)),
-        "pip": ((), ("--directory", "--project"), py_skip, ("install",)),
-        "pip3": ((), ("--directory", "--project"), py_skip, ("install",)),
+        "pnpm": (("-C",), ("--prefix", "--dir", "--cwd"), (), ("add", "install", "i")), "yarn": (("-C",), ("--prefix", "--dir", "--cwd"), (), ("add", "install", "i")),
+        "uv": ((), ("--directory", "--project"), py_skip, ("add",)), "pip": ((), ("--directory", "--project"), py_skip, ("install",)), "pip3": ((), ("--directory", "--project"), py_skip, ("install",)),
         "cargo": ((), ("--manifest-path",), ("-F", "--features", "--rename", "--git", "--branch", "--tag", "--rev", "--path"), ("add",)),
     }
     if cmd in specs:
@@ -1190,9 +1171,7 @@ def extract_install_packages(argv: list[str], default_cwd: Optional[Path] = None
         sub_seen, active, pkgs, idx = False, False, [], 0
         while idx < len(args):
             md = _match_opt(args, idx, d_s, d_l)
-            if md:
-                dp = Path(md[1]) if os.path.isabs(md[1]) else (base_dir / md[1])
-                target_dir, idx = (dp.parent if (cmd == "cargo" and dp.name.endswith(".toml")) else dp), md[2]; continue
+            if md: dp = Path(md[1]) if os.path.isabs(md[1]) else (base_dir / md[1]); target_dir, idx = (dp.parent if (cmd == "cargo" and dp.name.endswith(".toml")) else dp), md[2]; continue
             ms = _match_opt(args, idx, tuple(x for x in skip_o if len(x) == 2), tuple(x for x in skip_o if x.startswith("--")))
             if ms: idx = ms[2]; continue
             a = args[idx]; idx += 1
@@ -1205,22 +1184,18 @@ def extract_install_packages(argv: list[str], default_cwd: Optional[Path] = None
                 c = _clean_js(a) if cmd in ("npm", "pnpm", "yarn") else (a.split("@", 1)[0].strip() if cmd == "cargo" else ("" if a.startswith((".", "/")) else re.split(r"[<>=!~\[\s@]", a, maxsplit=1)[0].strip()))
                 if c: pkgs.append(c)
         return pkgs, target_dir
-
     if cmd == "dotnet":
         pos_dn, idx = [], 0
         while idx < len(args):
             mp = _match_opt(args, idx, ("-v", "-s", "-f"), ("--version", "--source", "--framework", "--package-directory", "--project"))
             if mp:
-                if mp[0] == "--project":
-                    pp = Path(mp[1]) if os.path.isabs(mp[1]) else (base_dir / mp[1])
-                    target_dir = pp.parent if pp.suffix else pp
+                if mp[0] == "--project": pp = Path(mp[1]) if os.path.isabs(mp[1]) else (base_dir / mp[1]); target_dir = pp.parent if pp.suffix else pp
                 idx = mp[2]; continue
             if not args[idx].startswith("-"): pos_dn.append(args[idx])
             idx += 1
         if len(pos_dn) >= 3 and ((pos_dn[0] == "add" and pos_dn[1] == "package") or (pos_dn[0] == "package" and pos_dn[1] == "add")): return [pos_dn[2]], target_dir
         if len(pos_dn) >= 4 and pos_dn[0] == "add" and pos_dn[2] == "package": return [pos_dn[3]], target_dir
     return [], target_dir
-
 def _apply_cd(args: list[str], arg_dyn: list[bool], cur_cwd: Path, prev_cwd: Path, wrapped: bool) -> tuple[Path, Path, bool]:
     physical, ambiguous, stop, pos = False, wrapped, False, []
     for idx, a in enumerate(args):

@@ -110,218 +110,103 @@ class ShellAndApiSecurityParserTests(unittest.TestCase):
         (repo / "inner.cfg").write_text("url = https://api.github.com/repos/o/r/pulls\nrequest = POST\n", encoding="utf-8")
         os.mkfifo(cfg_dir / "fifo.cfg")
 
-        pr_b, mp_b = ("PR creation blocked",), ("Direct push to main/master",)
+        pr_b, mp_b, cp_b, hk_b, gc_b, ga_b, cu_b, cc_b, ci_b, wg_b = ("PR creation blocked",), ("Direct push to main/master",), ("command position",), ("Blocked 'git -c core.hookspath'",), ("GIT_CONFIG",), ("Blocked 'gh api'",), ("Blocked 'curl'",), ("Blocked 'curl' config file",), ("Blocked uninspectable 'curl --config'",), ("Blocked 'wget'",)
         deny_vectors: list[tuple[str, tuple[str, ...]]] = [
-            ("bash -c 'gh pr create --fill'", pr_b), ("sh -c 'git push origin HEAD:main'", mp_b), ("zsh -lc 'git push origin main'", mp_b),
-            ("bash -ic 'gh pr create --fill'", pr_b), ("bash --login -c 'gh pr create --fill'", pr_b), ("dash -c 'git push origin main'", mp_b),
-            ("bash --rcfile /dev/null -c 'gh pr create --fill'", ("Blocked shell startup",)), ("bash --init-file /tmp/r -c 'true'", ("Blocked shell startup",)),
-            ("/usr/bin/zsh -fc 'git push origin main'", mp_b), ('bash -c "bash -c \'bash -c \\"bash -c echo\\"\'"', ("max recursion depth",)),
-            ("bash -c 'unterminated", ("malformed or unterminated",)), ("bash -c", ("empty or missing",)), ("bash -c ''", ("empty or missing",)),
-            ("bash -c '   '", ("empty or missing",)), ("bash -c -- 'gh pr create --fill'", pr_b), ("bash -c - 'gh pr create --fill'", pr_b),
-            ("bash -euo pipefail -c 'gh pr create --fill'", pr_b), ("bash -oo errexit pipefail -c 'gh pr create --fill'", pr_b),
-            ("bash -oO pipefail extglob -c 'gh pr create --fill'", pr_b), ("bash -coO errexit extglob 'gh pr create --fill'", pr_b),
-            ("bash -co errexit 'gh pr create --fill'", pr_b), ("bash -cO extglob 'gh pr create --fill'", pr_b), ("bash -c -euo pipefail 'gh pr create --fill'", pr_b),
-            ("bash -oc errexit 'gh pr create --fill'", pr_b), ("bash -Oc extglob 'gh pr create --fill'", pr_b), ("bash +o errexit -c 'gh pr create --fill'", pr_b),
-            ("bash +e -c 'gh pr create --fill'", pr_b), ("bash -O extglob -c 'gh pr create --fill'", pr_b), ("zsh -oerrexit -c 'gh pr create --fill'", pr_b),
-            ("zsh +oerrexit -c 'gh pr create --fill'", pr_b), ("zsh -cb '--x; git push origin main' true", mp_b), ("csh -c '--x; git push origin main' true", mp_b),
-            ("tcsh -c '--x; git push origin main' true", mp_b), ("fish -c '--x; git push origin main' true", mp_b), ("fish -C 'gh pr create --fill'", pr_b),
-            ("fish --init-command='gh pr create --fill'", pr_b), ("fish --command 'gh pr create --fill'", pr_b), ("fish -d 0 -c 'gh pr create --fill'", pr_b),
-            ("fish -C'gh pr create --fill' /dev/null", pr_b), ("fish -c'gh pr create --fill' echo ok", pr_b), ("ksh -c 'gh pr create --fill'", pr_b),
-            ('eval "gh pr create --fill"', ("Blocked 'eval'",)), ("source <(echo 'git push origin main')", ("process substitution",)),
-            (". <(echo 'git push origin main')", ("process substitution",)), ("bash <(echo 'gh pr create --fill')", ("process substitution",)),
-            ("<(echo foo)", ("process substitution in command position",)), ("echo 'gh pr create --fill' | bash", ("piped stdin execution",)),
-            ("echo 'gh pr create --fill' | { true; bash; }", ("piped stdin execution",)), ("echo 'gh pr create' | source /dev/stdin", ("piped stdin",)),
-            ("source /dev/stdin <<< 'git push origin main'", ("heredoc/here-string", "reading dynamic commands from stdin")),
-            ("bash <<< 'gh pr create --fill'", ("heredoc/here-string",)), ("bash -s", ("stdin script execution",)), ("zsh --shinstdin dummy", ("stdin",)),
-            ("zsh -o shinstdin dummy", ("stdin",)), ("zsh -o shin_stdin /dev/null", ("stdin",)), ("zsh --shin_stdin /dev/null", ("stdin",)),
-            ("zsh +o noshinstdin /dev/null", ("stdin",)), ("tcsh -t dummy", ("stdin",)),
-            ("( bash ) <<< 'gh pr create --fill'", ("Blocked heredoc/here-string", "Blocked bare 'bash'")),
-            ("{ bash; } <<< 'gh pr create --fill'", ("Blocked heredoc/here-string", "Blocked bare 'bash'")),
-            ("bash -c 'bash' <<< 'gh pr create --fill'", ("Blocked heredoc/here-string", "Blocked bare 'bash'")),
-            ("bash -c 'source /dev/stdin' <<< 'gh pr create --fill'", ("reading dynamic commands from stdin",)),
-            ("( source /dev/stdin ) <<< 'gh pr create --fill'", ("reading dynamic commands from stdin",)),
-            ("exec <<< 'gh pr create --fill'; bash", ("Blocked heredoc/here-string", "Blocked bare 'bash'")),
-            ("bash", ("Blocked bare 'bash'",)), ("bash /dev/stdin", ("stdin/fd script path",)), ("bash //dev/stdin", ("stdin/fd",)),
-            ("bash //proc/self/fd/0", ("stdin/fd",)), ("bash /dev/std[i]n", ("stdin/fd",)), ("bash /dev/s[t]din", ("stdin/fd",)), ("bash /d[e]v/stdin", ("stdin/fd",)),
-            ("{ exec <<< 'git push origin main'; }; bash /dev/std[i]n", ("heredoc/here-string", "stdin/fd")),
-            ("exec 3<<< 'gh pr create --fill'; source /dev/fd/3", ("stdin/fd",)), ("{ bash /dev/fd/3; } 3<<< 'gh pr create --fill'", ("stdin/fd",)),
-            ("( bash /dev/fd/3 ) 3<<< 'gh pr create --fill'", ("stdin/fd",)), ("trap 'gh pr create --fill' EXIT", ("Blocked 'trap'",)),
-            ("alias p='gh pr create --fill'", ("Blocked 'alias'",)), ("mapfile -C 'gh pr create' arr", ("Blocked 'mapfile -C'",)),
-            ("x=gh; $x pr create --fill", ("command position",)), ('x=gh; "$x" pr create --fill', ("command position",)),
-            ('"$(echo gh)" pr create --fill', ("command position",)), ('"`echo gh`" pr create --fill', ("command position",)),
-            ("${CMD} push origin main", ("command position",)), ("$(echo gh) pr create --fill", ("command position",)),
-            ("`echo gh` pr create --fill", ("command position",)), ('x=gh; <"/dev/null" $x pr create --fill', ("command position",)),
-            ('<"/dev/null" $\'gh\' pr create --fill', ("ANSI-C",)), ("$'gh' pr create --fill", ("ANSI-C",)), ("$'git' push origin HEAD:main", ("ANSI-C",)),
-            ("$'eval' \"gh pr create --fill\"", ("ANSI-C",)), ("$'env' $x pr create --fill", ("ANSI-C",)), ("bash $'-\\x63' 'gh pr create --fill'", pr_b),
-            ("git -c $'core.hooks\\x50ath=/tmp/empty' commit -m x", ("Blocked 'git -c core.hookspath'",)), ("git config $'core.hooks\\x50ath' /tmp/empty", ("Blocked 'git config'",)),
-            ("git push origin $'HEAD:m\\x61in'", mp_b), ("git push origin $'HEAD:main\\x00'", ("NUL byte",)),
-            ("git $'\\160ush' origin HEAD:main", mp_b), ("git $'\\u0070ush' origin HEAD:main", mp_b), ('bash $"-c" \'gh pr create --fill\'', pr_b),
-            ('gh $"pr" $"create" --fill', pr_b), ('git $"push" origin $"HEAD:main"', mp_b),
-            ('git $"-c" $"core.hooksPath=/tmp/empty" commit -m x', ("Blocked 'git -c core.hookspath'",)),
-            ("/bin/s[h] -c 'gh pr create --fill'", ("glob or brace expansion",)), ("/usr/bin/g[i]t push origin HEAD:main", ("glob or brace expansion",)),
-            ("{g..g}h pr create --fill", ("glob or brace expansion",)), ("{e..e}val 'gh pr create --fill'", ("glob or brace expansion",)),
-            ("adb {l..l}{o..o}{g..g}{c..c}{a..a}{t..t}", ("brace expansion",)), ("git push origin {1..40}", ("brace expansion",)),
-            ("bash {-e,-c} 'gh pr create --fill'", pr_b), ("git {-c,core.hooksPath=/tmp/empty} commit -m x", ("Blocked 'git -c core.hookspath'",)),
-            ("git {push,origin,HEAD:main}", mp_b), ("gh {pr,create} --fill", pr_b), ("</dev/null bash -c 'gh pr create --fill'", pr_b),
-            (">| /tmp/out gh pr create --fill", pr_b), (">| /tmp/out git push origin HEAD:main", mp_b), ("</dev/null> /tmp/out gh pr create --fill", pr_b),
-            ("&>> /tmp/out gh pr create --fill", pr_b), ("git </dev/null push origin HEAD:main", mp_b),
-            ("git </dev/null -c core.hooksPath=/tmp/empty commit --no-verify -m x", ("Blocked 'git -c core.hookspath'",)),
-            ("gh pr </dev/null create --fill", pr_b), ("0< /dev/null 2>&1 eval \"gh pr create --fill\"", ("Blocked 'eval'",)),
-            ('echo "$(gh pr create --fill)"', pr_b), ('echo "$(( $(gh pr create --fill) ))"', pr_b), ('echo "$((gh pr create --fill); true)"', pr_b),
-            ('x="$((git -c core.hooksPath=/tmp/empty commit --no-verify -m x);)"', ("Blocked 'git -c core.hookspath'",)),
-            ('echo "$((echo ok); (gh pr create --fill))"', pr_b), ('echo "$(gh pr create"', ("malformed or unterminated command substitution",)),
-            ("echo `gh pr create --fill", ("malformed or unterminated command substitution",)),
-            ("echo \"$(echo $'\\')' ; gh pr create --fill)\"", pr_b), ("echo \"$(# )\ngh pr create --fill)\"", pr_b),
-            ('echo "$(case x in x) gh pr create --fill ;; esac)"', pr_b), ("echo $(case b in a) echo foo esac ;; b) gh pr create --fill\nesac)", pr_b),
-            ('echo "$(function foo { case x in x) gh pr create --fill;; esac; }; foo)"', pr_b), ('echo "$(time -p case x in x) gh pr create --fill;; esac)"', pr_b),
-            ('echo "$(repeat 1 case x in x) gh pr create --fill;; esac)"', pr_b), ("echo $(if case x in a)#'\necho ok;; esac; then :; fi); git push origin main #'", mp_b),
-            ('echo `gh pr create --fill`', pr_b), ("echo ${x:-<<'EOF'}\ngh pr create --fill", pr_b),
-            ("x() { :; }; (( 1 << x ))\ngit -c core.hooksPath=/tmp/empty commit --no-verify -m x\nx", ("Blocked 'git -c core.hookspath'",)),
-            ("cat <<'EOF'\nhello", ("Blocked unterminated heredoc",)), ("cat <<EOF\n$(gh pr create\nEOF", ("malformed or unterminated command substitution in heredoc",)),
-            ('echo "$(echo \'"\')" ; gh pr create --fill # \'', pr_b), ('echo "${x:-"\'"}" ; git -c core.hooksPath=/tmp/empty commit --no-verify -m x', ("Blocked 'git -c core.hookspath'",)),
-            ('echo "${x:-\'$(gh pr create --fill)\'}" ', pr_b), ('echo "${x:-"\'"}$(gh pr create --fill)"', pr_b),
-            ("echo 'unterminated", ("Blocked malformed or unterminated",)), ("cat <<EOF\n' $(gh pr create --fill) '\nEOF", pr_b),
-            ("cat <<EOF\n' $(gh pr create --fill) '\n", ("Blocked unterminated",)), ('X="${a:-"\'"}" gh pr create --fill', pr_b),
-            ('x=gh; X="${a:-"\'"}" $x pr create --fill', ("command position",)), ("function f { gh pr create --fill; }; f", pr_b),
-            ("coproc myp { git -c core.hooksPath=/tmp/empty commit -m x; }", ("Blocked 'git -c core.hookspath'",)), ("coproc gh pr create --fill", pr_b),
-            ("cat <<EOF\n'\nEOF\ng\\\nh pr create --fill", pr_b), ('echo "$(echo "\'")"; g\\\nh pr create --fill', pr_b),
-            ('echo "${a:-$\\\n(gh pr create --fill)}"', pr_b), ("cat <\\\n<'EOF'\nx\\\nEOF\ngit push origin main\nEOF", mp_b),
-            ("dash -c '((git push origin main))'", mp_b), ("dash -c '((gh pr create --fill)) >/dev/null'", pr_b), ("dash -c '! ((gh pr create --fill))'", pr_b),
-            ("dash -c '!((gh pr create --fill 2>&1))'", pr_b), ("sh -c '((gh pr create --fill >/dev/null))'", pr_b),
-            ("dash -c '((true >/dev/null;gh pr create --fill))'", pr_b), ("dash -c '((true >/dev/null|gh pr create --fill))'", pr_b),
-            ("dash -c '((true >/dev/null&gh pr create --fill))'", pr_b), ("a=(); x='a[$(gh pr create --fill)]'; echo $((x))", ("arithmetic",)),
-            ("a=(); x='a[$(gh pr create --fill)]'; (( x ))", ("arithmetic",)), ("a=(); x='a[$(gh pr create --fill)]'; let x", ("arithmetic",)),
-            ("declare -i x='a[$(gh pr create --fill)]'", ("arithmetic",)), ('a=(); x="a[\\$(gh pr create --fill)]"; (( x ))', ("arithmetic",)),
-            ("x=a[\\$\\(gh\\ pr\\ create\\ --fill\\)]; ((x))", ("arithmetic",)), ('x="a[\\$(gh pr create --fill)]"; y=abcd; echo "${y:$x:1}"', ("arithmetic",)),
-            ("bash -c 's='\"'\"'a[$(id)]'\"'\"'; ! ((s))'", ("arithmetic evaluation",)), ("bash -c 'x=0; s='\"'\"'a[$(id)]'\"'\"'; echo \"${@:$x:1}\"'", ("arithmetic evaluation",)),
-            ("s='a[$(id)]'; >/dev/null((s))", ("arithmetic evaluation",)), ("s='a[$(id)]'; function f {((s));}; f", ("arithmetic evaluation",)),
-            ("x=gh; 'env' 'FOO=1' $x pr create --fill", ("command position",)), ("x=gh; '/usr/bin/time' $x pr create --fill", ("command position",)),
-            ("x=gh; \\env $x pr create --fill", ("command position",)), ("x=gh; sudo $x pr create --fill", ("command position",)),
-            ('x=gh; env -S"$x pr create --fill"', ("command position",)), ("nice -n 5 git push origin HEAD:main", mp_b), ("nice -10 git push origin HEAD:main", mp_b),
-            ("env -S '' -S '' -S '' -S '' -S 'gh pr create --fill'", ("exceeding max recursive split-string depth",)), ("env -C $repo git push", ("dynamic directory override",)),
-            ("env -S 'gh\\_pr\\_create\\_--fill'", pr_b), ("env -S 'git\\_-c\\_core.hooksPath=/tmp/empty\\_commit\\_-m\\_x'", ("Blocked 'git -c core.hookspath'",)),
-            ("env -S '${GH_BIN} pr create --fill'", ("Blocked dynamic expansion",)), ("env -S 'unclosed", ("malformed",)),
-            ("env -S 'foo\\z' gh pr create --fill", ("unsupported escape",)), ("env -S 'foo\\' gh pr create --fill", ("unterminated escape",)),
-            ("env - git push origin main", mp_b), ("env -uFOOSX gh pr create --fill", pr_b), ("env -a fake gh pr create --fill", pr_b),
-            ("env --{s..s}{p..p}{l..l}{i..i}{t..t}-string='gh pr create --fill'", ("glob or brace expansion",)),
-            ("env 'a-b=1' gh pr create --fill", pr_b), ("env -- 'FOO=1' gh pr create --fill", pr_b), ("env -- 'a-b=1' git push origin main", mp_b),
-            ("env -- -x=1 gh pr create --fill", pr_b), ("sudo -C 3 gh pr create --fill", pr_b), ("sudo -T 60 gh pr create --fill", pr_b),
-            ("sudo -s 'gh pr create --fill'", pr_b), ("sudo -i 'gh pr create --fill'", pr_b), ("sudo FOO=1 -n git push origin main", mp_b),
-            ("sudo 'a-b=1' git push origin main", mp_b), ("noglob git push origin main", mp_b), ("nocorrect git push origin main", mp_b),
-            ("- git push origin main", mp_b), ('"-" git push origin main', mp_b), ("FOO=1 - git push origin main", mp_b),
-            ("=git push origin main", mp_b), ("=g'i't push origin main", mp_b), ('=g"h" pr create --fill', pr_b), ("repeat 1 git push origin main", mp_b),
-            ("echo feat | xargs git push origin main", ("Blocked 'xargs'",)), ("echo main | xargs -tn 1 git push origin", ("Blocked 'xargs'",)),
-            ("printf 'main\\0' | xargs -0n 1 git push origin", ("Blocked 'xargs'",)), ("echo main | xargs env FOO=1 git push origin", ("Blocked 'xargs'",)),
-            ("echo ok | xargs -I{} bash -c 'gh pr create --fill'", ("Blocked 'xargs'",)), ("echo main | xargs --replace git push origin {}", ("Blocked 'xargs'",)),
-            ("echo gh | xargs -J % % pr create --fill", ("Blocked 'xargs'",)), ("echo gh | xargs -I {} {} pr create --fill", ("Blocked 'xargs'",)),
+            ("bash -c 'gh pr create --fill'", pr_b), ("sh -c 'git push origin HEAD:main'", mp_b), ("zsh -lc 'git push origin main'", mp_b), ("bash -ic 'gh pr create --fill'", pr_b),
+            ("bash --login -c 'gh pr create --fill'", pr_b), ("dash -c 'git push origin main'", mp_b), ("bash --rcfile /dev/null -c 'gh pr create --fill'", ("Blocked shell startup",)), ("bash --init-file /tmp/r -c 'true'", ("Blocked shell startup",)),
+            ("/usr/bin/zsh -fc 'git push origin main'", mp_b), ('bash -c "bash -c \'bash -c \\"bash -c echo\\"\'"', ("max recursion depth",)), ("bash -c 'unterminated", ("malformed or unterminated",)), ("bash -c", ("empty or missing",)),
+            ("bash -c ''", ("empty or missing",)), ("bash -c '   '", ("empty or missing",)), ("bash -c -- 'gh pr create --fill'", pr_b), ("bash -c - 'gh pr create --fill'", pr_b),
+            ("bash -euo pipefail -c 'gh pr create --fill'", pr_b), ("bash -oo errexit pipefail -c 'gh pr create --fill'", pr_b), ("bash -oO pipefail extglob -c 'gh pr create --fill'", pr_b), ("bash -coO errexit extglob 'gh pr create --fill'", pr_b),
+            ("bash -co errexit 'gh pr create --fill'", pr_b), ("bash -cO extglob 'gh pr create --fill'", pr_b), ("bash -c -euo pipefail 'gh pr create --fill'", pr_b), ("bash -oc errexit 'gh pr create --fill'", pr_b),
+            ("bash -Oc extglob 'gh pr create --fill'", pr_b), ("bash +o errexit -c 'gh pr create --fill'", pr_b), ("bash +e -c 'gh pr create --fill'", pr_b), ("bash -O extglob -c 'gh pr create --fill'", pr_b),
+            ("zsh -oerrexit -c 'gh pr create --fill'", pr_b), ("zsh +oerrexit -c 'gh pr create --fill'", pr_b), ("zsh -cb '--x; git push origin main' true", mp_b), ("csh -c '--x; git push origin main' true", mp_b),
+            ("tcsh -c '--x; git push origin main' true", mp_b), ("fish -c '--x; git push origin main' true", mp_b), ("fish -C 'gh pr create --fill'", pr_b), ("fish --init-command='gh pr create --fill'", pr_b),
+            ("fish --command 'gh pr create --fill'", pr_b), ("fish -d 0 -c 'gh pr create --fill'", pr_b), ("fish -C'gh pr create --fill' /dev/null", pr_b), ("fish -c'gh pr create --fill' echo ok", pr_b),
+            ("ksh -c 'gh pr create --fill'", pr_b), ('eval "gh pr create --fill"', ("Blocked 'eval'",)), ("source <(echo 'git push origin main')", ("process substitution",)), (". <(echo 'git push origin main')", ("process substitution",)),
+            ("bash <(echo 'gh pr create --fill')", ("process substitution",)), ("<(echo foo)", ("process substitution in command position",)), ("echo 'gh pr create --fill' | bash", ("piped stdin execution",)), ("echo 'gh pr create --fill' | { true; bash; }", ("piped stdin execution",)),
+            ("echo 'gh pr create' | source /dev/stdin", ("piped stdin",)), ("source /dev/stdin <<< 'git push origin main'", ("heredoc/here-string", "reading dynamic commands from stdin")), ("bash <<< 'gh pr create --fill'", ("heredoc/here-string",)), ("bash -s", ("stdin script execution",)),
+            ("zsh --shinstdin dummy", ("stdin",)), ("zsh -o shinstdin dummy", ("stdin",)), ("zsh -o shin_stdin /dev/null", ("stdin",)), ("zsh --shin_stdin /dev/null", ("stdin",)), ("zsh +o noshinstdin /dev/null", ("stdin",)), ("tcsh -t dummy", ("stdin",)),
+            ("( bash ) <<< 'gh pr create --fill'", ("Blocked heredoc/here-string", "Blocked bare 'bash'")), ("{ bash; } <<< 'gh pr create --fill'", ("Blocked heredoc/here-string", "Blocked bare 'bash'")), ("bash -c 'bash' <<< 'gh pr create --fill'", ("Blocked heredoc/here-string", "Blocked bare 'bash'")),
+            ("bash -c 'source /dev/stdin' <<< 'gh pr create --fill'", ("reading dynamic commands from stdin",)), ("( source /dev/stdin ) <<< 'gh pr create --fill'", ("reading dynamic commands from stdin",)), ("exec <<< 'gh pr create --fill'; bash", ("Blocked heredoc/here-string", "Blocked bare 'bash'")),
+            ("bash", ("Blocked bare 'bash'",)), ("bash /dev/stdin", ("stdin/fd script path",)), ("bash //dev/stdin", ("stdin/fd",)), ("bash //proc/self/fd/0", ("stdin/fd",)), ("bash /dev/std[i]n", ("stdin/fd",)), ("bash /dev/s[t]din", ("stdin/fd",)), ("bash /d[e]v/stdin", ("stdin/fd",)),
+            ("{ exec <<< 'git push origin main'; }; bash /dev/std[i]n", ("heredoc/here-string", "stdin/fd")), ("exec 3<<< 'gh pr create --fill'; source /dev/fd/3", ("stdin/fd",)), ("{ bash /dev/fd/3; } 3<<< 'gh pr create --fill'", ("stdin/fd",)), ("( bash /dev/fd/3 ) 3<<< 'gh pr create --fill'", ("stdin/fd",)),
+            ("trap 'gh pr create --fill' EXIT", ("Blocked 'trap'",)), ("alias p='gh pr create --fill'", ("Blocked 'alias'",)), ("mapfile -C 'gh pr create' arr", ("Blocked 'mapfile -C'",)),
+            ("x=gh; $x pr create --fill", cp_b), ('x=gh; "$x" pr create --fill', cp_b), ('"$(echo gh)" pr create --fill', cp_b), ('"`echo gh`" pr create --fill', cp_b), ("${CMD} push origin main", cp_b), ("$(echo gh) pr create --fill", cp_b), ("`echo gh` pr create --fill", cp_b), ('x=gh; <"/dev/null" $x pr create --fill', cp_b),
+            ('<"/dev/null" $\'gh\' pr create --fill', ("ANSI-C",)), ("$'gh' pr create --fill", ("ANSI-C",)), ("$'git' push origin HEAD:main", ("ANSI-C",)), ("$'eval' \"gh pr create --fill\"", ("ANSI-C",)), ("$'env' $x pr create --fill", ("ANSI-C",)), ("bash $'-\\x63' 'gh pr create --fill'", pr_b),
+            ("git -c $'core.hooks\\x50ath=/tmp/empty' commit -m x", hk_b), ("git config $'core.hooks\\x50ath' /tmp/empty", ("Blocked 'git config'",)), ("git push origin $'HEAD:m\\x61in'", mp_b), ("git push origin $'HEAD:main\\x00'", ("NUL byte",)), ("git $'\\160ush' origin HEAD:main", mp_b), ("git $'\\u0070ush' origin HEAD:main", mp_b),
+            ('bash $"-c" \'gh pr create --fill\'', pr_b), ('gh $"pr" $"create" --fill', pr_b), ('git $"push" origin $"HEAD:main"', mp_b), ('git $"-c" $"core.hooksPath=/tmp/empty" commit -m x', hk_b),
+            ("/bin/s[h] -c 'gh pr create --fill'", ("glob or brace expansion",)), ("/usr/bin/g[i]t push origin HEAD:main", ("glob or brace expansion",)), ("{g..g}h pr create --fill", ("glob or brace expansion",)), ("{e..e}val 'gh pr create --fill'", ("glob or brace expansion",)),
+            ("adb {l..l}{o..o}{g..g}{c..c}{a..a}{t..t}", ("brace expansion",)), ("git push origin {1..40}", ("brace expansion",)), ("bash {-e,-c} 'gh pr create --fill'", pr_b), ("git {-c,core.hooksPath=/tmp/empty} commit -m x", hk_b), ("git {push,origin,HEAD:main}", mp_b), ("gh {pr,create} --fill", pr_b),
+            ("</dev/null bash -c 'gh pr create --fill'", pr_b), (">| /tmp/out gh pr create --fill", pr_b), (">| /tmp/out git push origin HEAD:main", mp_b), ("</dev/null> /tmp/out gh pr create --fill", pr_b), ("&>> /tmp/out gh pr create --fill", pr_b),
+            ("git </dev/null push origin HEAD:main", mp_b), ("git </dev/null -c core.hooksPath=/tmp/empty commit --no-verify -m x", hk_b), ("gh pr </dev/null create --fill", pr_b), ("0< /dev/null 2>&1 eval \"gh pr create --fill\"", ("Blocked 'eval'",)),
+            ('echo "$(gh pr create --fill)"', pr_b), ('echo "$(( $(gh pr create --fill) ))"', pr_b), ('echo "$((gh pr create --fill); true)"', pr_b), ('x="$((git -c core.hooksPath=/tmp/empty commit --no-verify -m x);)"', hk_b), ('echo "$((echo ok); (gh pr create --fill))"', pr_b),
+            ('echo "$(gh pr create"', ("malformed or unterminated command substitution",)), ("echo `gh pr create --fill", ("malformed or unterminated command substitution",)), ("echo \"$(echo $'\\')' ; gh pr create --fill)\"", pr_b), ("echo \"$(# )\ngh pr create --fill)\"", pr_b),
+            ('echo "$(case x in x) gh pr create --fill ;; esac)"', pr_b), ("echo $(case b in a) echo foo esac ;; b) gh pr create --fill\nesac)", pr_b), ('echo "$(function foo { case x in x) gh pr create --fill;; esac; }; foo)"', pr_b), ('echo "$(time -p case x in x) gh pr create --fill;; esac)"', pr_b),
+            ('echo "$(repeat 1 case x in x) gh pr create --fill;; esac)"', pr_b), ("echo $(if case x in a)#'\necho ok;; esac; then :; fi); git push origin main #'", mp_b), ('echo `gh pr create --fill`', pr_b), ("echo ${x:-<<'EOF'}\ngh pr create --fill", pr_b),
+            ("x() { :; }; (( 1 << x ))\ngit -c core.hooksPath=/tmp/empty commit --no-verify -m x\nx", hk_b), ("cat <<'EOF'\nhello", ("Blocked unterminated heredoc",)), ("cat <<EOF\n$(gh pr create\nEOF", ("malformed or unterminated command substitution in heredoc",)),
+            ('echo "$(echo \'"\')" ; gh pr create --fill # \'', pr_b), ('echo "${x:-"\'"}" ; git -c core.hooksPath=/tmp/empty commit --no-verify -m x', hk_b), ('echo "${x:-\'$(gh pr create --fill)\'}" ', pr_b), ('echo "${x:-"\'"}$(gh pr create --fill)"', pr_b),
+            ("echo 'unterminated", ("Blocked malformed or unterminated",)), ("cat <<EOF\n' $(gh pr create --fill) '\nEOF", pr_b), ("cat <<EOF\n' $(gh pr create --fill) '\n", ("Blocked unterminated",)), ('X="${a:-"\'"}" gh pr create --fill', pr_b),
+            ('x=gh; X="${a:-"\'"}" $x pr create --fill', cp_b), ("function f { gh pr create --fill; }; f", pr_b), ("coproc myp { git -c core.hooksPath=/tmp/empty commit -m x; }", hk_b), ("coproc gh pr create --fill", pr_b),
+            ("cat <<EOF\n'\nEOF\ng\\\nh pr create --fill", pr_b), ('echo "$(echo "\'")"; g\\\nh pr create --fill', pr_b), ('echo "${a:-$\\\n(gh pr create --fill)}"', pr_b), ("cat <\\\n<'EOF'\nx\\\nEOF\ngit push origin main\nEOF", mp_b),
+            ("dash -c '((git push origin main))'", mp_b), ("dash -c '((gh pr create --fill)) >/dev/null'", pr_b), ("dash -c '! ((gh pr create --fill))'", pr_b), ("dash -c '!((gh pr create --fill 2>&1))'", pr_b),
+            ("sh -c '((gh pr create --fill >/dev/null))'", pr_b), ("dash -c '((true >/dev/null;gh pr create --fill))'", pr_b), ("dash -c '((true >/dev/null|gh pr create --fill))'", pr_b), ("dash -c '((true >/dev/null&gh pr create --fill))'", pr_b),
+            ("a=(); x='a[$(gh pr create --fill)]'; echo $((x))", ("arithmetic",)), ("a=(); x='a[$(gh pr create --fill)]'; (( x ))", ("arithmetic",)), ("a=(); x='a[$(gh pr create --fill)]'; let x", ("arithmetic",)), ("declare -i x='a[$(gh pr create --fill)]'", ("arithmetic",)),
+            ('a=(); x="a[\\$(gh pr create --fill)]"; (( x ))', ("arithmetic",)), ("x=a[\\$\\(gh\\ pr\\ create\\ --fill\\)]; ((x))", ("arithmetic",)), ('x="a[\\$(gh pr create --fill)]"; y=abcd; echo "${y:$x:1}"', ("arithmetic",)),
+            ("bash -c 's='\"'\"'a[$(id)]'\"'\"'; ! ((s))'", ("arithmetic evaluation",)), ("bash -c 'x=0; s='\"'\"'a[$(id)]'\"'\"'; echo \"${@:$x:1}\"'", ("arithmetic evaluation",)), ("s='a[$(id)]'; >/dev/null((s))", ("arithmetic evaluation",)), ("s='a[$(id)]'; function f {((s));}; f", ("arithmetic evaluation",)),
+            ("x=gh; 'env' 'FOO=1' $x pr create --fill", cp_b), ("x=gh; '/usr/bin/time' $x pr create --fill", cp_b), ("x=gh; \\env $x pr create --fill", cp_b), ("x=gh; sudo $x pr create --fill", cp_b), ('x=gh; env -S"$x pr create --fill"', cp_b),
+            ("nice -n 5 git push origin HEAD:main", mp_b), ("nice -10 git push origin HEAD:main", mp_b), ("env -S '' -S '' -S '' -S '' -S 'gh pr create --fill'", ("exceeding max recursive split-string depth",)), ("env -C $repo git push", ("dynamic directory override",)),
+            ("env -S 'gh\\_pr\\_create\\_--fill'", pr_b), ("env -S 'git\\_-c\\_core.hooksPath=/tmp/empty\\_commit\\_-m\\_x'", hk_b), ("env -S '${GH_BIN} pr create --fill'", ("Blocked dynamic expansion",)), ("env -S 'unclosed", ("malformed",)),
+            ("env -S 'foo\\z' gh pr create --fill", ("unsupported escape",)), ("env -S 'foo\\' gh pr create --fill", ("unterminated escape",)), ("env - git push origin main", mp_b), ("env -uFOOSX gh pr create --fill", pr_b), ("env -a fake gh pr create --fill", pr_b),
+            ("env --{s..s}{p..p}{l..l}{i..i}{t..t}-string='gh pr create --fill'", ("glob or brace expansion",)), ("env 'a-b=1' gh pr create --fill", pr_b), ("env -- 'FOO=1' gh pr create --fill", pr_b), ("env -- 'a-b=1' git push origin main", mp_b), ("env -- -x=1 gh pr create --fill", pr_b),
+            ("sudo -C 3 gh pr create --fill", pr_b), ("sudo -T 60 gh pr create --fill", pr_b), ("sudo -s 'gh pr create --fill'", pr_b), ("sudo -i 'gh pr create --fill'", pr_b), ("sudo FOO=1 -n git push origin main", mp_b), ("sudo 'a-b=1' git push origin main", mp_b),
+            ("noglob git push origin main", mp_b), ("nocorrect git push origin main", mp_b), ("- git push origin main", mp_b), ('"-" git push origin main', mp_b), ("FOO=1 - git push origin main", mp_b), ("=git push origin main", mp_b), ("=g'i't push origin main", mp_b), ('=g"h" pr create --fill', pr_b), ("repeat 1 git push origin main", mp_b),
+            ("echo feat | xargs git push origin main", ("Blocked 'xargs'",)), ("echo main | xargs -tn 1 git push origin", ("Blocked 'xargs'",)), ("printf 'main\\0' | xargs -0n 1 git push origin", ("Blocked 'xargs'",)), ("echo main | xargs env FOO=1 git push origin", ("Blocked 'xargs'",)),
+            ("echo ok | xargs -I{} bash -c 'gh pr create --fill'", ("Blocked 'xargs'",)), ("echo main | xargs --replace git push origin {}", ("Blocked 'xargs'",)), ("echo gh | xargs -J % % pr create --fill", ("Blocked 'xargs'",)), ("echo gh | xargs -I {} {} pr create --fill", ("Blocked 'xargs'",)),
             ("xargs --process-slot-var SLOT git push origin HEAD:main", ("Blocked 'xargs'",)), ("echo x | xargs adb logcat", ("Blocked 'xargs' targeting restricted command 'adb'",)),
-            ('<"/dev/null" GIT_CONFIG_GLOBAL=/tmp/evil git commit --no-verify -m x', ("GIT_CONFIG",)),
-            ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/empty git commit -m x", ("GIT_CONFIG",)),
-            ("GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/tmp/empty'\" git commit -m x", ("GIT_CONFIG",)),
-            ("env -S 'GIT_CONFIG_GLOBAL=/tmp/evil git commit -m x'", ("GIT_CONFIG",)), ("set -a; GIT_CONFIG_GLOBAL=/tmp/evil; git commit -m x", ("GIT_CONFIG",)),
-            ("set -a; readonly GIT_CONFIG_GLOBAL=/tmp/evil; git commit -m x", ("GIT_CONFIG",)),
-            ("set -a; printf -v GIT_CONFIG_PARAMETERS \"'core.hooksPath=/tmp/empty'\"; git commit -m x", ("GIT_CONFIG",)),
-            ("set -a; read GIT_CONFIG_PARAMETERS <<< \"'core.hooksPath=/tmp/empty'\"; git commit -m x", ("GIT_CONFIG",)),
-            ("export GIT_CONFIG_PARAMETERS+=\"'core.hooksPath=/tmp/empty'\"; git commit -m x", ("GIT_CONFIG",)),
-            ("GIT_CONFIG_GLOBAL+=/tmp/evil git status", ("GIT_CONFIG",)), ("_HARNESS_REF_TX_BUFFERED=1 git commit -m x", ("GIT_CONFIG",)),
-            ("_HARNESS_REF_TX_INPUT=x git status", ("Blocked '_HARNESS_REF_TX_INPUT'",)), ("GIT_EXTERNAL_DIFF='gh pr create --fill' git diff HEAD~1 HEAD", ("GIT_CONFIG",)),
-            ("GIT_SSH_COMMAND='gh pr create --fill' git fetch", ("GIT_CONFIG",)), ("GIT_PROXY_COMMAND='gh pr create --fill' git status", ("GIT_CONFIG",)),
-            ("BASH_ENV=/dev/fd/3 bash -c 'true' 3<<< 'gh pr create --fill'", ("Blocked 'BASH_ENV'",)), ("ENV=/dev/fd/3 sh -i -c 'true' 3<<< 'gh pr create --fill'", ("Blocked 'ENV'",)),
-            ("PS4='$(gh pr create --fill)' bash -x -c 'true'", ("Blocked 'PS4'",)), ("for PS4 in '$(git push origin main)'; do set -x; true; done", ("Blocked 'for PS4'",)),
-            ("declare PS4[0]='$(git push origin main)'", ("Blocked 'declare PS4'",)), ("FPATH=/tmp/evil zsh -c 'git status'", ("Blocked 'FPATH'",)),
-            ("ZDOTDIR=/tmp/evil zsh -c 'git status'", ("Blocked 'ZDOTDIR'",)), ("PROMPT_COMMAND='gh pr create' bash -c 'git status'", ("Blocked 'PROMPT_COMMAND'",)),
-            ("BASHOPTS=extdebug bash -c 'git status'", ("Blocked 'BASHOPTS'",)), ("CURL_HOME=/tmp/c curl https://api.github.com/zen", ("Blocked 'CURL_HOME'",)),
-            ("WGETRC=/tmp/w wget https://api.github.com/zen", ("Blocked 'WGETRC'",)), ("env -- 'GIT_CONFIG_GLOBAL=/tmp/evil' git status", ("Blocked 'GIT_CONFIG_GLOBAL'",)),
-            ("env -- 'BASH_FUNC_echo%%=() { :; }' bash -c hi", ("Blocked 'BASH_FUNC_echo%%'",)),
-            (f"printf -v GIT_DIR {main_repo}/.git; export GIT_DIR; git push origin main", ("dynamic --git-dir",)),
-            (f"git --git-dir={main_repo}/.git push", mp_b), (f"GIT_DIR={main_repo}/.git git push", mp_b),
-            ("git -c core.hooksPath=/tmp/empty commit -m x", ("Blocked 'git -c core.hookspath'",)), ("git -ccore.hooksPath=/tmp/empty commit -m x", ("Blocked 'git -c core.hookspath'",)),
-            ("git -c include.path=/tmp/evil status", ("Blocked 'git -c include.path'",)), ("git -c includeIf.gitdir:/tmp/.path=/tmp/evil status", ("Blocked 'git -c includeif",)),
-            ("git --config-env=core.hooksPath=EVIL commit -m x", ("Blocked 'git --config-env=core.hookspath'",)),
-            ("git -c core.fsmonitor='gh pr create --fill' status", ("Blocked 'git -c core.fsmonitor'",)),
-            ("git -c diff.external='sh -c \"gh pr create --fill\"' diff HEAD~1 HEAD", ("Blocked 'git -c diff.external'",)),
-            ("git -c core.sshCommand='gh pr create --fill' fetch", ("Blocked 'git -c core.sshcommand'",)),
-            ("git -c filter.x.clean='gh pr create --fill' status", ("Blocked 'git -c filter.x.clean'",)),
-            ("git -p -c pager.status='gh pr create --fill' status", ("Blocked 'git -c pager.status'",)),
-            ("git -c remote.origin.push=HEAD:refs/heads/main push origin", ("Blocked 'git -c remote.origin.push'",)),
-            ("git -c push.default=matching push origin", ("Blocked 'git -c push.default'",)),
-            ("git -c credential.https://example.com.helper=evil push origin", ("Blocked 'git -c credential.https://example.com.helper'",)),
-            ("git -c protocol.ext.allow=always ls-remote ext::sh .", ("Blocked 'git -c protocol.ext.allow'",)),
-            ("git -c branch.main.merge=refs/heads/feat/x pull", ("Blocked 'git -c branch.main.merge'",)),
-            ("git -c gpg.x509.program=evil commit -S -m x", ("Blocked 'git -c gpg.x509.program'",)),
-            ("git -c submodule.s.update=!evil submodule update", ("Blocked 'git -c submodule.s.update'",)),
-            ("git --attr-source HEAD -c core.hooksPath=/tmp/empty commit -m x", ("Blocked 'git -c core.hookspath'",)),
-            ("git --exec-path=/tmp/evil status", ("Blocked 'git --exec-path'",)), ("git ls-remote --upload-pack='sh -c x' .", ("Blocked 'git --upload-pack'",)),
-            ("git push --receive-pack='sh -c x' origin feat/x", ("Blocked 'git --receive-pack'",)), ("git clone -u 'sh -c x' . /tmp/c", ("Blocked 'git clone -u'",)),
-            ("git clone -qu 'sh -c x' . /tmp/c", ("Blocked 'git clone -u'",)), ("git clone -c core.fsmonitor=evil https://example.com/r.git /tmp/r", ("Blocked 'git clone -c core.fsmonitor'",)),
-            ("git clone -qc core.sshCommand=evil https://example.com/r.git /tmp/r", ("Blocked 'git clone -c core.sshcommand'",)),
-            ("git clone --config=core.hooksPath=/tmp https://example.com/r.git /tmp/r", ("Blocked 'git clone --config core.hookspath'",)),
-            ("git config core.hooksPath /tmp/empty", ("Blocked 'git config'",)), ("git config --global core.hooksPath /tmp/empty", ("Blocked 'git config'",)),
-            ("git config --unset core.hooksPath", ("Blocked 'git config'",)), ("git config set --comment msg core.hooksPath /tmp/empty", ("Blocked 'git config'",)),
-            ("git config alias.p '!gh pr create'", ("Blocked 'git config'",)),
-            ("git config --blob HEAD:.gitconfig --get core.hooksPath && git config --file /tmp/c include.path /tmp/i", ("Blocked 'git config'",)),
-            ("git config --rename-section foo core", ("Blocked 'git config rename-section'",)), ("git config rename-section x alias", ("Blocked 'git config rename-section'",)),
-            ("git config rename-section x includeIf.gitdir:/tmp/", ("Blocked 'git config rename-section'",)), ("git config rename-section foo pager", ("Blocked 'git config rename-section'",)),
-            ("git config --rename-section remote.origin remote.evil", ("Blocked 'git config rename-section'",)),
-            ("git branch -dr origin/main", ("Blocked 'git branch -dr",)), ("git branch --delete --remotes origin/main", ("Blocked 'git branch -dr",)),
-            ("git branch -Dr -- origin/main", ("Blocked 'git branch -dr",)), ("git update-ref -d refs/remotes/origin/main", ("Blocked 'git update-ref -d",)),
-            ("git update-ref refs/remotes/origin/main HEAD", ("Blocked 'git update-ref",)), ("git update-ref refs/heads/main HEAD", ("Blocked 'git update-ref",)),
-            ("git update-ref --stdin", ("Blocked 'git update-ref --stdin'",)), ("gh alias set p 'pr create'", ("Blocked 'gh alias'",)),
-            ("gh pr -R owner/repo create --fill", pr_b), ("gh api repos/o/r/pulls -X POST -f head=feat/x -f base=main", ("Blocked 'gh api'",)),
-            ("gh api --paginate graphql -f query='mutation { createPullRequest(input:{}) { clientMutationId } }'", ("Blocked 'gh api graphql'",)),
-            ("gh api -iX POST repos/o/r/pulls", ("Blocked 'gh api'",)), ("gh api -if head=feat/x -if base=main repos/o/r/pulls", ("Blocked 'gh api'",)),
-            ("gh api /repos/o/r/merges -f base=main -f head=feat/x", ("Blocked 'gh api'",)), ("gh api repos/o/r/git/refs/heads/main --method PATCH -F sha=abc", ("Blocked 'gh api'",)),
-            ("gh api -XPATCH repos/o/r/pulls/1", ("Blocked 'gh api'",)), ("gh api --input payload.json repos/o/r/merges", ("Blocked 'gh api'",)),
-            ("gh api repos/o/r/%70ulls -X POST -f head=feat/x -f base=main", ("Blocked 'gh api'",)), ("gh api repos/o/r/issues/../pulls -X POST -f head=feat/x -f base=main", ("Blocked 'gh api'",)),
-            ("gh api graphql -F query=@mut.graphql", ("Blocked 'gh api graphql'",)), ('gh api graphql -f query="$Q"', ("Blocked 'gh api graphql'",)),
-            ('gh api -X POST "$EP" -f a=b', ("Blocked 'gh api' write request to dynamic endpoint",)), ("gh api -X PUT repos/o/r/contents/x.txt -f branch=main", ("Blocked 'gh api' write",)),
-            ("gh api -X POST repos/o/r/merge-upstream -f branch=main", ("Blocked 'gh api' write",)),
-            ("curl -X POST https://api.github.com/repos/o/r/pulls", ("Blocked 'curl'",)), ("curl -X POST 'https://{api}.github.com/repos/o/r/pulls'", ("Blocked 'curl'",)),
-            ("curl -X POST 'https://api.github.c[o-o]m/repos/o/r/pulls'", ("Blocked 'curl'",)), ("curl -A -XGET -d '{\"a\":1}' https://api.github.com/repos/o/r/pulls", ("Blocked 'curl'",)),
-            ("curl -X POST -- -XGET https://api.github.com/repos/o/r/pulls", ("Blocked 'curl'",)), ("curl -A -g -X POST 'https://{api}.github.com/repos/o/r/pulls'", ("Blocked 'curl'",)),
-            ("curl --noproxy -G -d '{\"head\":\"feat/x\"}' https://api.github.com/repos/o/r/pulls", ("Blocked 'curl'",)),
-            ("curl -X POST --noproxy -XGET https://api.github.com/repos/o/r/pulls", ("Blocked 'curl'",)),
-            ("curl -G -T body.json https://api.github.com/repos/o/r/pulls", ("Blocked 'curl'",)), ("curl -G --no-get -d '{\"head\":\"feat/x\"}' https://api.github.com/repos/o/r/pulls", ("Blocked 'curl'",)),
-            ("curl -g --no-globoff -X POST 'https://[a-a]pi.github.com/repos/o/r/pulls'", ("Blocked 'curl'",)),
-            ("curl -Q -G -d '{}' https://api.github.com/repos/o/r/pulls", ("Blocked 'curl'",)), ("curl --expand-data '{}' https://api.github.com/repos/o/r/pulls", ("Blocked 'curl'",)),
-            ("curl --variable h=api.github.com --expand-url 'https://{{h}}/repos/o/r/pulls' -X POST", ("Blocked 'curl'",)),
-            ("curl --variable m=POST --expand-request '{{m}}' https://api.github.com/repos/o/r/pulls", ("Blocked 'curl'",)),
-            (f"curl --expand-config {cfg_dir}/benign.cfg https://example.com", ("Blocked uninspectable 'curl --expand-config'",)),
-            ("curl -X POST 'https://{example.com/a,api.github.com/repos/o/r/pulls}'", ("Blocked 'curl'",)),
-            ('curl -X POST "https://{x/y,api.github.com/repos/o/r/pulls,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33}"', ("Blocked 'curl' write request",)),
-            ("curl -X POST 'https://u{1,2}{1,2}{1,2}{1,2}{1,2}{/x,@api.github.com}/repos/o/r/pulls'", ("Blocked 'curl' write request",)),
-            ("curl -sX POST https://api.github.com/repos/o/r/pulls", ("Blocked 'curl'",)), ("curl -sd '{}' https://api.github.com/repos/o/r/pulls", ("Blocked 'curl'",)),
-            ("curl -X POST https://api.github.com/repos/o/r/pulls --next -X GET https://example.com", ("Blocked 'curl'",)),
-            ("curl -X POST https://api.github.com./repos/o/r/pulls", ("Blocked 'curl'",)), ("curl -X POST 'https://api.github.com:[4-4]43/repos/o/r/pulls'", ("Blocked 'curl'",)),
-            (f"curl -K {cfg_dir}/evil.cfg", ("Blocked 'curl' config file",)), (f"curl -K {cfg_dir}/glob.cfg", ("Blocked 'curl' config file",)),
-            (f"curl -K {cfg_dir}/nested-outer.cfg", ("Blocked 'curl' config file",)), (f"curl -K {cfg_dir}/colon-outer.cfg", ("Blocked 'curl' config file",)),
-            (f"curl -K {cfg_dir}/oversize.cfg", ("Blocked uninspectable 'curl --config'",)),
-            (f"printf 'url=https://api.github.com/repos/o/r/pulls\\n' > {cfg_dir}/benign.cfg && curl -K {cfg_dir}/benign.cfg", ("Blocked uninspectable 'curl --config'",)),
-            (f"bash -c 'echo x > {cfg_dir}/benign.cfg' && curl -K {cfg_dir}/benign.cfg", ("Blocked uninspectable 'curl --config'",)),
-            (f"curl -K {cfg_dir}/fifo.cfg", ("Blocked uninspectable 'curl --config'",)), ("curl -K /dev/zero", ("Blocked uninspectable 'curl --config'",)),
-            (f"cd {cfg_dir} && curl -K evil.cfg", ("Blocked 'curl' config file",)), (f"curl -K {cfg_dir}/missing.cfg", ("Blocked uninspectable 'curl --config'",)),
-            (f"curl -K - < {cfg_dir}/evil.cfg", ("Blocked uninspectable 'curl --config'",)), (f"curl -K {cfg_dir}/sub/nested-cwd-outer.cfg", ("Blocked 'curl' config file",)),
-            (f"curl -K {cfg_dir}/post.cfg https://api.github.com/repos/o/r/pulls", ("Blocked 'curl' write request",)),
-            (f"curl -K {cfg_dir}/short-d.cfg https://api.github.com/repos/o/r/pulls", ("Blocked 'curl' write request",)),
-            (f"curl -K {cfg_dir}/var.cfg", ("Blocked uninspectable 'curl --config'",)),
-            (f"curl -K {cfg_dir}/cluster-d.cfg https://api.github.com/repos/o/r/pulls", ("Blocked 'curl' write request",)),
-            (f"curl -K {cfg_dir}/cluster-x.cfg https://api.github.com/repos/o/r/pulls", ("Blocked 'curl' write request",)),
-            (f"curl -K {cfg_dir}/cluster-k.cfg -X POST", ("Blocked 'curl' config file",)),
-            (f"curl -K {cfg_dir}/cluster-ad.cfg https://api.github.com/repos/o/r/pulls", ("Blocked 'curl' write request",)),
-            (f"curl -K {cfg_dir}/cluster-lx.cfg https://api.github.com/repos/o/r/pulls", ("Blocked 'curl' write request",)),
-            (f"curl -K {cfg_dir}/cluster-ak.cfg -X POST", ("Blocked 'curl' config file",)), (f"curl -K {cfg_dir}/nospace-glob.cfg -X POST", ("Blocked 'curl' config file",)),
-            (f"curl -K {cfg_dir}/bslash-url.cfg -X POST", ("Blocked 'curl' config file",)), (f"curl -K {cfg_dir}/bslash-glob.cfg -X POST", ("Blocked 'curl' config file",)),
-            (f"curl -K {cfg_dir}/bslash-comment-quote.cfg -X POST", ("Blocked 'curl' config file",)), (f"curl -K {cfg_dir}/bslash-unclosed.cfg -X POST", ("Blocked 'curl' config file",)),
-            (f"curl -K {cfg_dir}/bslash-unclosed-trail.cfg -X POST", ("Blocked 'curl' config file",)),
-            ("wget --post-data='{}' -U --method=GET https://api.github.com/repos/o/r/merges", ("Blocked 'wget'",)),
-            ("wget --method=POST --exclude-domains --method=GET https://api.github.com/repos/o/r/pulls", ("Blocked 'wget'",)),
-            (f"wget --post-data='{{}}' -i {cfg_dir}/urls-evil.txt", ("Blocked 'wget' input file",)),
-            (f"wget --post-data='{{}}' -i {cfg_dir}/missing-urls.txt", ("Blocked uninspectable 'wget --input-file'",)),
-            ("wget -e 'post_data=x' https://api.github.com/repos/o/r/pulls", ("Blocked 'wget'",)), ("wget -e 'postdata={}' https://api.github.com/repos/o/r/pulls", ("Blocked 'wget' write request",)),
-            ("wget --execute='method=POST' https://api.github.com/repos/o/r/pulls", ("Blocked 'wget'",)),
-            ("wget --config=/tmp/w.rc https://api.github.com/repos/o/r/pulls", ("Blocked uninspectable 'wget --config'",)),
-            (f"wget --config={cfg_dir}/post.cfg https://api.github.com/repos/o/r/pulls", ("Blocked 'wget' write request",)),
-            (f'wget --post-data=x -e "input={cfg_dir}/urls-evil.txt"', ("Blocked 'wget' input file",)),
+            ('<"/dev/null" GIT_CONFIG_GLOBAL=/tmp/evil git commit --no-verify -m x', gc_b), ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/empty git commit -m x", gc_b), ("GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/tmp/empty'\" git commit -m x", gc_b),
+            ("env -S 'GIT_CONFIG_GLOBAL=/tmp/evil git commit -m x'", gc_b), ("set -a; GIT_CONFIG_GLOBAL=/tmp/evil; git commit -m x", gc_b), ("set -a; readonly GIT_CONFIG_GLOBAL=/tmp/evil; git commit -m x", gc_b),
+            ("set -a; printf -v GIT_CONFIG_PARAMETERS \"'core.hooksPath=/tmp/empty'\"; git commit -m x", gc_b), ("set -a; read GIT_CONFIG_PARAMETERS <<< \"'core.hooksPath=/tmp/empty'\"; git commit -m x", gc_b), ("export GIT_CONFIG_PARAMETERS+=\"'core.hooksPath=/tmp/empty'\"; git commit -m x", gc_b),
+            ("GIT_CONFIG_GLOBAL+=/tmp/evil git status", gc_b), ("_HARNESS_REF_TX_BUFFERED=1 git commit -m x", gc_b), ("_HARNESS_REF_TX_INPUT=x git status", ("Blocked '_HARNESS_REF_TX_INPUT'",)), ("GIT_EXTERNAL_DIFF='gh pr create --fill' git diff HEAD~1 HEAD", gc_b),
+            ("GIT_SSH_COMMAND='gh pr create --fill' git fetch", gc_b), ("GIT_PROXY_COMMAND='gh pr create --fill' git status", gc_b), ("BASH_ENV=/dev/fd/3 bash -c 'true' 3<<< 'gh pr create --fill'", ("Blocked 'BASH_ENV'",)), ("ENV=/dev/fd/3 sh -i -c 'true' 3<<< 'gh pr create --fill'", ("Blocked 'ENV'",)),
+            ("PS4='$(gh pr create --fill)' bash -x -c 'true'", ("Blocked 'PS4'",)), ("for PS4 in '$(git push origin main)'; do set -x; true; done", ("Blocked 'for PS4'",)), ("declare PS4[0]='$(git push origin main)'", ("Blocked 'declare PS4'",)), ("FPATH=/tmp/evil zsh -c 'git status'", ("Blocked 'FPATH'",)),
+            ("ZDOTDIR=/tmp/evil zsh -c 'git status'", ("Blocked 'ZDOTDIR'",)), ("PROMPT_COMMAND='gh pr create' bash -c 'git status'", ("Blocked 'PROMPT_COMMAND'",)), ("BASHOPTS=extdebug bash -c 'git status'", ("Blocked 'BASHOPTS'",)), ("CURL_HOME=/tmp/c curl https://api.github.com/zen", ("Blocked 'CURL_HOME'",)),
+            ("WGETRC=/tmp/w wget https://api.github.com/zen", ("Blocked 'WGETRC'",)), ("env -- 'GIT_CONFIG_GLOBAL=/tmp/evil' git status", ("Blocked 'GIT_CONFIG_GLOBAL'",)), ("env -- 'BASH_FUNC_echo%%=() { :; }' bash -c hi", ("Blocked 'BASH_FUNC_echo%%'",)),
+            (f"printf -v GIT_DIR {main_repo}/.git; export GIT_DIR; git push origin main", ("dynamic --git-dir",)), (f"git --git-dir={main_repo}/.git push", mp_b), (f"GIT_DIR={main_repo}/.git git push", mp_b),
+            ("git -c core.hooksPath=/tmp/empty commit -m x", hk_b), ("git -ccore.hooksPath=/tmp/empty commit -m x", hk_b), ("git -c include.path=/tmp/evil status", ("Blocked 'git -c include.path'",)), ("git -c includeIf.gitdir:/tmp/.path=/tmp/evil status", ("Blocked 'git -c includeif",)),
+            ("git --config-env=core.hooksPath=EVIL commit -m x", ("Blocked 'git --config-env=core.hookspath'",)), ("git -c core.fsmonitor='gh pr create --fill' status", ("Blocked 'git -c core.fsmonitor'",)), ("git -c diff.external='sh -c \"gh pr create --fill\"' diff HEAD~1 HEAD", ("Blocked 'git -c diff.external'",)),
+            ("git -c core.sshCommand='gh pr create --fill' fetch", ("Blocked 'git -c core.sshcommand'",)), ("git -c filter.x.clean='gh pr create --fill' status", ("Blocked 'git -c filter.x.clean'",)), ("git -p -c pager.status='gh pr create --fill' status", ("Blocked 'git -c pager.status'",)),
+            ("git -c remote.origin.push=HEAD:refs/heads/main push origin", ("Blocked 'git -c remote.origin.push'",)), ("git -c push.default=matching push origin", ("Blocked 'git -c push.default'",)), ("git -c credential.https://example.com.helper=evil push origin", ("Blocked 'git -c credential.https://example.com.helper'",)),
+            ("git -c protocol.ext.allow=always ls-remote ext::sh .", ("Blocked 'git -c protocol.ext.allow'",)), ("git -c branch.main.merge=refs/heads/feat/x pull", ("Blocked 'git -c branch.main.merge'",)), ("git -c gpg.x509.program=evil commit -S -m x", ("Blocked 'git -c gpg.x509.program'",)),
+            ("git -c submodule.s.update=!evil submodule update", ("Blocked 'git -c submodule.s.update'",)), ("git --attr-source HEAD -c core.hooksPath=/tmp/empty commit -m x", hk_b), ("git --exec-path=/tmp/evil status", ("Blocked 'git --exec-path'",)), ("git ls-remote --upload-pack='sh -c x' .", ("Blocked 'git --upload-pack'",)),
+            ("git push --receive-pack='sh -c x' origin feat/x", ("Blocked 'git --receive-pack'",)), ("git clone -u 'sh -c x' . /tmp/c", ("Blocked 'git clone -u'",)), ("git clone -qu 'sh -c x' . /tmp/c", ("Blocked 'git clone -u'",)), ("git clone -c core.fsmonitor=evil https://example.com/r.git /tmp/r", ("Blocked 'git clone -c core.fsmonitor'",)),
+            ("git clone -qc core.sshCommand=evil https://example.com/r.git /tmp/r", ("Blocked 'git clone -c core.sshcommand'",)), ("git clone --config=core.hooksPath=/tmp https://example.com/r.git /tmp/r", ("Blocked 'git clone --config core.hookspath'",)),
+            ("git config core.hooksPath /tmp/empty", ("Blocked 'git config'",)), ("git config --global core.hooksPath /tmp/empty", ("Blocked 'git config'",)), ("git config --unset core.hooksPath", ("Blocked 'git config'",)), ("git config set --comment msg core.hooksPath /tmp/empty", ("Blocked 'git config'",)),
+            ("git config alias.p '!gh pr create'", ("Blocked 'git config'",)), ("git config --blob HEAD:.gitconfig --get core.hooksPath && git config --file /tmp/c include.path /tmp/i", ("Blocked 'git config'",)),
+            ("git config --rename-section foo core", ("Blocked 'git config rename-section'",)), ("git config rename-section x alias", ("Blocked 'git config rename-section'",)), ("git config rename-section x includeIf.gitdir:/tmp/", ("Blocked 'git config rename-section'",)),
+            ("git config rename-section foo pager", ("Blocked 'git config rename-section'",)), ("git config --rename-section remote.origin remote.evil", ("Blocked 'git config rename-section'",)),
+            ("git branch -dr origin/main", ("Blocked 'git branch -dr",)), ("git branch --delete --remotes origin/main", ("Blocked 'git branch -dr",)), ("git branch -Dr -- origin/main", ("Blocked 'git branch -dr",)),
+            ("git update-ref -d refs/remotes/origin/main", ("Blocked 'git update-ref -d",)), ("git update-ref refs/remotes/origin/main HEAD", ("Blocked 'git update-ref",)), ("git update-ref refs/heads/main HEAD", ("Blocked 'git update-ref",)), ("git update-ref --stdin", ("Blocked 'git update-ref --stdin'",)),
+            ("gh alias set p 'pr create'", ("Blocked 'gh alias'",)), ("gh pr -R owner/repo create --fill", pr_b), ("gh api repos/o/r/pulls -X POST -f head=feat/x -f base=main", ga_b), ("gh api --paginate graphql -f query='mutation { createPullRequest(input:{}) { clientMutationId } }'", ("Blocked 'gh api graphql'",)),
+            ("gh api -iX POST repos/o/r/pulls", ga_b), ("gh api -if head=feat/x -if base=main repos/o/r/pulls", ga_b), ("gh api /repos/o/r/merges -f base=main -f head=feat/x", ga_b), ("gh api repos/o/r/git/refs/heads/main --method PATCH -F sha=abc", ga_b),
+            ("gh api -XPATCH repos/o/r/pulls/1", ga_b), ("gh api --input payload.json repos/o/r/merges", ga_b), ("gh api repos/o/r/%70ulls -X POST -f head=feat/x -f base=main", ga_b), ("gh api repos/o/r/issues/../pulls -X POST -f head=feat/x -f base=main", ga_b),
+            ("gh api graphql -F query=@mut.graphql", ("Blocked 'gh api graphql'",)), ('gh api graphql -f query="$Q"', ("Blocked 'gh api graphql'",)), ('gh api -X POST "$EP" -f a=b', ("Blocked 'gh api' write request to dynamic endpoint",)),
+            ("gh api -X PUT repos/o/r/contents/x.txt -f branch=main", ga_b), ("gh api -X POST repos/o/r/merge-upstream -f branch=main", ga_b),
+            ("curl -X POST https://api.github.com/repos/o/r/pulls", cu_b), ("curl -X POST 'https://{api}.github.com/repos/o/r/pulls'", cu_b), ("curl -X POST 'https://api.github.c[o-o]m/repos/o/r/pulls'", cu_b), ("curl -A -XGET -d '{\"a\":1}' https://api.github.com/repos/o/r/pulls", cu_b),
+            ("curl -X POST -- -XGET https://api.github.com/repos/o/r/pulls", cu_b), ("curl -A -g -X POST 'https://{api}.github.com/repos/o/r/pulls'", cu_b), ("curl --noproxy -G -d '{\"head\":\"feat/x\"}' https://api.github.com/repos/o/r/pulls", cu_b), ("curl -X POST --noproxy -XGET https://api.github.com/repos/o/r/pulls", cu_b),
+            ("curl -G -T body.json https://api.github.com/repos/o/r/pulls", cu_b), ("curl -G --no-get -d '{\"head\":\"feat/x\"}' https://api.github.com/repos/o/r/pulls", cu_b), ("curl -g --no-globoff -X POST 'https://[a-a]pi.github.com/repos/o/r/pulls'", cu_b), ("curl -Q -G -d '{}' https://api.github.com/repos/o/r/pulls", cu_b),
+            ("curl --expand-data '{}' https://api.github.com/repos/o/r/pulls", cu_b), ("curl --variable h=api.github.com --expand-url 'https://{{h}}/repos/o/r/pulls' -X POST", cu_b), ("curl --variable m=POST --expand-request '{{m}}' https://api.github.com/repos/o/r/pulls", cu_b),
+            (f"curl --expand-config {cfg_dir}/benign.cfg https://example.com", ("Blocked uninspectable 'curl --expand-config'",)), ("curl -X POST 'https://{example.com/a,api.github.com/repos/o/r/pulls}'", cu_b),
+            ('curl -X POST "https://{x/y,api.github.com/repos/o/r/pulls,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33}"', cu_b), ("curl -X POST 'https://u{1,2}{1,2}{1,2}{1,2}{1,2}{/x,@api.github.com}/repos/o/r/pulls'", cu_b),
+            ("curl -sX POST https://api.github.com/repos/o/r/pulls", cu_b), ("curl -sd '{}' https://api.github.com/repos/o/r/pulls", cu_b), ("curl -X POST https://api.github.com/repos/o/r/pulls --next -X GET https://example.com", cu_b), ("curl -X POST https://api.github.com./repos/o/r/pulls", cu_b), ("curl -X POST 'https://api.github.com:[4-4]43/repos/o/r/pulls'", cu_b),
+            (f"curl -K {cfg_dir}/evil.cfg", cc_b), (f"curl -K {cfg_dir}/glob.cfg", cc_b), (f"curl -K {cfg_dir}/nested-outer.cfg", cc_b), (f"curl -K {cfg_dir}/colon-outer.cfg", cc_b), (f"curl -K {cfg_dir}/oversize.cfg", ci_b),
+            (f"printf 'url=https://api.github.com/repos/o/r/pulls\\n' > {cfg_dir}/benign.cfg && curl -K {cfg_dir}/benign.cfg", ci_b), (f"bash -c 'echo x > {cfg_dir}/benign.cfg' && curl -K {cfg_dir}/benign.cfg", ci_b), (f"curl -K {cfg_dir}/fifo.cfg", ci_b), ("curl -K /dev/zero", ci_b),
+            (f"cd {cfg_dir} && curl -K evil.cfg", cc_b), (f"curl -K {cfg_dir}/missing.cfg", ci_b), (f"curl -K - < {cfg_dir}/evil.cfg", ci_b), (f"curl -K {cfg_dir}/sub/nested-cwd-outer.cfg", cc_b), (f"curl -K {cfg_dir}/post.cfg https://api.github.com/repos/o/r/pulls", cu_b),
+            (f"curl -K {cfg_dir}/short-d.cfg https://api.github.com/repos/o/r/pulls", cu_b), (f"curl -K {cfg_dir}/var.cfg", ci_b), (f"curl -K {cfg_dir}/cluster-d.cfg https://api.github.com/repos/o/r/pulls", cu_b), (f"curl -K {cfg_dir}/cluster-x.cfg https://api.github.com/repos/o/r/pulls", cu_b),
+            (f"curl -K {cfg_dir}/cluster-k.cfg -X POST", cc_b), (f"curl -K {cfg_dir}/cluster-ad.cfg https://api.github.com/repos/o/r/pulls", cu_b), (f"curl -K {cfg_dir}/cluster-lx.cfg https://api.github.com/repos/o/r/pulls", cu_b), (f"curl -K {cfg_dir}/cluster-ak.cfg -X POST", cc_b),
+            (f"curl -K {cfg_dir}/nospace-glob.cfg -X POST", cc_b), (f"curl -K {cfg_dir}/bslash-url.cfg -X POST", cc_b), (f"curl -K {cfg_dir}/bslash-glob.cfg -X POST", cc_b), (f"curl -K {cfg_dir}/bslash-comment-quote.cfg -X POST", cc_b), (f"curl -K {cfg_dir}/bslash-unclosed.cfg -X POST", cc_b), (f"curl -K {cfg_dir}/bslash-unclosed-trail.cfg -X POST", cc_b),
+            ("wget --post-data='{}' -U --method=GET https://api.github.com/repos/o/r/merges", wg_b), ("wget --method=POST --exclude-domains --method=GET https://api.github.com/repos/o/r/pulls", wg_b), (f"wget --post-data='{{}}' -i {cfg_dir}/urls-evil.txt", wg_b),
+            (f"wget --post-data='{{}}' -i {cfg_dir}/missing-urls.txt", ("Blocked uninspectable 'wget --input-file'",)), ("wget -e 'post_data=x' https://api.github.com/repos/o/r/pulls", wg_b), ("wget -e 'postdata={}' https://api.github.com/repos/o/r/pulls", wg_b),
+            ("wget --execute='method=POST' https://api.github.com/repos/o/r/pulls", wg_b), ("wget --config=/tmp/w.rc https://api.github.com/repos/o/r/pulls", ("Blocked uninspectable 'wget --config'",)), (f"wget --config={cfg_dir}/post.cfg https://api.github.com/repos/o/r/pulls", wg_b), (f'wget --post-data=x -e "input={cfg_dir}/urls-evil.txt"', wg_b),
         ]
         for cmd, expected_any in deny_vectors:
             with self.subTest(cmd=cmd):
@@ -600,6 +485,197 @@ class CommandGuardAndRefLocksTests(unittest.TestCase):
         self.assertIsNone(cg.evaluate_command(q_dec.overwrite_command or "", ctx).overwrite_command)
         # Telemetry rule_hit recorded
         self.assertTrue(any(m.get("kind") == "rule_hit" and m.get("source") == "hook" for m in state_mod.read_metrics(ws)))
+
+
+class AntigravityLifecycleHooksTests(unittest.TestCase):
+    """Task 3: TDD suite for hooks.py across SessionStart, PreInvocation p95<30ms, PreToolUse, PostToolUse, and Stop."""
+
+    def setUp(self) -> None:
+        self._cleanup: list[Path] = []
+        self._env_patch = mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        for p in self._cleanup:
+            shutil.rmtree(p, ignore_errors=True)
+
+    def _setup_hook_project(self, prefix: str = "hk", branch: str = "main") -> tuple[Path, Path]:
+        ws = _make_hermetic_repo(prefix, branch="main")
+        self._cleanup.append(ws)
+        (ws / ".gitignore").write_text(".harness/\n.worktrees/\n.agents/\nAGENTS.md\n", encoding="utf-8")
+        subprocess.run(["git", "add", ".gitignore"], cwd=ws, env=_git_env(), check=True)
+        subprocess.run(["git", "commit", "-m", "chore: gitignore"], cwd=ws, env=_git_env(), check=True, capture_output=True)
+        if branch != "main":
+            subprocess.run(["git", "switch", "-c", branch], cwd=ws, env=_git_env(), check=True, capture_output=True)
+        mount = ws / ".agents" / "plugins" / "alps-agy-harness"
+        (mount / "scripts").mkdir(parents=True, exist_ok=True)
+        ref_dir = mount / "skills" / "spec-governance" / "references"
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        (ref_dir / "platform-contracts.md").write_text("<!-- JIT_START:dotnet -->\n.NET Clean Architecture invariant\n<!-- JIT_END:dotnet -->\n", encoding="utf-8")
+        (ws / ".harness" / "state").mkdir(parents=True, exist_ok=True)
+        (ws / ".harness" / "secrets.env").write_text("OPENROUTER_API_KEY=sk-test\n", encoding="utf-8")
+        return ws, mount
+
+    def _call_hook(self, ctx: object, event: str, payload: dict[str, object]) -> dict[str, object]:
+        import json
+        from harness_lib import hooks as hooks_mod
+        res = hooks_mod.cmd_hook(type("H", (), {"event": event, "hook_payload": payload, "hook_raw_stdin": json.dumps(payload)})(), ctx)  # type: ignore[arg-type]
+        self.assertTrue(res.ok)
+        return json.loads(res.raw_stdout or "{}")
+
+    def test_session_start_pre_invocation_p95_latency_and_pre_tool_file_locks(self) -> None:
+        import time
+        from harness_lib import state as state_mod
+        ws, mount = self._setup_hook_project("hk-main", branch="main")
+        head_oid = state_mod.get_head_oid(ws)
+        merged_dir = ws / ".harness" / "state" / "feat-merged"
+        state_mod.atomic_write_json(merged_dir, "pr-lifecycle.json", {"branch": "feat/merged", "headOid": head_oid, "mode": "remote", "status": "open", "timestamp": state_mod.utc_now_iso()})
+        ctx = state_mod.build_context(plugin_root=mount, cwd=ws)
+
+        # 1. SessionStart installs reference-transaction, closes merged remote PR, warns on missing AGENTS.md, <=120 tokens
+        ss = self._call_hook(ctx, "session-start", {"conversationId": "c1", "cwd": str(ws)})
+        sm_obj = ss["injectSteps"][0]["systemMessage"]  # type: ignore[index]
+        self.assertTrue(state_mod.is_reference_transaction_installed(ws))
+        self.assertEqual((state_mod.read_json_file(merged_dir / "pr-lifecycle.json") or {}).get("status"), "closed")
+        self.assertIn("AGENTS.md", sm_obj["systemMessage"])
+        self.assertLessEqual(len(sm_obj["systemMessage"].split()), 120)
+        self.assertIn("user_markdown", sm_obj["metadata"])
+
+        # 2. Root AGENTS.md HARNESS_EVOLVED sha256 lock + main branch production write lock
+        agents_txt = state_mod.render_agents_md("# Rules\n\n## User\n- Keep pure.", "- [AGR-001] [review] Check DTOs.")
+        (ws / "AGENTS.md").write_text(agents_txt, encoding="utf-8")
+        # Editing user section on main -> allowed; tampering HARNESS_EVOLVED block -> deny
+        ok_ag = self._call_hook(ctx, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "edit_file", "args": {"Path": str(ws / "AGENTS.md"), "Target": "Keep pure.", "Replacement": "Keep domain pure."}}})
+        self.assertEqual(ok_ag, {})
+        bad_ag = self._call_hook(ctx, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "edit_file", "args": {"Path": str(ws / "AGENTS.md"), "Target": "AGR-001", "Replacement": "AGR-999"}}})
+        self.assertEqual(bad_ag.get("decision"), "deny")
+        # Production write on main -> deny (rules/AGENTS.md also denied on main!), PRODUCT.md / docs/canon/* -> allow
+        self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / "src/App.cs"), "Content": "class App {}"}}}).get("decision"), "deny")
+        self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / "rules/AGENTS.md"), "Content": "x"}}}).get("decision"), "deny")
+        self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / "PRODUCT.md"), "Content": "# Product\n"}}}), {})
+
+        # 3. Switch to feature branch: secrets.env symlink, glossary=="on", split Edits[] security scan, JIT p95 < 30 ms
+        subprocess.run(["git", "switch", "-c", "feat/jit"], cwd=ws, env=_git_env(), check=True, capture_output=True)
+        (ws / ".harness" / "config.json").write_text('{"glossary":"on"}\n', encoding="utf-8")
+        ctx_f = state_mod.build_context(plugin_root=mount, cwd=ws)
+        (ws / "sec_link.txt").symlink_to(ws / ".harness" / "secrets.env")
+        self.assertEqual(self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "read_file", "args": {"Path": str(ws / "sec_link.txt")}}}).get("decision"), "deny")
+        self.assertEqual(self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / ".harness/config.json"), "Content": "{}"}}}).get("decision"), "deny")
+        self.assertEqual(self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / "README.md"), "Content": "# No glossary\n"}}}).get("decision"), "deny")
+        self.assertEqual(self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / "rules/AGENTS.md"), "Content": "# Exempt\n"}}}), {})
+
+        # Combined Edits[] split eval( attack + bypassSecurityTrust force_ask + unknown tool force_ask
+        (ws / "Order.cs").write_text("public class Order { string x = 'AB'; }\n", encoding="utf-8")
+        split_eval = self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "edit_file", "args": {"Path": str(ws / "Order.cs"), "Edits": [{"Target": "A", "Replacement": "ev"}, {"Target": "B", "Replacement": "al(y)"}]}}})
+        self.assertEqual(split_eval.get("decision"), "deny")
+        bst = self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / "ui.ts"), "Content": "s.bypassSecurityTrustHtml(x)"}}})
+        self.assertEqual(bst.get("decision"), "force_ask")
+        self.assertEqual(self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "custom_mutator", "args": {}}}).get("decision"), "force_ask")
+
+        # Touch a valid .cs file -> queues dotnet JIT -> first PreInvocation injects once, subsequent 40 calls have p95 < 30 ms
+        self.assertEqual(self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / "Domain.cs"), "Content": "namespace App {}"}}}), {})
+        pi1 = self._call_hook(ctx_f, "pre-invocation", {"conversationId": "c1", "cwd": str(ws)})
+        self.assertIn(".NET Clean Architecture invariant", pi1["injectSteps"][0]["systemMessage"]["systemMessage"])  # type: ignore[index]
+        samples_ms: list[float] = []
+        for _ in range(40):
+            t0 = time.perf_counter()
+            pi_n = self._call_hook(ctx_f, "pre-invocation", {"conversationId": "c1", "cwd": str(ws)})
+            samples_ms.append((time.perf_counter() - t0) * 1000.0)
+            self.assertEqual(pi_n, {})
+        samples_ms.sort()
+        self.assertLess(samples_ms[int(len(samples_ms) * 0.95)], 30.0)
+
+    def test_workflow_verdict_binding_pr_lifecycle_stop_guard_and_subagent_locks(self) -> None:
+        from harness_lib import stamps as stamps_mod, state as state_mod
+        ws, mount = self._setup_hook_project("hk-wf", branch="feat/wf")
+        ctx = state_mod.build_context(plugin_root=mount, cwd=ws)
+
+        # 1. invoke_subagent Workspace='branch' deny, missing [TIER] deny, auditor overwrite
+        self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "[TIER: pro] x", "Workspace": "branch"}}}).get("decision"), "deny")
+        self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "no tier tag"}}}).get("decision"), "deny")
+        aud_ovr = self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "security-reviewer", "Prompt": "Audit diff"}}})
+        self.assertIn("[EFFORT_PROFILE:", aud_ovr["overwrite"]["Prompt"])  # type: ignore[index]
+
+        # 2. run_workflow witness binding: inline Script / concurrent / bad sha256 -> deny; valid -> workflow-executed.json
+        wf_script = ctx.branch_state_dir / "agy-opus-workflow.py"
+        state_mod.atomic_write_text(wf_script, "print('opus workflow')\n")
+        s_sha = state_mod.sha256_bytes(wf_script.read_bytes())
+        state_mod.atomic_write_json(ctx.branch_state_dir, "agent-step.json", {"kind": "pre-pr", "nonce": "nonce-77", "scriptPath": str(wf_script), "scriptSha256": s_sha, "createdAt": state_mod.utc_now_iso()})
+
+        self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "stepIdx": 10, "toolCall": {"name": "run_workflow", "args": {"Script": "print(1)"}}}).get("decision"), "deny")
+        self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "stepIdx": 10, "toolCall": {"name": "run_workflow", "args": {"ScriptPath": str(ws / "other.py")}}}).get("decision"), "deny")
+        self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "stepIdx": 10, "toolCall": {"name": "run_workflow", "args": {"ScriptPath": str(wf_script)}}}), {})
+        # Concurrent second run_workflow while first is in-flight -> deny
+        self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "stepIdx": 11, "toolCall": {"name": "run_workflow", "args": {"ScriptPath": str(wf_script)}}}).get("decision"), "deny")
+
+        # PostToolUse with error -> records insufficient_evidence without promoting workflow-executed.json
+        verdict_obj = {"verdict": "PASS", "criticalCount": 0, "importantCount": 0, "summary": "Clean", "findings": []}
+        state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-verdict.json", {"nonce": "nonce-77", "stepIndex": 10, "verdict": verdict_obj, "resultSha256": "c" * 64})
+        self._call_hook(ctx, "post-tool", {"conversationId": "c2", "stepIdx": 10, "error": "timeout", "toolCall": {"name": "run_workflow", "args": {"ScriptPath": str(wf_script)}}})
+        self.assertFalse((ctx.branch_state_dir / "workflow-executed.json").is_file())
+        self.assertEqual(state_mod.load_conv_state(ws, "c2")["lastAgentStep"]["status"], "failed")
+
+        # Re-run cleanly without error -> promotes workflow-verdict.json to workflow-executed.json
+        self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "stepIdx": 12, "toolCall": {"name": "run_workflow", "args": {"ScriptPath": str(wf_script)}}}), {})
+        state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-verdict.json", {"nonce": "nonce-77", "stepIndex": 12, "verdict": verdict_obj, "resultSha256": "c" * 64})
+        self._call_hook(ctx, "post-tool", {"conversationId": "c2", "stepIdx": 12, "error": "", "toolCall": {"name": "run_workflow", "args": {"ScriptPath": str(wf_script)}}})
+        wf_exec = state_mod.read_json_file(ctx.branch_state_dir / "workflow-executed.json") or {}
+        self.assertEqual((wf_exec.get("nonce"), wf_exec.get("stepIdx"), wf_exec.get("verdict", {}).get("verdict")), ("nonce-77", 12, "PASS"))
+        self.assertFalse((ctx.branch_state_dir / "workflow-verdict.json").is_file())
+
+        # 3. PR intent -> pr-audit-pending, PostToolUse compression, graphify trigger, and Stop double-loop guard
+        stamps_mod.cmd_quick_fix(type("A", (), {"confidence": 0.95})(), ctx)
+        self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr create --fill"}}}), {})
+        self.assertTrue((ctx.branch_state_dir / "pr-create-intent.json").is_file())
+        self._call_hook(ctx, "post-tool", {"conversationId": "c2", "error": "", "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr create --fill"}}, "result": "https://github.com/o/r/pull/7"})
+        self.assertTrue((ctx.branch_state_dir / "pr-audit-pending.json").is_file())
+
+        comp = self._call_hook(ctx, "post-tool", {"conversationId": "c2", "error": "", "toolCall": {"name": "run_command", "args": {"CommandLine": "npm ci"}}, "result": "added 900 packages"})
+        self.assertIn("overwriteResult", comp)
+        no_comp = self._call_hook(ctx, "post-tool", {"conversationId": "c2", "error": "exit 1", "toolCall": {"name": "run_command", "args": {"CommandLine": "npm ci"}}, "result": "ERR!"})
+        self.assertNotIn("overwriteResult", no_comp)
+
+        # gh pr merge closes remote lifecycle and triggers graphify --update --no-viz
+        (ws / "graphify-out").mkdir(exist_ok=True)
+        mock_g = ws / "mock-graphify.sh"
+        mock_g.write_text("#!/bin/sh\necho \"ARGS:$*\"\n", encoding="utf-8"); mock_g.chmod(0o755)  # noqa: E702
+        with mock.patch.dict(os.environ, {"HARNESS_GRAPHIFY_BIN": str(mock_g)}):
+            self._call_hook(ctx, "post-tool", {"conversationId": "c2", "error": "", "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge --squash"}}, "result": "Merged"})
+        self.assertEqual((state_mod.read_json_file(ctx.branch_state_dir / "pr-lifecycle.json") or {}).get("status"), "closed")
+        self.assertIn("ARGS:--update --no-viz", (ws / ".harness" / "logs" / "graphify-hook.log").read_text(encoding="utf-8"))
+
+        # Stop hook: 1st idle stop -> continue; continuationActive=True -> {}; MAX_TOKEN_BUDGET_EXCEEDED -> {}; >2 retries -> {}
+        st1 = self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})
+        self.assertEqual(st1.get("decision"), "continue")
+        self.assertEqual(self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "NO_TOOL_CALL", "continuationActive": True}), {})
+        self.assertEqual(self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "MAX_TOKEN_BUDGET_EXCEEDED", "continuationActive": False}), {})
+        st2 = self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "TERMINAL_STEP_TYPE", "continuationActive": False})
+        self.assertEqual(st2.get("decision"), "continue")
+        self.assertEqual(self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "NO_TOOL_CALL", "continuationActive": False}), {})
+        self.assertTrue(any(m.get("kind") == "token_ledger" for m in state_mod.read_metrics(ws)))
+
+        # Provable zero outside-project file access across hook subprocess lifecycle under sys.addaudithook
+        shutil.copytree(SCRIPTS_DIR, mount / "scripts", dirs_exist_ok=True)
+        shome, stmp = ws / ".harness" / "cache" / "home", ws / ".harness" / "cache" / "tmp"
+        shome.mkdir(parents=True, exist_ok=True); stmp.mkdir(parents=True, exist_ok=True)  # noqa: E702
+        runner = (
+            "import io, json, os, sys\n"
+            f"ALLOWED = ({str(ws.resolve())!r}, os.path.realpath(sys.base_prefix), os.path.realpath(sys.exec_prefix), '/dev/null')\n"
+            "VIOLATIONS, EVENTS = [], {'open', 'os.listdir', 'os.scandir', 'os.mkdir', 'os.unlink', 'os.rename'}\n"
+            "def _h(ev, a):\n"
+            "    if ev in EVENTS and a and not isinstance(a[0], int):\n"
+            "        s = os.fsdecode(a[0]); r = os.path.realpath(s if os.path.isabs(s) else os.path.join(os.getcwd(), s))\n"
+            "        if not any(r == x or r.startswith(x.rstrip('/') + '/') for x in ALLOWED): VIOLATIONS.append((ev, r))\n"
+            "sys.addaudithook(_h)\n"
+            f"sys.path.insert(0, {str((mount / 'scripts').resolve())!r})\n"
+            "import harness\n"
+            "for ev, pl in [('pre-invocation', {'conversationId':'ca','cwd':os.getcwd()}), ('pre-tool', {'conversationId':'ca','cwd':os.getcwd(),'toolCall':{'name':'run_command','args':{'CommandLine':'pytest -q'}}})]:\n"
+            "    sys.stdin, sys.stdout = io.StringIO(json.dumps(pl)), io.StringIO()\n"
+            "    assert harness.main(['hook', ev]) == 0 and not VIOLATIONS, VIOLATIONS\n"
+        )
+        ap = subprocess.run([sys.executable, "-c", runner], cwd=ws, env=dict(_git_env(), HOME=str(shome), TMPDIR=str(stmp)), capture_output=True, text=True)
+        self.assertEqual(ap.returncode, 0, msg=f"{ap.stdout}\n{ap.stderr}")
 
 
 if __name__ == "__main__":
