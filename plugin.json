@@ -1,0 +1,18 @@
+{
+  "name": "alps-agy-harness",
+  "displayName": "Alps Antigravity Engineering Harness",
+  "version": "1.2.3",
+  "description": "Project-scoped deterministic engineering, security, Clean Architecture, incremental mutation, and token-economy harness for Google Antigravity.",
+  "suggestedPrompts": [
+    "Run harness doctor to verify project scope, providers, and fixed context budget",
+    "Validate PLAN.md and initialize parallel phase worktrees and context capsules",
+    "Run pre-pr-run quality and incremental mutation gates for the active branch"
+  ],
+  "author": {
+    "name": "Alps Engineering"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aparlak88/alps-agy-harness"
+  }
+}

@@ -1,0 +1,24 @@
+# Self-hosting root AGENTS.md leak prevention (plugin's rules/AGENTS.md remains tracked)
+/AGENTS.md
+
+# Project-scoped plugin mount, runtime state, and parallel phase worktrees
+.agents/plugins/
+.harness/
+.worktrees/
+
+# Local engineering documents & specifications
+SPEC.md
+PLAN.md
+harness_analysis.md
+docs/canon/
+docs/superpowers/
+docs/walkthroughs/
+docs/parking-lot.md
+
+# Python & OS ephemeral artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+.DS_Store

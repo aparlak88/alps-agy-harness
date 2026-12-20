@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 
@@ -284,6 +286,123 @@ class LiveRuntimeGoldenFixturesTests(unittest.TestCase):
                 "call_mcp_tool",
             },
         )
+
+
+class RootManifestsAndGitignoreTests(unittest.TestCase):
+    def test_gitignore_excludes_root_agents_and_local_artifacts_but_tracks_rules_agents(self) -> None:
+        ignored_paths = [
+            "AGENTS.md",
+            ".agents/plugins/alps-agy-harness/plugin.json",
+            ".harness/config.json",
+            ".harness/secrets.env",
+            ".worktrees/faz-1-hooks-security/plugin.json",
+            "SPEC.md",
+            "PLAN.md",
+            "harness_analysis.md",
+            "docs/canon/glossary.md",
+            "docs/superpowers/specs/design.md",
+            "docs/walkthroughs/2026-12-20-demo.md",
+            "docs/parking-lot.md",
+        ]
+        for rel in ignored_paths:
+            proc = subprocess.run(
+                ["git", "check-ignore", "-q", rel],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"Expected ignored: {rel}")
+
+        not_ignored = ["rules/AGENTS.md", "plugin.json", "hooks.json", "mcp_config.json"]
+        for rel in not_ignored:
+            proc = subprocess.run(
+                ["git", "check-ignore", "-q", rel],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, msg=f"Expected tracked: {rel}")
+
+    def test_plugin_json_strict_antigravity_schema_without_logo(self) -> None:
+        data = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        allowed_keys = {
+            "name",
+            "description",
+            "logo",
+            "suggestedPrompts",
+            "displayName",
+            "version",
+            "author",
+            "homepage",
+            "repository",
+            "disabled",
+        }
+        self.assertTrue(set(data.keys()).issubset(allowed_keys))
+        self.assertEqual(data["name"], "alps-agy-harness")
+        self.assertNotIn("logo", data)
+        self.assertLessEqual(len(data.get("suggestedPrompts", [])), 3)
+
+    def test_mcp_config_json_strict_schema_and_no_graphify(self) -> None:
+        data = json.loads((REPO_ROOT / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(data.keys()), {"mcpServers"})
+        servers = data["mcpServers"]
+        self.assertIn("alps-jev", servers)
+        self.assertNotIn("alps-graphify", servers)
+        allowed_server_keys = {
+            "command",
+            "args",
+            "env",
+            "cwd",
+            "url",
+            "headers",
+            "disabled",
+            "variables",
+        }
+        for srv_name, cfg in servers.items():
+            self.assertTrue(set(cfg.keys()).issubset(allowed_server_keys), msg=srv_name)
+        self.assertEqual(servers["alps-jev"]["args"], ["./scripts/run-jev-mcp.py"])
+        if "alps-xcodebuild" in servers:
+            self.assertIs(servers["alps-xcodebuild"].get("disabled"), True)
+
+    def test_hooks_json_structure_and_shell_fail_closed_envelopes(self) -> None:
+        data = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(data.keys()), {"alps-agy-harness"})
+        spec = data["alps-agy-harness"]
+        for flat_event in ("SessionStart", "PreInvocation", "Stop"):
+            self.assertIsInstance(spec[flat_event], list)
+            self.assertEqual(len(spec[flat_event]), 1)
+            self.assertEqual(spec[flat_event][0]["timeout"], 30)
+
+        self.assertEqual(spec["PreToolUse"][0]["matcher"], "*")
+        self.assertEqual(spec["PreToolUse"][0]["hooks"][0]["timeout"], 30)
+        self.assertEqual(spec["PostToolUse"][0]["matcher"], "run_command|run_workflow")
+        self.assertEqual(spec["PostToolUse"][0]["hooks"][0]["timeout"], 30)
+
+        # Simulate missing python3 binary (empty PATH) -> must exit 0 with valid fail-closed JSON
+        cmds = {
+            "SessionStart": spec["SessionStart"][0]["command"],
+            "PreInvocation": spec["PreInvocation"][0]["command"],
+            "PreToolUse": spec["PreToolUse"][0]["hooks"][0]["command"],
+            "PostToolUse": spec["PostToolUse"][0]["hooks"][0]["command"],
+            "Stop": spec["Stop"][0]["command"],
+        }
+        for event_name, cmd in cmds.items():
+            proc = subprocess.run(
+                ["/bin/sh", "-c", cmd],
+                cwd=REPO_ROOT,
+                env={"PATH": "/nonexistent"},
+                input="{}",
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, msg=event_name)
+            parsed = json.loads(proc.stdout)
+            if event_name == "PreToolUse":
+                self.assertEqual(parsed["decision"], "deny")
+            elif event_name == "SessionStart":
+                self.assertIn("injectSteps", parsed)
+            else:
+                self.assertEqual(parsed, {})
 
 
 if __name__ == "__main__":
