@@ -50,7 +50,14 @@ def record_integrity(main_project_root: Path, config_sha256: Optional[str] = Non
 def detect_project_profile(main_project_root: Path, cli_path: Path) -> tuple[list[str], list[str], list[str]]:
     """Detect project tech stacks, directory layers, and verified quiet-wrapped build/test commands."""
     stacks, layers, commands = [], [], []
-    cli_rel = os.path.relpath(str(cli_path), str(main_project_root)).replace(os.sep, "/") if state_mod.is_path_within(main_project_root, cli_path) else str(cli_path)
+    p_manifest = state_mod.read_json_file(main_project_root / "plugin.json") or {}
+    if len(cli_path.parts) >= 5 and cli_path.parts[-5:-2] == (".agents", "plugins", "alps-agy-harness"):
+        cli_rel = ".agents/plugins/alps-agy-harness/scripts/harness.py"
+    elif p_manifest.get("name") == "alps-agy-harness" and (main_project_root / "scripts" / "harness.py").is_file():
+        cli_rel = "scripts/harness.py"
+    else:
+        raw_rel = os.path.relpath(str(cli_path), str(main_project_root)).replace(os.sep, "/") if state_mod.is_path_within(main_project_root, cli_path) else str(cli_path)
+        cli_rel = ".agents/plugins/alps-agy-harness/scripts/harness.py" if raw_rel.startswith(".worktrees/") else raw_rel
     qp = f"python3 {cli_rel} quiet"
     if any((main_project_root / m).is_file() for m in ("pyproject.toml", "setup.py", "requirements.txt")) or (main_project_root / "tests").is_dir():
         stacks.append("Python 3")

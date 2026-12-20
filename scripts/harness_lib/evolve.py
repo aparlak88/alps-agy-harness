@@ -197,7 +197,7 @@ def _close_branch_lifecycle(ctx: HarnessContext, branch: str, mode: str, direct_
 
     footprint = compute_code_footprint(ctx, branch)
     lat_vals = [float(m.get("durationMs", 0)) for m in pr_metrics if m.get("kind") == "hook_latency_ms"]
-    pre_inv = [float(m.get("durationMs", 0)) for m in pr_metrics if m.get("kind") == "hook_latency_ms" and m.get("event") == "PreInvocation"]
+    pre_inv = [float(m.get("durationMs", 0)) for m in pr_metrics if m.get("kind") == "hook_latency_ms" and m.get("event") in ("PreInvocation", "pre-invocation")]
     hook_lat = {"count": len(lat_vals), "p50": _percentile(lat_vals, 50), "p95": _percentile(lat_vals, 95), "preInvocationP95": _percentile(pre_inv, 95)}
     ledger = _aggregate_per_pr_token_ledger(ctx, branch, footprint["netLocDelta"], pr_metrics, advance_cursor=True)
     rule_hits: dict[str, int] = {}

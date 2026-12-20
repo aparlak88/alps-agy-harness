@@ -925,6 +925,8 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
         _clear_step_files(state_dir)
         _save_rounds_state(state_dir, kind, _fresh_rounds_state(kind, ctx.config, source=source, archived_cycles=prev_cycles))
         agent_step, wf_exec, witness_has_verdict = None, None, False
+        if not (getattr(args, "prepare", False) or getattr(args, "record_file", None) or getattr(args, "record_stdin", False)):
+            return GateResult(ok=True, gate="review", summary=f"rounds-reset kind={kind}")
     rounds_state, load_err = _load_rounds_state(state_dir, kind, ctx.config, source=source)
     if rounds_state is None: return GateResult(ok=False, gate="review", summary=load_err, next_cmd=f"python3 {ctx.cli_path} review --kind {kind} --reset-rounds")
     has_pending = (isinstance(agent_step, dict) and agent_step.get("kind") == kind) or (isinstance(wf_exec, dict) and wf_exec.get("kind") == kind)
