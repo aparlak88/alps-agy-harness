@@ -320,8 +320,7 @@ def cmd_doctor(args: Any, ctx: HarnessContext) -> GateResult:
         if fix_err:
             return GateResult(ok=False, gate="doctor", summary=f"fix-failed:{fix_err}", details=[fix_err], data={"fixActions": fix_actions})
         if ctx.is_valid_scope and (ctx.harness_dir / "config.json").is_file():
-            new_cfg, new_sha = config_mod.load_config(ctx.main_project_root)
-            ctx = dataclasses.replace(ctx, config=new_cfg, config_sha256=new_sha)
+            ctx = dataclasses.replace(ctx, config_sha256=config_mod.compute_config_sha256((ctx.harness_dir / "config.json").read_bytes()))
     report = run_doctor_checks(ctx)
     if fix_actions:
         report["fixActions"] = fix_actions

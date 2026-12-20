@@ -429,6 +429,9 @@ def incremental_decision(workspace: Path, prof: dict[str, Any], tool_files: Sequ
         pl = plan_groups(root, prof, workdir_relative(workspace, root, tool_files))
         if "error" in pl:
             return {**out, "fullReason": "group plan error: " + pl["error"]}
+        bad_unmapped = [u["file"] for u in (pl.get("unmappedFiles") or []) if str(u.get("reason") or "") in ("no project", "project not in any group")]
+        if bad_unmapped:
+            return {**out, "fullReason": "unmapped production files: " + ", ".join(bad_unmapped[:8])}
         cur_pairs = {(g["name"], normalize_rel_path(os.path.relpath(str((root / f).resolve()), str(workspace)))) for g in pl["groups"] for u in g["units"] for f in u["files"]}
         group_info = {g["name"]: g for g in pl["groups"]}
     else:

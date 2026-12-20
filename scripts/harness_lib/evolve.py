@@ -207,7 +207,7 @@ def _close_branch_lifecycle(ctx: HarnessContext, branch: str, mode: str, direct_
             rule_hits[rid] = rule_hits.get(rid, 0) + 1
 
     base_ref = state_mod.resolve_base_branch(ctx.workspace)
-    is_merged = bool(base_ref and target_oid != "UNBORN" and state_mod.run_git(ctx.workspace, ["merge-base", "--is-ancestor", target_oid, base_ref]).returncode == 0)
+    is_merged = bool((base_ref and target_oid != "UNBORN" and state_mod.run_git(ctx.workspace, ["merge-base", "--is-ancestor", target_oid, base_ref]).returncode == 0) or mode == "remote" or (isinstance(lc, dict) and lc.get("merged") is True))
     if is_merged or direct_cli:
         state_mod.append_metric(ctx.main_project_root, "code_footprint", footprint)
         state_mod.append_metric(ctx.main_project_root, "token_ledger", ledger)
@@ -288,18 +288,21 @@ def _next_agr_number(ctx: HarnessContext, current_rules: Sequence[dict[str, str]
     for rec in _read_evolution_log(ctx.main_project_root):
         nums.extend(int(n) for n in re.findall(r"\bAGR-(\d{3,})\b", json.dumps(rec)))
     return max(nums, default=0) + 1
-def _rule_birth_merges_and_last_metric_idx(ctx: HarnessContext) -> tuple[dict[str, int], int]:
+def _rule_birth_merges_and_last_state(ctx: HarnessContext) -> tuple[dict[str, int], int, Optional[list[str]]]:
     evo_log = _read_evolution_log(ctx.main_project_root)
     rolled_back = {str(r["targetEvolutionId"]) for r in evo_log if r.get("action") == "rollback" and r.get("targetEvolutionId")}
     births: dict[str, int] = {}
     last_metric_idx = 0
+    last_cmds: Optional[list[str]] = None
     for rec in evo_log:
         if rec.get("action") == "apply" and rec.get("evolutionId") not in rolled_back and rec.get("target") == "AGENTS.md":
             m_cnt = int(rec.get("closedMergesAtApply", 0) or 0)
             for rid in (rec.get("addedRuleIds") or []):
                 births[str(rid).upper()] = m_cnt
             last_metric_idx = max(last_metric_idx, int(rec.get("metricsCountAtApply", 0) or 0))
-    return births, last_metric_idx
+            if isinstance(rec.get("detectedCommands"), list):
+                last_cmds = [str(x) for x in rec["detectedCommands"]]
+    return births, last_metric_idx, last_cmds
 def _build_agents_md_proposal(ctx: HarnessContext, metrics: Sequence[dict[str, Any]]) -> dict[str, Any]:
     agents_path = ctx.main_project_root / "AGENTS.md"
     evo_max = int(ctx.config.get("budgets", {}).get("evolvedSectionMaxBytes", 3072))
@@ -309,7 +312,7 @@ def _build_agents_md_proposal(ctx: HarnessContext, metrics: Sequence[dict[str, A
     sp = state_mod.split_agents_md(base_txt)
     user_sec = sp.user_section if sp.marker_valid else base_txt
     existing = _parse_evolved_rules(sp.evolved_inner if sp.marker_valid else "")
-    births, last_agents_metric_idx = _rule_birth_merges_and_last_metric_idx(ctx)
+    births, last_agents_metric_idx, last_cmds = _rule_birth_merges_and_last_state(ctx)
 
     closed_idxs = [i for i, m in enumerate(metrics) if m.get("kind") == "lifecycle_closed"]
     win_start = (closed_idxs[len(closed_idxs) - stale_win - 1] + 1) if len(closed_idxs) > stale_win else 0
@@ -349,7 +352,9 @@ def _build_agents_md_proposal(ctx: HarnessContext, metrics: Sequence[dict[str, A
             kept.append(item)
 
     recent_metrics = metrics[last_agents_metric_idx:]
-    seen_low = {r["text"].lower() for r in kept}
+    seen_low = {r["text"].lower() for r in kept} | {r["text"].lower() for r in removed}
+    lessons_file = ctx.main_project_root / "docs" / "canon" / "lessons.md"
+    lessons_low = lessons_file.read_text(encoding="utf-8", errors="replace").lower() if lessons_file.is_file() else ""
     escaped_dims: list[str] = []
     for m in recent_metrics:
         if m.get("kind") in ("escapeCount", "lifecycle_closed"):
@@ -359,12 +364,13 @@ def _build_agents_md_proposal(ctx: HarnessContext, metrics: Sequence[dict[str, A
         candidates.append(("review", "Co-locate vertical slice handlers and value objects; avoid <35-line production nano-files."))
     if sum(1 for m in recent_metrics if m.get("kind") == "pre_pr_catch" and (int(m.get("criticalCount", 0)) + int(m.get("importantCount", 0))) > 0) >= 2:
         candidates.append(("review", "Run pre-commit self-audit against recurring Pre-PR round-1 boundary findings before review."))
-    if existed:
-        _, _, det_cmds = doctor_mod.detect_project_profile(ctx.main_project_root, ctx.cli_path)
+    _, _, det_cmds = doctor_mod.detect_project_profile(ctx.main_project_root, ctx.cli_path)
+    if existed and last_cmds is not None and det_cmds != last_cmds:
         for dc in det_cmds:
             tail_cmd = dc.split(" -- ", 1)[-1].strip()
-            if "<" not in tail_cmd and tail_cmd not in user_sec and all(tail_cmd.lower() not in s for s in seen_low):
-                candidates.append(("review", f"Run verified suite `{tail_cmd}` via harness quiet before stamping Pre-PR."))
+            cand_txt = f"Run verified suite `{tail_cmd}` via harness quiet before stamping Pre-PR."
+            if "<" not in tail_cmd and tail_cmd not in user_sec and cand_txt.lower() not in lessons_low:
+                candidates.append(("review", cand_txt))
 
     next_num = _next_agr_number(ctx, existing)
     added: list[dict[str, str]] = []
@@ -425,6 +431,8 @@ def validate_proposal_security_floor(proposal: Mapping[str, Any], current_config
             if "prAuditorFullDimensions" in rev_patch:
                 if not set(current_config.get("review", {}).get("prAuditorFullDimensions") or [1, 3, 4]).issubset(set(rev_patch.get("prAuditorFullDimensions") or [])):
                     return False, "untouchable-security-floor-dimension-ratchet-relaxation"
+            if current_config.get("review", {}).get("prAuditorMode") == "full" and rev_patch.get("prAuditorMode") == "hybrid":
+                return False, "untouchable-security-floor-prAuditorMode-relaxation"
     return True, ""
 def _write_agents_md_clean(ctx: HarnessContext, content: str, op_id: str, commit_msg: str) -> tuple[bool, str]:
     agents_path = ctx.main_project_root / "AGENTS.md"
@@ -546,6 +554,7 @@ def cmd_evolve(args: Any, ctx: HarnessContext) -> GateResult:
                 prevEvolvedInner=sp_cur.evolved_inner if (cur_existed and sp_cur.has_markers) else "",
                 prevUserSha256=state_mod.sha256_text(sp_cur.user_section),
                 addedRuleIds=[str(r["ruleId"]).upper() for r in (prop.get("addedRules") or []) if isinstance(r, dict) and r.get("ruleId")],
+                detectedCommands=doctor_mod.detect_project_profile(ctx.main_project_root, ctx.cli_path)[2],
             )
         elif prop.get("kind") == "config" or prop.get("target") == ".harness/config.json":
             cp = ctx.harness_dir / "config.json"

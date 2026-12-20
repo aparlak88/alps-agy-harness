@@ -167,12 +167,14 @@ class MutationEngineTests(_Faz3TestCase):
         for rel_d in ("src/Core", "src/Trivial", "src/Pers", "tests/Unit", "tests/Integ"):
             (backend / rel_d).mkdir(parents=True, exist_ok=True)
         (backend / "App.slnx").write_text("<Solution/>\n", encoding="utf-8")
-        for p in ("src/Core/Core.csproj", "src/Trivial/Trivial.csproj", "src/Pers/Pers.csproj", "tests/Unit/Unit.csproj", "tests/Integ/Integ.csproj"):
+        for p in ("src/Core/Core.csproj", "src/Trivial/Trivial.csproj", "src/Pers/Pers.csproj", "src/Ungrouped/Ungrouped.csproj", "tests/Unit/Unit.csproj", "tests/Integ/Integ.csproj"):
+            (backend / p).parent.mkdir(parents=True, exist_ok=True)
             (backend / p).write_text("<Project/>\n", encoding="utf-8")
         (backend / "src/Core/A.cs").write_text("public class A { public int Add(int x) { return x + 1; } }\n", encoding="utf-8")
         (backend / "src/Core/B.cs").write_text("public class B { public int Sub(int x) { return x - 1; } }\n", encoding="utf-8")
         (backend / "src/Trivial/Dto.cs").write_text("public record OrderDto(string Id) { public int Version { get; init; } = 1; }\n", encoding="utf-8")
         (backend / "src/Pers/P.cs").write_text("public class P { public int Save(int x) { return x * 2; } }\n", encoding="utf-8")
+        (backend / "src/Ungrouped/U.cs").write_text("public class U { public int Calc(int x) { return x + 7; } }\n", encoding="utf-8")
         (backend / "tests/Unit/ATests.cs").write_text("public class ATests {}\n", encoding="utf-8")
         (backend / "tests/Integ/PTests.cs").write_text("public class PTests {}\n", encoding="utf-8")
         subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
@@ -273,6 +275,17 @@ class MutationEngineTests(_Faz3TestCase):
             subprocess.run(["git", "commit", "-m", "test: remove PTests"], cwd=ws, env=env, check=True, capture_output=True)
             self.assertTrue(cmd_mutation(_mut_args(auto_stamp=True), self._ctx(ws)).ok)
             self.assertEqual(calls_log.read_text(encoding="utf-8").strip().splitlines(), ["cwd=Pers proj=Pers mutate=**/P.cs"])
+
+            # 6b. Modifying a .cs file in a pre-existing ungrouped project AFTER baseline MUST fail config error, NEVER stamp carried PASS (F3-R2-I1)
+            with open(backend / "src/Ungrouped/U.cs", "a", encoding="utf-8") as fh:
+                fh.write("// ungrouped edit\n")
+            subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
+            subprocess.run(["git", "commit", "-m", "feat: edit ungrouped U.cs"], cwd=ws, env=env, check=True, capture_output=True)
+            unmapped_inc = cmd_mutation(_mut_args(auto_stamp=True), self._ctx(ws))
+            self.assertFalse(unmapped_inc.ok)
+            self.assertIn("unmapped", " ".join(unmapped_inc.details).lower())
+            subprocess.run(["git", "checkout", "main", "--", "backend/src/Ungrouped/U.cs"], cwd=ws, env=env, check=True)
+            subprocess.run(["git", "commit", "-m", "chore: revert ungrouped U.cs"], cwd=ws, env=env, check=True, capture_output=True)
 
             # 7. --incremental refuses silent fallback to full without burning consecutiveErrors
             stamp_path.unlink()
