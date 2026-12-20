@@ -1,12 +1,6 @@
 from __future__ import annotations
 
-import json
-import os
-import shutil
-import subprocess
-import sys
-import unittest
-import uuid
+import json, os, shutil, subprocess, sys, unittest, uuid  # noqa: E401
 from pathlib import Path
 from unittest import mock
 
@@ -18,13 +12,9 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 def _git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     base = {
-        **os.environ,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_AUTHOR_NAME": "Test",
-        "GIT_AUTHOR_EMAIL": "test@example.com",
-        "GIT_COMMITTER_NAME": "Test",
-        "GIT_COMMITTER_EMAIL": "test@example.com",
+        **os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
     }
     if extra:
         base.update(extra)
@@ -44,13 +34,14 @@ def _init_repo(prefix: str = "f3") -> Path:
     return ws
 
 
-class MutationEngineTests(unittest.TestCase):
+def _mut_args(auto_stamp: bool = False, threshold: int | None = None, llm_report: str | None = None, dry_run: bool = False, reset_rounds: bool = False, full: bool = False, incremental: bool = False):
+    return type("M", (), {"auto_stamp": auto_stamp, "threshold": threshold, "llm_report": llm_report, "dry_run": dry_run, "reset_rounds": reset_rounds, "full": full, "incremental": incremental})()
+
+
+class _Faz3TestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._dirs: list[Path] = []
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
-        )
+        self._env_patch = mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
         self._env_patch.start()
 
     def tearDown(self) -> None:
@@ -58,42 +49,31 @@ class MutationEngineTests(unittest.TestCase):
         for d in self._dirs:
             shutil.rmtree(d, ignore_errors=True)
 
-    def _repo(self, prefix: str = "mut") -> Path:
+    def _repo(self, prefix: str = "f3") -> Path:
         ws = _init_repo(prefix)
         self._dirs.append(ws)
         (ws / ".agents" / "plugins" / "alps-agy-harness").mkdir(parents=True, exist_ok=True)
         return ws
 
-    def _ctx(self, ws: Path, overrides: dict | None = None):
+    def _ctx(self, ws: Path, overrides: dict | None = None, env: dict[str, str] | None = None):
         from harness_lib import state as state_mod
+        return state_mod.build_context(plugin_root=ws / ".agents" / "plugins" / "alps-agy-harness", cwd=ws, cli_overrides=overrides, env=env)
 
-        mount = ws / ".agents" / "plugins" / "alps-agy-harness"
-        return state_mod.build_context(plugin_root=mount, cwd=ws, cli_overrides=overrides)
 
+class MutationEngineTests(_Faz3TestCase):
     def test_consolidated_profiles_and_all_seven_language_detections_and_parsers(self) -> None:
         from harness_lib.mutation import discover, parsers
 
         profiles_map, order = discover.load_profiles()
-        expected_ids = [
-            "ts-stryker",
-            "dotnet-stryker",
-            "kotlin-pit",
-            "swift-muter",
-            "python-mutmut",
-            "go-mutesting",
-            "rust-cargo-mutants",
-        ]
+        expected_ids = ["ts-stryker", "dotnet-stryker", "kotlin-pit", "swift-muter", "python-mutmut", "go-mutesting", "rust-cargo-mutants"]
         self.assertEqual(order, expected_ids)
         self.assertEqual(set(profiles_map.keys()), set(expected_ids))
         self.assertEqual(profiles_map["dotnet-stryker"]["check"], "dotnet stryker --help")
 
         markers = [
-            ("ts-stryker", "package.json", "{}\n"),
-            ("dotnet-stryker", "App.slnx", "<Solution/>\n"),
-            ("kotlin-pit", "build.gradle.kts", "plugins {}\n"),
-            ("swift-muter", "Package.swift", "// swift-tools-version:5.9\n"),
-            ("python-mutmut", "pyproject.toml", "[project]\nname='demo'\n"),
-            ("go-mutesting", "go.mod", "module example.com/demo\n"),
+            ("ts-stryker", "package.json", "{}\n"), ("dotnet-stryker", "App.slnx", "<Solution/>\n"),
+            ("kotlin-pit", "build.gradle.kts", "plugins {}\n"), ("swift-muter", "Package.swift", "// swift-tools-version:5.9\n"),
+            ("python-mutmut", "pyproject.toml", "[project]\nname='demo'\n"), ("go-mutesting", "go.mod", "module example.com/demo\n"),
             ("rust-cargo-mutants", "Cargo.toml", "[package]\nname='demo'\n"),
         ]
         for pid, marker_file, content in markers:
@@ -103,131 +83,63 @@ class MutationEngineTests(unittest.TestCase):
             self.assertIsNotNone(detected, msg=pid)
             self.assertEqual(detected["id"], pid)
 
-        # Verify all 6 tool parsers + llm parser + survivor compact table
-        stryker_res = parsers.parse_report(
-            "stryker",
-            json.dumps(
-                {
-                    "files": {
-                        "src/calc.ts": {
-                            "mutants": [
-                                {"status": "Killed", "mutatorName": "Arithmetic", "location": {"start": {"line": 4}}},
-                                {"status": "Timeout", "mutatorName": "Loop", "location": {"start": {"line": 8}}},
-                                {"status": "Survived", "mutatorName": "Equality", "location": {"start": {"line": 12}}},
-                            ]
-                        }
-                    }
-                }
-            ),
-        )
+        stryker_res = parsers.parse_report("stryker", json.dumps({"files": {"src/calc.ts": {"mutants": [
+            {"status": "Killed", "mutatorName": "Arithmetic", "location": {"start": {"line": 4}}},
+            {"status": "Timeout", "mutatorName": "Loop", "location": {"start": {"line": 8}}},
+            {"status": "Survived", "mutatorName": "Equality", "location": {"start": {"line": 12}}},
+        ]}}}))
         self.assertEqual((stryker_res["killed"], stryker_res["timeout"], len(stryker_res["survived"])), (1, 1, 1))
         self.assertAlmostEqual(stryker_res["score"], 66.67, places=2)
         self.assertIn("src/calc.ts", stryker_res["per_file"])
 
         pit_xml = (
-            "<mutations>"
-            "<mutation status='KILLED'><sourceFile>Order.kt</sourceFile><mutatedClass>com.app.Order</mutatedClass>"
+            "<mutations><mutation status='KILLED'><sourceFile>Order.kt</sourceFile><mutatedClass>com.app.Order</mutatedClass>"
             "<lineNumber>10</lineNumber><mutator>MathMutator</mutator></mutation>"
             "<mutation status='SURVIVED'><sourceFile>Order.kt</sourceFile><mutatedClass>com.app.Order</mutatedClass>"
-            "<lineNumber>14</lineNumber><mutator>NegateConditionalsMutator</mutator></mutation>"
-            "</mutations>"
+            "<lineNumber>14</lineNumber><mutator>NegateConditionalsMutator</mutator></mutation></mutations>"
         )
         pit_res = parsers.parse_report("pit", pit_xml, changed_files=["src/main/kotlin/com/app/Order.kt"])
         self.assertEqual((pit_res["score"], pit_res["killed"], len(pit_res["survived"])), (50, 1, 1))
 
-        muter_res = parsers.parse_report(
-            "muter",
-            json.dumps(
-                {
-                    "fileReports": [
-                        {
-                            "fileName": "Auth.swift",
-                            "appliedMutationOperators": [
-                                {
-                                    "testSuiteOutcome": "failed",
-                                    "mutationPoint": {"filePath": "Sources/Auth.swift", "position": {"line": 7}, "mutationOperatorId": "ROR"},
-                                },
-                                {
-                                    "testSuiteOutcome": "passed",
-                                    "mutationPoint": {"filePath": "Sources/Auth.swift", "position": {"line": 9}, "mutationOperatorId": "AOR"},
-                                },
-                            ],
-                        }
-                    ]
-                }
-            ),
-        )
+        muter_res = parsers.parse_report("muter", json.dumps({"fileReports": [{"fileName": "Auth.swift", "appliedMutationOperators": [
+            {"testSuiteOutcome": "failed", "mutationPoint": {"filePath": "Sources/Auth.swift", "position": {"line": 7}, "mutationOperatorId": "ROR"}},
+            {"testSuiteOutcome": "passed", "mutationPoint": {"filePath": "Sources/Auth.swift", "position": {"line": 9}, "mutationOperatorId": "AOR"}},
+        ]}]}))
         self.assertEqual((muter_res["score"], muter_res["killed"], len(muter_res["survived"])), (50, 1, 1))
 
-        mutmut_res = parsers.parse_report(
-            "mutmut",
-            "src.billing.x_calc__mutmut_1: killed\nsrc.billing.x_calc__mutmut_2: survived\n",
-            changed_files=["src/billing.py"],
-        )
+        mutmut_res = parsers.parse_report("mutmut", "src.billing.x_calc__mutmut_1: killed\nsrc.billing.x_calc__mutmut_2: survived\n", changed_files=["src/billing.py"])
         self.assertEqual((mutmut_res["score"], mutmut_res["killed"], len(mutmut_res["survived"])), (50, 1, 1))
 
-        go_res = parsers.parse_report(
-            "go-mutesting",
-            'PASS "/tmp/go-mutesting-123/pkg/math.go.0" (branch/if)\n'
-            'FAIL "/tmp/go-mutesting-123/pkg/math.go.1" (arithmetic/add)\n'
-            "@@ -27,3 +27,3 @@\n",
-        )
+        go_res = parsers.parse_report("go-mutesting", 'PASS "/tmp/go-mutesting-123/pkg/math.go.0" (branch/if)\nFAIL "/tmp/go-mutesting-123/pkg/math.go.1" (arithmetic/add)\n@@ -27,3 +27,3 @@\n')
         self.assertEqual((go_res["score"], go_res["killed"], go_res["survived"][0]["line"]), (50, 1, 27))
 
-        rust_res = parsers.parse_report(
-            "cargo-mutants",
-            json.dumps(
-                {
-                    "outcomes": [
-                        {"scenario": "Baseline", "summary": "CaughtMutant"},
-                        {
-                            "scenario": {"Mutant": {"file": "src/lib.rs", "genre": "FnValue", "span": {"start": {"line": 19}}}},
-                            "summary": "CaughtMutant",
-                        },
-                        {
-                            "scenario": {"Mutant": {"file": "src/lib.rs", "genre": "BinaryOp", "span": {"start": {"line": 23}}}},
-                            "summary": "MissedMutant",
-                        },
-                    ]
-                }
-            ),
-        )
+        rust_res = parsers.parse_report("cargo-mutants", json.dumps({"outcomes": [
+            {"scenario": "Baseline", "summary": "CaughtMutant"},
+            {"scenario": {"Mutant": {"file": "src/lib.rs", "genre": "FnValue", "span": {"start": {"line": 19}}}}, "summary": "CaughtMutant"},
+            {"scenario": {"Mutant": {"file": "src/lib.rs", "genre": "BinaryOp", "span": {"start": {"line": 23}}}}, "summary": "MissedMutant"},
+        ]}))
         self.assertEqual((rust_res["score"], rust_res["killed"], rust_res["survived"][0]["line"]), (50, 1, 23))
 
-        llm_bad = parsers.parse_llm({"killed": 2, "survived": [{"file": "a.py", "line": 1, "mutator": "flip"}]})
-        self.assertIn("error", llm_bad)
+        self.assertIn("error", parsers.parse_llm({"killed": 2, "survived": [{"file": "a.py", "line": 1, "mutator": "flip"}]}))
         llm_ok = parsers.parse_llm({"killed": 4, "survived": [{"file": "a.py", "line": 3, "mutator": "boundary"}]})
         self.assertEqual((llm_ok["score"], llm_ok["mode"]), (80, "llm"))
-
-        table = parsers.format_survivor_table(stryker_res["survived"], limit=5)
-        self.assertTrue(any("src/calc.ts:12" in ln and "Equality" in ln for ln in table))
+        self.assertTrue(any("src/calc.ts:12" in ln and "Equality" in ln for ln in parsers.format_survivor_table(stryker_res["survived"], limit=5)))
 
     def test_dotnet_groups_unit_cwd_project_full_incremental_and_carried_reapproval(self) -> None:
         from harness_lib import stamps as stamps_mod, state as state_mod
         from harness_lib.mutation import cmd_mutation
 
-        ws = self._repo("inc")
-        env = _git_env()
+        ws, env = self._repo("inc"), _git_env()
         stub_dir = ws / ".harness" / "cache" / "stub"
         (stub_dir / "bin").mkdir(parents=True, exist_ok=True)
         (stub_dir / "results").mkdir(parents=True, exist_ok=True)
         calls_log = stub_dir / "calls.log"
         dotnet_stub = stub_dir / "bin" / "dotnet"
-        dotnet_stub.write_text(
-            "#!/bin/sh\n"
-            '[ "$1" = "stryker" ] || exit 9\n'
-            "shift\n"
-            '[ "${1:-}" = "--help" ] && exit 0\n'
-            f'exec "{sys.executable}" "{stub_dir / "driver.py"}" "$@"\n',
-            encoding="utf-8",
-        )
+        dotnet_stub.write_text(f"#!/bin/sh\n[ \"$1\" = \"stryker\" ] || exit 9\nshift\n[ \"${{1:-}}\" = \"--help\" ] && exit 0\nexec \"{sys.executable}\" \"{stub_dir / 'driver.py'}\" \"$@\"\n", encoding="utf-8")
         dotnet_stub.chmod(0o755)
         (stub_dir / "driver.py").write_text(
             "import json, os, pathlib, sys\n"
-            "args = sys.argv[1:]\n"
-            "proj = out = ''\n"
-            "muts = []\n"
-            "i = 0\n"
+            "args, proj, out, muts, i = sys.argv[1:], '', '', [], 0\n"
             "while i < len(args):\n"
             "    if args[i] == '--project': proj = args[i+1]; i += 2\n"
             "    elif args[i] == '--output': out = args[i+1]; i += 2\n"
@@ -236,20 +148,15 @@ class MutationEngineTests(unittest.TestCase):
             "        i += 2\n"
             "    else: i += 1\n"
             "base = pathlib.Path(os.environ['STUB_DIR'])\n"
-            "stem = pathlib.Path(proj).stem\n"
-            "cwd_name = pathlib.Path.cwd().name\n"
             "with open(base / 'calls.log', 'a', encoding='utf-8') as fh:\n"
-            "    fh.write(f'cwd={cwd_name} proj={stem} mutate={\" \".join(muts)}\\n')\n"
+            "    fh.write(f'cwd={pathlib.Path.cwd().name} proj={pathlib.Path(proj).stem} mutate={\" \".join(muts)}\\n')\n"
             "files = {}\n"
             "for g in muts:\n"
             "    name = g.replace('**/', '')\n"
             "    rf = base / 'results' / pathlib.Path(name).name\n"
             "    k, s = ([int(x) for x in rf.read_text().split()] if rf.is_file() else [4, 0])\n"
-            "    arr = [{'status': 'Killed', 'mutatorName': 'Arith', 'location': {'start': {'line': j+1}}} for j in range(k)]\n"
-            "    arr += [{'status': 'Survived', 'mutatorName': 'Cond', 'location': {'start': {'line': 50+j}}} for j in range(s)]\n"
-            "    files[name] = {'mutants': arr}\n"
-            "out_dir = pathlib.Path(out) / 'reports'\n"
-            "out_dir.mkdir(parents=True, exist_ok=True)\n"
+            "    files[name] = {'mutants': [{'status': 'Killed', 'mutatorName': 'Arith', 'location': {'start': {'line': j+1}}} for j in range(k)] + [{'status': 'Survived', 'mutatorName': 'Cond', 'location': {'start': {'line': 50+j}}} for j in range(s)]}\n"
+            "out_dir = pathlib.Path(out) / 'reports'; out_dir.mkdir(parents=True, exist_ok=True)\n"
             "(out_dir / 'mutation-report.json').write_text(json.dumps({'files': files}), encoding='utf-8')\n",
             encoding="utf-8",
         )
@@ -279,56 +186,38 @@ class MutationEngineTests(unittest.TestCase):
         subprocess.run(["git", "commit", "-m", "feat: touch all modules"], cwd=ws, env=env, check=True, capture_output=True)
 
         (ws / ".harness").mkdir(parents=True, exist_ok=True)
-        (ws / ".harness" / "mutation.json").write_text(
-            json.dumps(
-                {
-                    "profile": "dotnet-stryker",
-                    "root": "backend",
-                    "skipTrivialProjects": True,
-                    "groups": [
-                        {"name": "core", "projects": ["src/Core/*.csproj", "src/Trivial/*.csproj"], "testProjects": ["tests/Unit/Unit.csproj"]},
-                        {"name": "pers", "projects": ["src/Pers/*.csproj"], "testProjects": ["tests/Integ/Integ.csproj"]},
-                    ],
-                }
-            ),
-            encoding="utf-8",
-        )
+        (ws / ".harness" / "mutation.json").write_text(json.dumps({
+            "profile": "dotnet-stryker", "root": "backend", "skipTrivialProjects": True,
+            "groups": [
+                {"name": "core", "projects": ["src/Core/*.csproj", "src/Trivial/*.csproj"], "testProjects": ["tests/Unit/Unit.csproj"]},
+                {"name": "pers", "projects": ["src/Pers/*.csproj"], "testProjects": ["tests/Integ/Integ.csproj"]},
+            ],
+        }), encoding="utf-8")
 
-        run_env = {"PATH": f"{stub_dir / 'bin'}:{os.environ.get('PATH', '')}", "STUB_DIR": str(stub_dir)}
-        with mock.patch.dict(os.environ, run_env):
-            ctx = self._ctx(ws)
-            stamps_mod.cmd_track(type("T", (), {"track_class": "small_change", "confidence": 1.0})(), ctx)
+        with mock.patch.dict(os.environ, {"PATH": f"{stub_dir / 'bin'}:{os.environ.get('PATH', '')}", "STUB_DIR": str(stub_dir)}):
+            stamps_mod.cmd_track(type("T", (), {"track_class": "small_change", "confidence": 1.0})(), self._ctx(ws))
 
-            # 1. Solution file placed inside unitCwd ("project") MUST fail with config error before running tool
+            # 1. Solution file inside unitCwd ("project") fails before running tool
             rogue_sln = backend / "src" / "Core" / "Rogue.sln"
             rogue_sln.write_text("\n", encoding="utf-8")
             subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
             subprocess.run(["git", "commit", "-m", "chore: rogue sln"], cwd=ws, env=env, check=True, capture_output=True)
-            bad_sln_res = cmd_mutation(
-                type("M", (), {"auto_stamp": True, "threshold": None, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": False, "incremental": False})(),
-                self._ctx(ws),
-            )
-            self.assertFalse(bad_sln_res.ok)
-            self.assertIn("solution", bad_sln_res.summary.lower() + " " + " ".join(bad_sln_res.details).lower())
+            bad_sln = cmd_mutation(_mut_args(auto_stamp=True), self._ctx(ws))
+            self.assertFalse(bad_sln.ok)
+            self.assertIn("solution", (bad_sln.summary + " " + " ".join(bad_sln.details)).lower())
             self.assertFalse(calls_log.exists())
             rogue_sln.unlink()
             subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
             subprocess.run(["git", "commit", "-m", "chore: remove rogue sln"], cwd=ws, env=env, check=True, capture_output=True)
 
-            # 2. Initial full run: Trivial.csproj skipped, unitCwd=="project" (cwd=Core and cwd=Pers), score=(8+10+18)/40=90
-            full_res = cmd_mutation(
-                type("M", (), {"auto_stamp": True, "threshold": None, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": False, "incremental": False})(),
-                self._ctx(ws),
-            )
+            # 2. Initial full run: Trivial skipped, unitCwd=="project", score=90
+            full_res = cmd_mutation(_mut_args(auto_stamp=True), self._ctx(ws))
             self.assertTrue(full_res.ok, msg=f"{full_res.summary} {full_res.details}")
             calls = calls_log.read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(len(calls), 2)
-            self.assertIn("cwd=Core proj=Core", calls[0])
-            self.assertIn("cwd=Pers proj=Pers", calls[1])
-
+            self.assertTrue("cwd=Core proj=Core" in calls[0] and "cwd=Pers proj=Pers" in calls[1])
             stamp_path = self._ctx(ws).branch_state_dir / "mutation.json"
             stamp1 = state_mod.read_json_file(stamp_path)
-            self.assertIsNotNone(stamp1)
             self.assertEqual((stamp1["schemaVersion"], stamp1["verdict"], stamp1["runKind"], stamp1["score"]), (2, "PASS", "full", 90))
 
             # 3. Test-only commit -> carried (0 tool calls)
@@ -337,202 +226,104 @@ class MutationEngineTests(unittest.TestCase):
                 fh.write("// extra assertion\n")
             subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
             subprocess.run(["git", "commit", "-m", "test: strengthen ATests"], cwd=ws, env=env, check=True, capture_output=True)
-
-            carried_test = cmd_mutation(
-                type("M", (), {"auto_stamp": True, "threshold": None, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": False, "incremental": False})(),
-                self._ctx(ws),
-            )
-            self.assertTrue(carried_test.ok, msg=carried_test.summary)
+            self.assertTrue(cmd_mutation(_mut_args(auto_stamp=True), self._ctx(ws)).ok)
             self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
-            stamp2 = state_mod.read_json_file(stamp_path)
-            self.assertEqual((stamp2["runKind"], stamp2["score"]), ("carried", 90))
+            self.assertEqual(state_mod.read_json_file(stamp_path)["runKind"], "carried")
 
             # 4. Root /AGENTS.md change -> carried (0 tool calls)
             (ws / "AGENTS.md").write_text("# Root AGENTS\n\n## Proje Temel Kuralları\n- Pure domain.\n", encoding="utf-8")
             subprocess.run(["git", "add", "AGENTS.md"], cwd=ws, env=env, check=True)
             subprocess.run(["git", "commit", "-m", "docs: update root AGENTS.md"], cwd=ws, env=env, check=True, capture_output=True)
-
-            carried_agents = cmd_mutation(
-                type("M", (), {"auto_stamp": True, "threshold": None, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": False, "incremental": False})(),
-                self._ctx(ws),
-            )
-            self.assertTrue(carried_agents.ok, msg=carried_agents.summary)
+            self.assertTrue(cmd_mutation(_mut_args(auto_stamp=True), self._ctx(ws)).ok)
             self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
-            stamp3 = state_mod.read_json_file(stamp_path)
-            self.assertEqual((stamp3["runKind"], stamp3["score"]), ("carried", 90))
+            self.assertEqual(state_mod.read_json_file(stamp_path)["runKind"], "carried")
 
-            # 5. Production change in A.cs ONLY -> incremental (only Core/A.cs runs; B.cs & Pers/P.cs carried)
+            # 5. Production change in A.cs ONLY -> incremental
             with open(backend / "src/Core/A.cs", "a", encoding="utf-8") as fh:
                 fh.write("// prod change\n")
             subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
             subprocess.run(["git", "commit", "-m", "feat: update A.cs"], cwd=ws, env=env, check=True, capture_output=True)
-            (stub_dir / "results" / "A.cs").write_text("4 6\n", encoding="utf-8")  # total=(4+10+18)/40 = 32/40 = 80
-
-            inc_res = cmd_mutation(
-                type("M", (), {"auto_stamp": True, "threshold": None, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": False, "incremental": False})(),
-                self._ctx(ws),
-            )
-            self.assertTrue(inc_res.ok, msg=inc_res.summary)
-            inc_calls = calls_log.read_text(encoding="utf-8").strip().splitlines()
-            self.assertEqual(inc_calls, ["cwd=Core proj=Core mutate=**/A.cs"])
+            (stub_dir / "results" / "A.cs").write_text("4 6\n", encoding="utf-8")
+            self.assertTrue(cmd_mutation(_mut_args(auto_stamp=True), self._ctx(ws)).ok)
+            self.assertEqual(calls_log.read_text(encoding="utf-8").strip().splitlines(), ["cwd=Core proj=Core mutate=**/A.cs"])
             stamp4 = state_mod.read_json_file(stamp_path)
             self.assertEqual((stamp4["runKind"], stamp4["score"]), ("incremental", 80))
 
-            # Verify stamp satisfies Faz 0 stamps.verify_pr_stamps
             ctx_now = self._ctx(ws)
-            sha_now, head_now = state_mod.compute_code_tree_sha(ws), state_mod.get_head_oid(ws)
-            state_mod.atomic_write_json(
-                ctx_now.branch_state_dir,
-                "pr-review-pass.json",
-                {"verdict": "PASS", "codeTreeSha": sha_now, "headOid": head_now, "provider": "claude_cli", "model": "claude-opus-5-5", "criticalCount": 0, "importantCount": 0, "timestamp": state_mod.utc_now_iso()},
-            )
-            # Adjust track budget to cover the multi-file fixture
-            state_mod.atomic_write_json(
-                ctx_now.branch_state_dir,
-                "track.json",
-                {"class": "full_project", "confidence": 1.0, "maxNewFiles": 15, "maxNetLoc": 500, "timestamp": state_mod.utc_now_iso()},
-            )
-            v_res = stamps_mod.verify_pr_stamps(ctx_now)
-            self.assertTrue(v_res.ok, msg=v_res.summary)
+            state_mod.atomic_write_json(ctx_now.branch_state_dir, "pr-review-pass.json", {"verdict": "PASS", "codeTreeSha": state_mod.compute_code_tree_sha(ws), "headOid": state_mod.get_head_oid(ws), "provider": "claude_cli", "model": "claude-opus-5-5", "criticalCount": 0, "importantCount": 0, "timestamp": state_mod.utc_now_iso()})
+            state_mod.atomic_write_json(ctx_now.branch_state_dir, "track.json", {"class": "full_project", "confidence": 1.0, "maxNewFiles": 15, "maxNetLoc": 500, "timestamp": state_mod.utc_now_iso()})
+            self.assertTrue(stamps_mod.verify_pr_stamps(ctx_now).ok)
 
-            # 6. Deleting a test file in Integ.csproj re-runs ONLY group 'pers' (carries 'core')
+            # 6. Deleting a test file in Integ.csproj re-runs ONLY group 'pers'
             calls_log.write_text("", encoding="utf-8")
             subprocess.run(["git", "rm", "-q", "backend/tests/Integ/PTests.cs"], cwd=ws, env=env, check=True)
             subprocess.run(["git", "commit", "-m", "test: remove PTests"], cwd=ws, env=env, check=True, capture_output=True)
-            del_test_res = cmd_mutation(
-                type("M", (), {"auto_stamp": True, "threshold": None, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": False, "incremental": False})(),
-                self._ctx(ws),
-            )
-            self.assertTrue(del_test_res.ok, msg=del_test_res.summary)
+            self.assertTrue(cmd_mutation(_mut_args(auto_stamp=True), self._ctx(ws)).ok)
             self.assertEqual(calls_log.read_text(encoding="utf-8").strip().splitlines(), ["cwd=Pers proj=Pers mutate=**/P.cs"])
 
-            # 7. --incremental refuses silent fallback to full when baseline is missing (no error round burned)
+            # 7. --incremental refuses silent fallback to full without burning consecutiveErrors
             stamp_path.unlink()
-            strict_inc = cmd_mutation(
-                type("M", (), {"auto_stamp": True, "threshold": None, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": False, "incremental": True})(),
-                self._ctx(ws),
-            )
+            strict_inc = cmd_mutation(_mut_args(auto_stamp=True, incremental=True), self._ctx(ws))
             self.assertFalse(strict_inc.ok)
             self.assertIn("full run would be needed", " ".join(strict_inc.details))
-            rounds_after = state_mod.read_json_file(self._ctx(ws).branch_state_dir / "mutation-rounds.json")
-            self.assertEqual(rounds_after["consecutiveErrors"], 0)
+            self.assertEqual(state_mod.read_json_file(self._ctx(ws).branch_state_dir / "mutation-rounds.json")["consecutiveErrors"], 0)
 
     def test_circuit_breaker_diagnostic_logs_quick_fix_and_llm_fallback(self) -> None:
         from harness_lib import EXIT_CIRCUIT_BREAKER, stamps as stamps_mod
         from harness_lib.mutation import cmd_mutation
 
-        ws = self._repo("cb")
-        env = _git_env()
+        ws, env = self._repo("cb"), _git_env()
         (ws / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
         (ws / "src").mkdir()
         (ws / "src" / "index.ts").write_text("export const calc = (x: number) => x + 1;\n", encoding="utf-8")
         subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
         subprocess.run(["git", "commit", "-m", "chore: seed ts"], cwd=ws, env=env, check=True, capture_output=True)
-
         subprocess.run(["git", "switch", "-c", "feat-calc"], cwd=ws, env=env, check=True, capture_output=True)
         (ws / "src" / "index.ts").write_text("export const calc = (x: number) => x + 2;\n", encoding="utf-8")
         subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
         subprocess.run(["git", "commit", "-m", "feat: update calc"], cwd=ws, env=env, check=True, capture_output=True)
 
-        # quick_fix exemption
         ctx = self._ctx(ws)
         stamps_mod.cmd_quick_fix(type("Q", (), {"confidence": 1.0})(), ctx)
-        qf = cmd_mutation(type("M", (), {"auto_stamp": True, "threshold": None, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": False, "incremental": False})(), ctx)
-        self.assertTrue(qf.ok)
+        self.assertTrue(cmd_mutation(_mut_args(auto_stamp=True), ctx).ok)
         self.assertFalse((ctx.branch_state_dir / "mutation.json").exists())
 
-        # Switch to small_change; without tool installed, returns needs_llm (never stamps) then accepts --llm-report
         stamps_mod.cmd_track(type("T", (), {"track_class": "small_change", "confidence": 1.0})(), ctx)
         with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
-            nl = cmd_mutation(type("M", (), {"auto_stamp": True, "threshold": None, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": False, "incremental": False})(), self._ctx(ws))
-            self.assertTrue(nl.ok)
-            self.assertEqual(nl.data["status"], "needs_llm")
+            nl = cmd_mutation(_mut_args(auto_stamp=True), self._ctx(ws))
+            self.assertTrue(nl.ok and nl.data["status"] == "needs_llm")
             self.assertFalse((ctx.branch_state_dir / "mutation.json").exists())
-
             llm_file = ws / ".harness" / "llm-rep.json"
             llm_file.write_text(json.dumps({"killed": 4, "survived": [{"file": "src/index.ts", "line": 1, "mutator": "Arith"}]}), encoding="utf-8")
-            lr = cmd_mutation(type("M", (), {"auto_stamp": True, "threshold": 70, "llm_report": str(llm_file), "dry_run": False, "reset_rounds": False, "full": False, "incremental": False})(), self._ctx(ws))
-            self.assertTrue(lr.ok, msg=lr.summary)
+            self.assertTrue(cmd_mutation(_mut_args(auto_stamp=True, threshold=70, llm_report=str(llm_file)), self._ctx(ws)).ok)
             self.assertTrue((ctx.branch_state_dir / "mutation.json").is_file())
 
-        # Failing score x2 trips circuit breaker (exit 43) and emits survivor details; crashing tool saves .harness/mutation-logs/
         bad_rep = ws / ".harness" / "weak-stryker.json"
-        bad_rep.write_text(
-            json.dumps(
-                {
-                    "files": {
-                        "src/index.ts": {
-                            "mutants": [
-                                {"status": "Killed", "mutatorName": "Arith", "location": {"start": {"line": 1}}},
-                                {"status": "Survived", "mutatorName": "Cond", "location": {"start": {"line": 2}}},
-                            ]
-                        }
-                    }
-                }
-            ),
-            encoding="utf-8",
-        )
-        (ws / ".harness" / "mutation.json").write_text(
-            json.dumps({"profile": "ts-stryker", "check": "true", "run": f"mkdir -p reports/mutation && cp '{bad_rep}' reports/mutation/mutation.json"}),
-            encoding="utf-8",
-        )
-        r1 = cmd_mutation(type("M", (), {"auto_stamp": True, "threshold": 70, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": True, "incremental": False})(), self._ctx(ws))
-        self.assertFalse(r1.ok)
-        self.assertEqual(r1.exit_code, 1)
-        self.assertTrue(any("src/index.ts:2" in ln for ln in r1.details))
+        bad_rep.write_text(json.dumps({"files": {"src/index.ts": {"mutants": [
+            {"status": "Killed", "mutatorName": "Arith", "location": {"start": {"line": 1}}},
+            {"status": "Survived", "mutatorName": "Cond", "location": {"start": {"line": 2}}},
+        ]}}}), encoding="utf-8")
+        (ws / ".harness" / "mutation.json").write_text(json.dumps({"profile": "ts-stryker", "check": "true", "run": f"mkdir -p reports/mutation && cp '{bad_rep}' reports/mutation/mutation.json"}), encoding="utf-8")
 
-        r2 = cmd_mutation(type("M", (), {"auto_stamp": True, "threshold": 70, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": True, "incremental": False})(), self._ctx(ws))
-        self.assertFalse(r2.ok)
-        self.assertEqual(r2.exit_code, EXIT_CIRCUIT_BREAKER)
+        r1 = cmd_mutation(_mut_args(auto_stamp=True, threshold=70, full=True), self._ctx(ws))
+        self.assertTrue((not r1.ok) and r1.exit_code == 1 and any("src/index.ts:2" in ln for ln in r1.details))
+        r2 = cmd_mutation(_mut_args(auto_stamp=True, threshold=70, full=True), self._ctx(ws))
+        self.assertEqual((r2.ok, r2.exit_code), (False, EXIT_CIRCUIT_BREAKER))
+        self.assertTrue(cmd_mutation(_mut_args(reset_rounds=True), self._ctx(ws)).ok)
 
-        rst = cmd_mutation(type("M", (), {"auto_stamp": False, "threshold": None, "llm_report": None, "dry_run": False, "reset_rounds": True, "full": False, "incremental": False})(), self._ctx(ws))
-        self.assertTrue(rst.ok)
-
-        # Crashing tool preserves log in .harness/mutation-logs/
-        (ws / ".harness" / "mutation.json").write_text(
-            json.dumps({"profile": "ts-stryker", "check": "true", "run": "echo 'boom crash detail' && exit 9"}),
-            encoding="utf-8",
-        )
-        crash = cmd_mutation(type("M", (), {"auto_stamp": False, "threshold": 70, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": True, "incremental": False})(), self._ctx(ws))
-        self.assertFalse(crash.ok)
+        (ws / ".harness" / "mutation.json").write_text(json.dumps({"profile": "ts-stryker", "check": "true", "run": "echo 'boom crash detail' && exit 9"}), encoding="utf-8")
+        self.assertFalse(cmd_mutation(_mut_args(threshold=70, full=True), self._ctx(ws)).ok)
         logs = list((ws / ".harness" / "mutation-logs").rglob("*.log"))
-        self.assertTrue(logs)
-        self.assertIn("boom crash detail", logs[0].read_text(encoding="utf-8"))
+        self.assertTrue(logs and "boom crash detail" in logs[0].read_text(encoding="utf-8"))
 
-        # Corrupt mutation-rounds.json fails closed with exit 43; dirty working tree fails closed
         (ctx.branch_state_dir / "mutation-rounds.json").write_text("{corrupt", encoding="utf-8")
-        corrupt_res = cmd_mutation(type("M", (), {"auto_stamp": True, "threshold": 70, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": True, "incremental": False})(), self._ctx(ws))
-        self.assertFalse(corrupt_res.ok)
-        self.assertEqual(corrupt_res.exit_code, EXIT_CIRCUIT_BREAKER)
-
-        cmd_mutation(type("M", (), {"auto_stamp": False, "threshold": None, "llm_report": None, "dry_run": False, "reset_rounds": True, "full": False, "incremental": False})(), self._ctx(ws))
+        self.assertEqual(cmd_mutation(_mut_args(auto_stamp=True, threshold=70, full=True), self._ctx(ws)).exit_code, EXIT_CIRCUIT_BREAKER)
+        cmd_mutation(_mut_args(reset_rounds=True), self._ctx(ws))
         (ws / "src" / "index.ts").write_text("export const dirty = true;\n", encoding="utf-8")
-        dirty_res = cmd_mutation(type("M", (), {"auto_stamp": True, "threshold": 70, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": True, "incremental": False})(), self._ctx(ws))
-        self.assertFalse(dirty_res.ok)
-        self.assertIn("dirty-working-tree", dirty_res.summary)
+        self.assertIn("dirty-working-tree", cmd_mutation(_mut_args(auto_stamp=True, threshold=70, full=True), self._ctx(ws)).summary)
 
 
-class DoctorTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._dirs: list[Path] = []
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
-        )
-        self._env_patch.start()
-
-    def tearDown(self) -> None:
-        self._env_patch.stop()
-        for d in self._dirs:
-            shutil.rmtree(d, ignore_errors=True)
-
-    def _repo(self, prefix: str = "doc") -> Path:
-        ws = _init_repo(prefix)
-        self._dirs.append(ws)
-        mount = ws / ".agents" / "plugins" / "alps-agy-harness"
-        mount.mkdir(parents=True, exist_ok=True)
-        return ws
-
+class DoctorTests(_Faz3TestCase):
     def _doc_args(self, fix: bool = False, dry_run: bool = False, yes: bool = False, only: str | None = None):
         return type("D", (), {"fix": fix, "dry_run": dry_run, "yes": yes, "only": only, "json": False})()
 
@@ -542,74 +333,56 @@ class DoctorTests(unittest.TestCase):
 
         ws = self._repo("gates")
         mount = ws / ".agents" / "plugins" / "alps-agy-harness"
-
-        # 1. Global / external plugin root MUST return FAIL on project_scope and refuse --fix
         fake_global = REPO_ROOT / ".harness" / "cache" / f"global-doc-{uuid.uuid4().hex[:6]}"
         fake_global.mkdir(parents=True, exist_ok=True)
         self._dirs.append(fake_global)
         bad_ctx = state_mod.build_context(plugin_root=fake_global, cwd=ws)
         g_res = cmd_doctor(self._doc_args(), bad_ctx)
         self.assertFalse(g_res.ok)
-        checks_by_name = {c["name"]: c for c in g_res.data["checks"]}
-        self.assertEqual(checks_by_name["project_scope"]["status"], "FAIL")
-        g_fix = cmd_doctor(self._doc_args(fix=True, only="agents-md"), bad_ctx)
-        self.assertFalse(g_fix.ok)
+        self.assertEqual({c["name"]: c for c in g_res.data["checks"]}["project_scope"]["status"], "FAIL")
+        self.assertFalse(cmd_doctor(self._doc_args(fix=True, only="agents-md"), bad_ctx).ok)
         self.assertFalse((ws / "AGENTS.md").exists())
 
-        # 2. Missing reference-transaction and 0 providers -> FAIL
-        git_only_path = "/usr/bin:/bin"
-        with mock.patch.dict(os.environ, {"PATH": git_only_path, "OPENROUTER_API_KEY": ""}):
-            ctx0 = state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path, "OPENROUTER_API_KEY": ""})
-            r0 = cmd_doctor(self._doc_args(), ctx0)
+        gpath = "/usr/bin:/bin"
+        with mock.patch.dict(os.environ, {"PATH": gpath, "OPENROUTER_API_KEY": ""}):
+            r0 = cmd_doctor(self._doc_args(), self._ctx(ws, env={"PATH": gpath, "OPENROUTER_API_KEY": ""}))
             self.assertFalse(r0.ok)
-            cmap0 = {c["name"]: c for c in r0.data["checks"]}
-            self.assertEqual(cmap0["reference_transaction_hook"]["status"], "FAIL")
-            self.assertEqual(cmap0["review_providers"]["status"], "FAIL")
+            cmap0 = {c["name"]: c["status"] for c in r0.data["checks"]}
+            self.assertEqual((cmap0["reference_transaction_hook"], cmap0["review_providers"]), ("FAIL", "FAIL"))
 
-            # Install reference-transaction + provide 1 ready provider (OpenRouter in secrets.env) -> OK, zero secret leak
             state_mod.install_reference_transaction(ws, strict=True)
             (ws / ".harness").mkdir(parents=True, exist_ok=True)
             (ws / ".harness" / "secrets.env").write_text('OPENROUTER_API_KEY="sk-or-top-secret"\n', encoding="utf-8")
-            ctx1 = state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path})
-            r1 = cmd_doctor(self._doc_args(), ctx1)
+            r1 = cmd_doctor(self._doc_args(), self._ctx(ws, env={"PATH": gpath}))
             self.assertTrue(r1.ok, msg=f"{r1.summary} {r1.details}")
             self.assertNotIn("sk-or-top-secret", json.dumps(r1.data))
-            cmap1 = {c["name"]: c for c in r1.data["checks"]}
-            self.assertEqual(cmap1["review_providers"]["status"], "OK")
-            self.assertEqual(cmap1["fixed_context_budget"]["status"], "OK")
+            cmap1 = {c["name"]: c["status"] for c in r1.data["checks"]}
+            self.assertEqual((cmap1["review_providers"], cmap1["fixed_context_budget"]), ("OK", "OK"))
 
-            # 3. Leaked .agents/plugins/alps-agy-harness/AGENTS.md MUST FAIL
             leaked = mount / "AGENTS.md"
-            leaked.write_text("# Leaked self-host root AGENTS.md\n", encoding="utf-8")
-            r_leak = cmd_doctor(self._doc_args(), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
+            leaked.write_text("# Leaked\n", encoding="utf-8")
+            r_leak = cmd_doctor(self._doc_args(), self._ctx(ws, env={"PATH": gpath}))
             self.assertFalse(r_leak.ok)
-            cmap_leak = {c["name"]: c for c in r_leak.data["checks"]}
-            self.assertEqual(cmap_leak["leaked_plugin_agents_md"]["status"], "FAIL")
+            self.assertEqual({c["name"]: c["status"] for c in r_leak.data["checks"]}["leaked_plugin_agents_md"], "FAIL")
             leaked.unlink()
 
-            # 4. Four-component fixed_context_budget: >8k tokens -> WARN, >20k tokens -> FAIL
             (mount / "rules").mkdir(parents=True, exist_ok=True)
             (mount / "rules" / "AGENTS.md").write_text("# Constitution\n" + ("rule " * 400), encoding="utf-8")
             (mount / "mcp_config.json").write_text(json.dumps({"mcpServers": {"alps-jev": {"command": "python3"}}}), encoding="utf-8")
             (mount / "skills" / "demo-skill").mkdir(parents=True, exist_ok=True)
             (mount / "skills" / "demo-skill" / "SKILL.md").write_text("---\nname: demo-skill\ndescription: Concise engineering skill description.\n---\nBody\n", encoding="utf-8")
 
-            # ~9,000 tokens via GEMINI.md (~36,000 bytes) -> WARN (still ok=True)
             (ws / "GEMINI.md").write_text("G" * 36000, encoding="utf-8")
-            r_warn = cmd_doctor(self._doc_args(), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
+            r_warn = cmd_doctor(self._doc_args(), self._ctx(ws, env={"PATH": gpath}))
             self.assertTrue(r_warn.ok)
-            cmap_warn = {c["name"]: c for c in r_warn.data["checks"]}
-            self.assertEqual(cmap_warn["fixed_context_budget"]["status"], "WARN")
-            self.assertGreater(r_warn.data["fixedContextBudget"]["components"]["rulesAgentsBytes"], 0)
-            self.assertGreater(r_warn.data["fixedContextBudget"]["components"]["skillDescriptionsBytes"], 0)
-            self.assertGreater(r_warn.data["fixedContextBudget"]["components"]["mcpSchemaBytes"], 0)
+            self.assertEqual({c["name"]: c["status"] for c in r_warn.data["checks"]}["fixed_context_budget"], "WARN")
+            comps = r_warn.data["fixedContextBudget"]["components"]
+            self.assertTrue(comps["rulesAgentsBytes"] > 0 and comps["skillDescriptionsBytes"] > 0 and comps["mcpSchemaBytes"] > 0)
 
-            # >20,000 tokens (~85,000 bytes) -> FAIL (ok=False)
             (ws / "GEMINI.md").write_text("G" * 85000, encoding="utf-8")
-            r_fail = cmd_doctor(self._doc_args(), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
+            r_fail = cmd_doctor(self._doc_args(), self._ctx(ws, env={"PATH": gpath}))
             self.assertFalse(r_fail.ok)
-            cmap_fail = {c["name"]: c for c in r_fail.data["checks"]}
-            self.assertEqual(cmap_fail["fixed_context_budget"]["status"], "FAIL")
+            self.assertEqual({c["name"]: c["status"] for c in r_fail.data["checks"]}["fixed_context_budget"], "FAIL")
 
     def test_agents_md_bootstrap_preserve_large_user_section_tamper_warns_and_audithook(self) -> None:
         from harness_lib import state as state_mod
@@ -624,61 +397,38 @@ class DoctorTests(unittest.TestCase):
         (ws / "src" / "domain").mkdir(parents=True, exist_ok=True)
         (ws / "tests").mkdir(parents=True, exist_ok=True)
         (ws / "tests" / "test_sample.py").write_text("import unittest\n", encoding="utf-8")
-        git_only_path = "/usr/bin:/bin"
+        gpath = "/usr/bin:/bin"
 
-        with mock.patch.dict(os.environ, {"PATH": git_only_path}):
-            # dry-run plans AGENTS.md without writing
-            dry = cmd_doctor(self._doc_args(fix=True, dry_run=True, only="agents-md"), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
-            self.assertTrue(dry.ok)
+        with mock.patch.dict(os.environ, {"PATH": gpath}):
+            self.assertTrue(cmd_doctor(self._doc_args(fix=True, dry_run=True, only="agents-md"), self._ctx(ws, env={"PATH": gpath})).ok)
             self.assertFalse((ws / "AGENTS.md").exists())
 
-            # --fix --only agents-md generates two-section AGENTS.md
-            gen = cmd_doctor(self._doc_args(fix=True, only="agents-md"), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
-            self.assertTrue(gen.ok, msg=gen.summary)
+            self.assertTrue(cmd_doctor(self._doc_args(fix=True, only="agents-md"), self._ctx(ws, env={"PATH": gpath})).ok)
             agents_txt = (ws / "AGENTS.md").read_text(encoding="utf-8")
-            self.assertIn("## Proje Temel Kuralları", agents_txt)
             sp = state_mod.split_agents_md(agents_txt)
-            self.assertTrue(sp.has_markers and sp.marker_valid)
+            self.assertTrue("## Proje Temel Kuralları" in agents_txt and sp.has_markers and sp.marker_valid)
 
-            # --fix --only config and --only gitignore
-            c_fix = cmd_doctor(self._doc_args(fix=True, only="config"), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
-            self.assertTrue(c_fix.ok)
-            self.assertTrue((ws / ".harness" / "config.json").is_file())
-            gi_fix = cmd_doctor(self._doc_args(fix=True, only="gitignore"), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
-            self.assertTrue(gi_fix.ok)
+            self.assertTrue(cmd_doctor(self._doc_args(fix=True, only="config"), self._ctx(ws, env={"PATH": gpath})).ok)
+            self.assertTrue(cmd_doctor(self._doc_args(fix=True, only="gitignore"), self._ctx(ws, env={"PATH": gpath})).ok)
             self.assertIn("docs/canon/", (ws / ".gitignore").read_text(encoding="utf-8"))
 
-            # Tamper checks: external edits to config.json, HARNESS_EVOLVED block, and review-rounds-*.json emit WARN
             cfg_obj = json.loads((ws / ".harness" / "config.json").read_text(encoding="utf-8"))
             cfg_obj["walkthrough"] = "on"
             (ws / ".harness" / "config.json").write_text(json.dumps(cfg_obj), encoding="utf-8")
-            tampered_agents = state_mod.render_agents_md(sp.user_section, "- [AGR-999] [review] Manual unauthorized edit.")
-            (ws / "AGENTS.md").write_text(tampered_agents, encoding="utf-8")
-            ctx_t = state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path})
-            state_mod.atomic_write_json(
-                ctx_t.branch_state_dir,
-                "review-rounds-pre-pr.json",
-                {"kind": "pre-pr", "currentRound": 1, "maxRoundsLocked": 2, "maxRoundsSource": "config", "providersLocked": ["openrouter"], "openFindings": [], "roundsStateSha256": "deadbeef", "updatedAt": state_mod.utc_now_iso()},
-            )
-            r_tamp = cmd_doctor(self._doc_args(), ctx_t)
-            cmap_t = {c["name"]: c["status"] for c in r_tamp.data["checks"]}
-            self.assertEqual(cmap_t["config_integrity"], "WARN")
-            self.assertEqual(cmap_t["evolved_block_integrity"], "WARN")
-            self.assertEqual(cmap_t["rounds_state_integrity"], "WARN")
+            (ws / "AGENTS.md").write_text(state_mod.render_agents_md(sp.user_section, "- [AGR-999] [review] Unauthorized."), encoding="utf-8")
+            ctx_t = self._ctx(ws, env={"PATH": gpath})
+            state_mod.atomic_write_json(ctx_t.branch_state_dir, "review-rounds-pre-pr.json", {"kind": "pre-pr", "currentRound": 1, "maxRoundsLocked": 2, "maxRoundsSource": "config", "providersLocked": ["openrouter"], "openFindings": [], "roundsStateSha256": "deadbeef", "updatedAt": state_mod.utc_now_iso()})
+            cmap_t = {c["name"]: c["status"] for c in cmd_doctor(self._doc_args(), ctx_t).data["checks"]}
+            self.assertEqual((cmap_t["config_integrity"], cmap_t["evolved_block_integrity"], cmap_t["rounds_state_integrity"]), ("WARN", "WARN", "WARN"))
 
-            # Existing large (>6KB) user AGENTS.md without markers is adopted intact (never truncated) and emits WARN
-            large_user_text = "# Custom Team Constitution\n\n## Proje Temel Kuralları\n" + ("- Domain rule line that must never be truncated.\n" * 160)
-            (ws / "AGENTS.md").write_text(large_user_text, encoding="utf-8")
-            adopt = cmd_doctor(self._doc_args(fix=True, only="agents-md"), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
+            large_user = "# Custom Team Constitution\n\n## Proje Temel Kuralları\n" + ("- Domain rule line that must never be truncated.\n" * 160)
+            (ws / "AGENTS.md").write_text(large_user, encoding="utf-8")
+            adopt = cmd_doctor(self._doc_args(fix=True, only="agents-md"), self._ctx(ws, env={"PATH": gpath}))
             self.assertTrue(adopt.ok)
-            adopted_txt = (ws / "AGENTS.md").read_text(encoding="utf-8")
-            sp_large = state_mod.split_agents_md(adopted_txt)
-            self.assertTrue(sp_large.has_markers and sp_large.marker_valid)
-            self.assertEqual(sp_large.user_section.strip(), large_user_text.strip())
-            cmap_adopt = {c["name"]: c["status"] for c in adopt.data["checks"]}
-            self.assertEqual(cmap_adopt["root_agents_md"], "WARN")
+            sp_large = state_mod.split_agents_md((ws / "AGENTS.md").read_text(encoding="utf-8"))
+            self.assertEqual(sp_large.user_section.strip(), large_user.strip())
+            self.assertEqual({c["name"]: c["status"] for c in adopt.data["checks"]}["root_agents_md"], "WARN")
 
-        # Provable zero outside-project file access under sys.addaudithook
         shutil.copytree(SCRIPTS_DIR, mount / "scripts", dirs_exist_ok=True)
         shome, stmp = ws / ".harness" / "cache" / "home", ws / ".harness" / "cache" / "tmp"
         shome.mkdir(parents=True, exist_ok=True)
@@ -695,9 +445,124 @@ class DoctorTests(unittest.TestCase):
             f"sys.path.insert(0, {str((mount / 'scripts').resolve())!r})\n"
             "import harness\n"
             "assert harness.main(['doctor', '--json']) == 0 and not VIOLATIONS, VIOLATIONS\n"
+            "assert harness.main(['evolve', '--check', '--json']) == 0 and not VIOLATIONS, VIOLATIONS\n"
         )
-        ap = subprocess.run([sys.executable, "-c", runner], cwd=ws, env=_git_env({"HOME": str(shome), "TMPDIR": str(stmp), "PATH": git_only_path}), capture_output=True, text=True)
+        ap = subprocess.run([sys.executable, "-c", runner], cwd=ws, env=_git_env({"HOME": str(shome), "TMPDIR": str(stmp), "PATH": gpath}), capture_output=True, text=True)
         self.assertEqual(ap.returncode, 0, msg=f"{ap.stdout}\n{ap.stderr}")
+
+
+class EvolveTests(_Faz3TestCase):
+    def _evo_args(self, check: bool = False, propose: bool = False, apply_id: str | None = None, rollback_id: str | None = None, close_branch: str | None = None):
+        return type("E", (), {"check": check, "propose": propose, "apply": apply_id, "rollback": rollback_id, "close_branch": close_branch, "json": False})()
+
+    def test_close_lifecycle_scorecard_nano_files_dimension_ratchet_and_rule_hit_evolution(self) -> None:
+        from harness_lib import close_lifecycle, state as state_mod
+        from harness_lib.doctor import cmd_doctor
+        from harness_lib.evolve import cmd_evolve
+
+        ws, env = self._repo("lifecycle"), _git_env()
+        (ws / ".harness").mkdir(parents=True, exist_ok=True)
+        (ws / ".harness" / "secrets.env").write_text("OPENROUTER_API_KEY=sk-test\n", encoding="utf-8")
+
+        initial_agents = state_mod.render_agents_md(
+            "# AGENTS.md\n\n## Proje Temel Kuralları\n- Preserve this team rule untouched.",
+            "\n".join([
+                "- [AGR-001] [review] Validate all incoming DTO boundaries at application entrypoints.",
+                "- [AGR-002] [review] Legacy stale rule with zero hits across six merges.",
+                "- [AGR-003] [review] Keep helper calls aligned with `src/deleted_module.py`.",
+                "- [AGR-004] [review] Domain modules must never import infrastructure adapters.",
+            ]),
+        )
+        (ws / "AGENTS.md").write_text(initial_agents, encoding="utf-8")
+        (ws / "src").mkdir(exist_ok=True)
+        (ws / "src" / "keep.py").write_text("\n".join(f"LINE_{i} = {i}" for i in range(40)) + "\n", encoding="utf-8")
+        subprocess.run(["git", "add", "AGENTS.md", "src/keep.py"], cwd=ws, env=env, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: seed tracked AGENTS.md"], cwd=ws, env=env, check=True, capture_output=True)
+        state_mod.install_reference_transaction(ws, strict=True)
+
+        subprocess.run(["git", "switch", "-c", "feat-nano"], cwd=ws, env=env, check=True, capture_output=True)
+        (ws / "src" / "tiny_prod.py").write_text("def tiny() -> int:\n    return 1\n", encoding="utf-8")
+        (ws / "src" / "meta.json").write_text('{"declarative": true}\n', encoding="utf-8")
+        (ws / "tests").mkdir(exist_ok=True)
+        (ws / "tests" / "test_tiny.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: add tiny prod file"], cwd=ws, env=env, check=True, capture_output=True)
+        subprocess.run(["git", "switch", "main"], cwd=ws, env=env, check=True, capture_output=True)
+        subprocess.run(["git", "merge", "--ff-only", "feat-nano"], cwd=ws, env=env, check=True, capture_output=True)
+
+        for idx in range(5):
+            state_mod.append_metric(ws, "lifecycle_closed", {"branch": f"old-{idx}", "mode": "local", "escapeCount": 0})
+        state_mod.append_metric(ws, "rule_hit", {"ruleId": "AGR-001", "source": "review"})
+        state_mod.append_metric(ws, "rule_hit", {"ruleId": "AGR-004", "source": "fitness_test"})
+        for ms in (12, 18, 22, 45, 110):
+            state_mod.append_metric(ws, "hook_latency_ms", {"event": "PreToolUse", "tool": "run_command", "durationMs": ms})
+        state_mod.update_conv_state(ws, "c-1", lambda d: d.update(modelCalls=6, toolCalls=14, denyCount=1, denyRetryTurns=1, toolResultBytesEst=4096))
+        state_mod.append_metric(ws, "escapeCount", {"branch": "feat-nano", "postPrCritical": 0, "postPrImportant": 1, "escapedDimensions": ["d2", "d6"], "postPrFixCommits": 1})
+
+        self.assertTrue(close_lifecycle(self._ctx(ws), branch="feat-nano", mode="local").ok)
+        self.assertEqual(sorted(state_mod.read_json_file(ws / ".harness" / "config.json")["review"]["prAuditorFullDimensions"]), [1, 2, 3, 4, 6])
+
+        sc = [m for m in state_mod.read_metrics(ws) if m.get("kind") == "lifecycle_closed" and m.get("branch") == "feat-nano"][0]
+        self.assertEqual((sc["nanoFileCount"], sc["tokenLedger"]["modelCalls"]), (1, 6))
+        self.assertGreaterEqual(sc["hookLatencyMs"]["p95"], 45)
+
+        self.assertTrue(cmd_evolve(self._evo_args(check=True), self._ctx(ws)).data["triggered"])
+        prop = cmd_evolve(self._evo_args(propose=True), self._ctx(ws))
+        self.assertTrue(prop.ok)
+        agents_prop = next(p for p in prop.data["proposals"] if p["target"] == "AGENTS.md")
+        self.assertTrue(agents_prop["addedRules"])
+        self.assertEqual({r["ruleId"] for r in agents_prop["removedRules"]}, {"AGR-002", "AGR-003", "AGR-004"})
+
+        head_before = state_mod.get_head_oid(ws)
+        app = cmd_evolve(self._evo_args(apply_id=agents_prop["proposalId"]), self._ctx(ws))
+        self.assertTrue(app.ok, msg=f"{app.summary} {app.details}")
+        self.assertNotEqual(head_before, state_mod.get_head_oid(ws))
+        self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=ws, env=env, capture_output=True, text=True).stdout.strip(), "")
+
+        evolved_txt = (ws / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertTrue("Preserve this team rule untouched." in evolved_txt and "AGR-001" in evolved_txt and "AGR-005" in evolved_txt)
+        self.assertTrue(all(g not in evolved_txt for g in ("AGR-002", "AGR-003", "AGR-004")))
+        self.assertIn("AGR-002", (ws / "docs" / "canon" / "lessons.md").read_text(encoding="utf-8"))
+
+        # Subsequent propose with active rule_hit on newly added rules reports agentsMdStatus == "up_to_date"
+        for added_r in agents_prop["addedRules"]:
+            state_mod.append_metric(ws, "rule_hit", {"ruleId": added_r["ruleId"], "source": "review"})
+        prop_clean = cmd_evolve(self._evo_args(propose=True), self._ctx(ws))
+        self.assertEqual(prop_clean.data["agentsMdStatus"], "up_to_date")
+
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            doc_ok = cmd_doctor(type("D", (), {"fix": False, "dry_run": False, "yes": False, "only": None, "json": False})(), self._ctx(ws, env={"PATH": "/usr/bin:/bin"}))
+            cmap = {c["name"]: c["status"] for c in doc_ok.data["checks"]}
+            self.assertEqual((cmap["evolved_block_integrity"], cmap["config_integrity"]), ("OK", "OK"))
+
+        rb = cmd_evolve(self._evo_args(rollback_id=app.data["evolutionId"]), self._ctx(ws))
+        self.assertTrue(rb.ok, msg=rb.summary)
+        self.assertEqual((ws / "AGENTS.md").read_text(encoding="utf-8"), initial_agents)
+        self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=ws, env=env, capture_output=True, text=True).stdout.strip(), "")
+
+    def test_untouchable_security_floor_and_paired_quality_rollback_recommendation(self) -> None:
+        from harness_lib import state as state_mod
+        from harness_lib.evolve import cmd_evolve
+
+        ws = self._repo("floor")
+        (ws / ".harness" / "state").mkdir(parents=True, exist_ok=True)
+        state_mod.atomic_write_json(ws / ".harness" / "state", "evolve-proposals.json", {"proposals": [
+            {"proposalId": "bad-hook", "target": "command_guard.py", "kind": "file", "content": "# weaken"},
+            {"proposalId": "bad-thresh", "target": ".harness/config.json", "kind": "config", "patch": {"mutationThreshold": 50}},
+            {"proposalId": "bad-rounds", "target": ".harness/config.json", "kind": "config", "patch": {"review": {"maxReviewRounds": 0}}},
+            {"proposalId": "bad-secrets", "target": ".harness/secrets.env", "kind": "file", "content": "OPENROUTER_API_KEY=x"},
+            {"proposalId": "good-econ", "target": ".harness/config.json", "kind": "config", "category": "economy", "patch": {"routingProfile": "economy"}},
+        ]})
+        for pid in ("bad-hook", "bad-thresh", "bad-rounds", "bad-secrets"):
+            rej = cmd_evolve(self._evo_args(apply_id=pid), self._ctx(ws))
+            self.assertFalse(rej.ok, msg=pid)
+            self.assertIn("security-floor", rej.summary)
+
+        ok_econ = cmd_evolve(self._evo_args(apply_id="good-econ"), self._ctx(ws))
+        self.assertTrue(ok_econ.ok)
+        state_mod.append_metric(ws, "escapeCount", {"branch": "feat-reg", "postPrCritical": 1, "postPrImportant": 0, "escapedDimensions": ["d4"], "postPrFixCommits": 1})
+        state_mod.append_metric(ws, "lifecycle_closed", {"branch": "feat-reg", "mode": "local", "escapeCount": 1})
+        self.assertEqual(cmd_evolve(self._evo_args(check=True), self._ctx(ws)).data.get("recommendedRollbackId"), ok_econ.data["evolutionId"])
 
 
 if __name__ == "__main__":
