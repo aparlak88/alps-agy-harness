@@ -27,6 +27,8 @@ def parse_stryker(text: str) -> dict[str, Any]:
     """Parse Stryker JSON mutation report (TS/JS, .NET Stryker, and Swift Muter --format stryker)."""
     try:
         files = json.loads(text)["files"]
+        if not isinstance(files, dict):
+            raise ValueError("'files' must be an object")
         killed = timeout = bad = 0
         survived: list[dict[str, Any]] = []
         per_file: dict[str, dict[str, Any]] = {}
@@ -49,7 +51,7 @@ def parse_stryker(text: str) -> dict[str, Any]:
                     pf["survivedMutants"].append(entry)
                 elif st not in ("CompileError", "Ignored"):
                     bad += 1
-        return _result("stryker", killed, survived, timeout, allow_empty=(bad == 0), per_file=per_file)
+        return _result("stryker", killed, survived, timeout, allow_empty=(bad == 0 and bool(files)), per_file=per_file)
     except Exception as exc:
         return {"error": f"malformed stryker report: {exc}", "tool": "stryker"}
 def _normalize_py_module(cf_norm: str) -> str:

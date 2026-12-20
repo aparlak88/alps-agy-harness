@@ -1,7 +1,7 @@
 """Project-scoped environment doctor, root AGENTS.md bootstrapper, tamper detector, and 4-part context budget gate."""
 from __future__ import annotations
 
-import contextlib, copy, json, os  # noqa: E401
+import contextlib, copy, dataclasses, json, os  # noqa: E401
 from pathlib import Path
 from typing import Any, Optional
 
@@ -13,11 +13,12 @@ INTEGRITY_FILE = "integrity.json"
 REQUIRED_GITIGNORE_BASE: tuple[str, ...] = (
     ".harness/", ".worktrees/", "docs/canon/", "docs/superpowers/", "docs/walkthroughs/", "docs/parking-lot.md",
 )
-
 def read_recorded_integrity(main_project_root: Path) -> dict[str, str]:
-    """Load last harness-approved configSha256 and evolvedBlockSha256 from state/integrity.json and evolution.jsonl."""
+    """Load last harness-approved configSha256 and evolvedBlockSha256 with integrity.json as primary source."""
     base = state_mod.read_json_file(main_project_root / ".harness" / "state" / INTEGRITY_FILE) or {}
     out = {k: str(base[k]) for k in ("configSha256", "evolvedBlockSha256") if isinstance(base.get(k), str) and base[k]}
+    if len(out) == 2:
+        return out
     evo_path = main_project_root / ".harness" / "evolution.jsonl"
     if evo_path.is_file():
         rolled_back: set[str] = set()
@@ -29,13 +30,12 @@ def read_recorded_integrity(main_project_root: Path) -> dict[str, str]:
                     records.append(obj)
                     if obj.get("action") == "rollback" and obj.get("targetEvolutionId"):
                         rolled_back.add(str(obj["targetEvolutionId"]))
-        for rec in records:
+        for rec in reversed(records):
             if rec.get("evolutionId") not in rolled_back:
                 for key in ("configSha256", "evolvedBlockSha256"):
-                    if isinstance(rec.get(key), str) and rec[key]:
+                    if key not in out and isinstance(rec.get(key), str) and rec[key]:
                         out[key] = str(rec[key])
     return out
-
 def record_integrity(main_project_root: Path, config_sha256: Optional[str] = None, evolved_sha256: Optional[str] = None) -> None:
     """Atomically update harness-approved integrity digests in .harness/state/integrity.json."""
     sdir = main_project_root / ".harness" / "state"
@@ -47,8 +47,8 @@ def record_integrity(main_project_root: Path, config_sha256: Optional[str] = Non
             cur["evolvedBlockSha256"] = evolved_sha256
         cur["updatedAt"] = state_mod.utc_now_iso()
         state_mod.atomic_write_json(sdir, INTEGRITY_FILE, cur)
-
-def _detect_project_profile(main_project_root: Path, cli_path: Path) -> tuple[list[str], list[str], list[str]]:
+def detect_project_profile(main_project_root: Path, cli_path: Path) -> tuple[list[str], list[str], list[str]]:
+    """Detect project tech stacks, directory layers, and verified quiet-wrapped build/test commands."""
     stacks, layers, commands = [], [], []
     cli_rel = os.path.relpath(str(cli_path), str(main_project_root)).replace(os.sep, "/") if state_mod.is_path_within(main_project_root, cli_path) else str(cli_path)
     qp = f"python3 {cli_rel} quiet"
@@ -78,10 +78,9 @@ def _detect_project_profile(main_project_root: Path, cli_path: Path) -> tuple[li
             subs = sorted(p.name for p in (main_project_root / "src").iterdir() if p.is_dir() and not p.name.startswith("."))[:6] if cand == "src" else []
             layers.append(f"`src/` ({', '.join(subs)})" if subs else f"`{cand}/`")
     return stacks or ["Polyglot / General"], layers or ["Kök çalışma alanı"], commands or [f"{qp} test -- <proje-test-komutu>"]
-
 def build_initial_agents_md(ctx: HarnessContext) -> str:
     """Synthesize a <= 6 KB two-section root AGENTS.md tailored to the target project's stack and layers."""
-    stacks, layers, commands = _detect_project_profile(ctx.main_project_root, ctx.cli_path)
+    stacks, layers, commands = detect_project_profile(ctx.main_project_root, ctx.cli_path)
     evo_max = int(ctx.config.get("budgets", {}).get("evolvedSectionMaxBytes", 3072))
     user_sec = "\n".join([
         "# AGENTS.md — Proje Mühendislik Kuralları", "", "## Proje Temel Kuralları",
@@ -92,7 +91,6 @@ def build_initial_agents_md(ctx: HarnessContext) -> str:
         "- **Mimari Değişmezler:** Clean Architecture bağımlılık yönünü koru; aynı Use-Case bileşenlerini tek dikey dilim dosyasında ko-loke et (`< 35` satırlık nano-dosyalardan kaçın); korumalı `main` dalına doğrudan commit atma.",
     ])
     return state_mod.render_agents_md(user_sec, "", max_evolved_bytes=evo_max)
-
 def compute_fixed_context_budget(ctx: HarnessContext) -> dict[str, Any]:
     """Estimate 4-component always-on context token tax strictly inside project roots."""
     rules_md = ctx.plugin_root / "rules" / "AGENTS.md"
@@ -147,13 +145,18 @@ def compute_fixed_context_budget(ctx: HarnessContext) -> dict[str, Any]:
         "warnTokens": warn_tokens, "failTokens": ANTIGRAVITY_RULES_HARD_CAP_TOKENS,
         "components": {"rulesAgentsBytes": c1_bytes, "discoveredAgentsGeminiBytes": c2_bytes, "mcpSchemaBytes": c3_bytes, "skillDescriptionsBytes": c4_bytes},
     }
-
 def _missing_gitignore_entries(ctx: HarnessContext) -> list[str]:
-    req = ([".agents/plugins/"] if ctx.scope_mode == "target_project" else []) + list(REQUIRED_GITIGNORE_BASE)
+    prefix = [".agents/plugins/"] if ctx.scope_mode == "target_project" else (["/AGENTS.md"] if ctx.scope_mode in ("self_host_root", "self_host_worktree") else [])
+    req = prefix + list(REQUIRED_GITIGNORE_BASE)
     if ctx.git_common_dir is None:
         return req
-    return [p for p in req if state_mod.run_git(ctx.main_project_root, ["check-ignore", "-q", "--no-index", f"{p}.probe" if p.endswith("/") else p]).returncode != 0]
-
+    missing: list[str] = []
+    for p in req:
+        probe = p.lstrip("/")
+        probe = f"{probe}.probe" if probe.endswith("/") else probe
+        if state_mod.run_git(ctx.main_project_root, ["check-ignore", "-q", "--no-index", probe]).returncode != 0:
+            missing.append(p)
+    return missing
 def _has_leaked_plugin_agents_md(ctx: HarnessContext) -> tuple[bool, str]:
     for root in (ctx.main_project_root, ctx.workspace):
         mount = root / ".agents" / "plugins" / "alps-agy-harness"
@@ -165,11 +168,10 @@ def _has_leaked_plugin_agents_md(ctx: HarnessContext) -> tuple[bool, str]:
         if state_mod.run_git(ctx.workspace, ["ls-files", "--error-unmatch", "AGENTS.md"]).returncode == 0:
             return True, "Self-hosting root /AGENTS.md is tracked in git (would leak into target projects)"
     return False, ""
-
 def _apply_fixes(args: Any, ctx: HarnessContext) -> tuple[list[dict[str, Any]], Optional[str]]:
     if not ctx.is_valid_scope:
         return [], f"refusing --fix in invalid project scope: {ctx.scope_reason}"
-    only, dry_run = getattr(args, "only", None), bool(getattr(args, "dry_run", False))
+    only, dry_run, assume_yes = getattr(args, "only", None), bool(getattr(args, "dry_run", False)), bool(getattr(args, "yes", False))
     actions: list[dict[str, Any]] = []
 
     if only in (None, "gitignore"):
@@ -187,15 +189,20 @@ def _apply_fixes(args: Any, ctx: HarnessContext) -> tuple[list[dict[str, Any]], 
 
     if only in (None, "config"):
         cfg_path = ctx.harness_dir / "config.json"
+        rec_cfg_sha = read_recorded_integrity(ctx.main_project_root).get("configSha256", "")
         if not cfg_path.is_file():
             if not dry_run:
                 state_mod.atomic_write_json(ctx.harness_dir, "config.json", copy.deepcopy(config_mod.DEFAULT_CONFIG))
                 record_integrity(ctx.main_project_root, config_sha256=config_mod.compute_config_sha256(cfg_path.read_bytes()))
             actions.append({"target": "config", "status": "planned" if dry_run else "created"})
         else:
-            if not dry_run:
-                record_integrity(ctx.main_project_root, config_sha256=config_mod.compute_config_sha256(cfg_path.read_bytes()))
-            actions.append({"target": "config", "status": "planned" if dry_run else "verified"})
+            cur_sha = config_mod.compute_config_sha256(cfg_path.read_bytes())
+            if rec_cfg_sha and rec_cfg_sha != cur_sha and not assume_yes:
+                actions.append({"target": "config", "status": "tampered_preserved"})
+            else:
+                if not dry_run:
+                    record_integrity(ctx.main_project_root, config_sha256=cur_sha)
+                actions.append({"target": "config", "status": "planned" if dry_run else "verified"})
 
     if only in (None, "agents-md"):
         agents_path = ctx.main_project_root / "AGENTS.md"
@@ -223,11 +230,14 @@ def _apply_fixes(args: Any, ctx: HarnessContext) -> tuple[list[dict[str, Any]], 
                 actions.append({"target": "agents-md", "status": "up_to_date"})
 
     if only is None and ctx.git_common_dir is not None and not state_mod.is_reference_transaction_installed(ctx.workspace):
-        if not dry_run:
-            state_mod.install_reference_transaction(ctx.workspace, strict=False)
-        actions.append({"target": "reference-transaction", "status": "planned" if dry_run else "installed"})
+        if dry_run:
+            actions.append({"target": "reference-transaction", "status": "planned"})
+        else:
+            inst_res = state_mod.install_reference_transaction(ctx.workspace, strict=False)
+            if inst_res not in ("installed", "updated", "chained", "unchanged"):
+                return actions, f"reference-transaction install failed: {inst_res}"
+            actions.append({"target": "reference-transaction", "status": inst_res})
     return actions, None
-
 def run_doctor_checks(ctx: HarnessContext) -> dict[str, Any]:
     """Run all project-scoped environment, leak, provider, budget, and tamper checks with zero outside reads."""
     checks: list[dict[str, Any]] = []
@@ -302,7 +312,6 @@ def run_doctor_checks(ctx: HarnessContext) -> dict[str, Any]:
         "checks": checks, "fixedContextBudget": budget,
         "providers": {p: {"ready": bool(readiness.get(p, {}).get("ready")), "reason": str(readiness.get(p, {}).get("reason", ""))} for p in cfg_providers},
     }
-
 def cmd_doctor(args: Any, ctx: HarnessContext) -> GateResult:
     """CLI handler for project-scoped environment diagnostics and --fix bootstrap."""
     fix_actions: list[dict[str, Any]] = []
@@ -310,8 +319,9 @@ def cmd_doctor(args: Any, ctx: HarnessContext) -> GateResult:
         fix_actions, fix_err = _apply_fixes(args, ctx)
         if fix_err:
             return GateResult(ok=False, gate="doctor", summary=f"fix-failed:{fix_err}", details=[fix_err], data={"fixActions": fix_actions})
-        if ctx.is_valid_scope:
-            ctx = state_mod.build_context(plugin_root=ctx.plugin_root, cwd=ctx.workspace)
+        if ctx.is_valid_scope and (ctx.harness_dir / "config.json").is_file():
+            new_cfg, new_sha = config_mod.load_config(ctx.main_project_root)
+            ctx = dataclasses.replace(ctx, config=new_cfg, config_sha256=new_sha)
     report = run_doctor_checks(ctx)
     if fix_actions:
         report["fixActions"] = fix_actions

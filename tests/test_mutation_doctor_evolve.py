@@ -210,6 +210,19 @@ class MutationEngineTests(_Faz3TestCase):
             subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
             subprocess.run(["git", "commit", "-m", "chore: remove rogue sln"], cwd=ws, env=env, check=True, capture_output=True)
 
+            # 1b. Unmapped production .cs file outside configured groups MUST fail config validation (F3-I3)
+            (backend / "src" / "Rogue").mkdir(parents=True, exist_ok=True)
+            (backend / "src" / "Rogue" / "Rogue.csproj").write_text("<Project/>\n", encoding="utf-8")
+            (backend / "src" / "Rogue" / "Unmapped.cs").write_text("public class Unmapped { public int F(int x) { return x + 9; } }\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
+            subprocess.run(["git", "commit", "-m", "chore: unmapped proj"], cwd=ws, env=env, check=True, capture_output=True)
+            unmapped_res = cmd_mutation(_mut_args(auto_stamp=True), self._ctx(ws))
+            self.assertFalse(unmapped_res.ok)
+            self.assertIn("unmapped", " ".join(unmapped_res.details).lower())
+            shutil.rmtree(backend / "src" / "Rogue")
+            subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
+            subprocess.run(["git", "commit", "-m", "chore: drop unmapped proj"], cwd=ws, env=env, check=True, capture_output=True)
+
             # 2. Initial full run: Trivial skipped, unitCwd=="project", score=90
             full_res = cmd_mutation(_mut_args(auto_stamp=True), self._ctx(ws))
             self.assertTrue(full_res.ok, msg=f"{full_res.summary} {full_res.details}")
@@ -420,6 +433,9 @@ class DoctorTests(_Faz3TestCase):
             state_mod.atomic_write_json(ctx_t.branch_state_dir, "review-rounds-pre-pr.json", {"kind": "pre-pr", "currentRound": 1, "maxRoundsLocked": 2, "maxRoundsSource": "config", "providersLocked": ["openrouter"], "openFindings": [], "roundsStateSha256": "deadbeef", "updatedAt": state_mod.utc_now_iso()})
             cmap_t = {c["name"]: c["status"] for c in cmd_doctor(self._doc_args(), ctx_t).data["checks"]}
             self.assertEqual((cmap_t["config_integrity"], cmap_t["evolved_block_integrity"], cmap_t["rounds_state_integrity"]), ("WARN", "WARN", "WARN"))
+            # doctor --fix --only config without --yes MUST NOT launder tampered configSha256 (F3-I5)
+            after_no_yes = cmd_doctor(self._doc_args(fix=True, only="config"), self._ctx(ws, env={"PATH": gpath}))
+            self.assertEqual({c["name"]: c["status"] for c in after_no_yes.data["checks"]}["config_integrity"], "WARN")
 
             large_user = "# Custom Team Constitution\n\n## Proje Temel Kuralları\n" + ("- Domain rule line that must never be truncated.\n" * 160)
             (ws / "AGENTS.md").write_text(large_user, encoding="utf-8")
@@ -502,9 +518,16 @@ class EvolveTests(_Faz3TestCase):
         self.assertTrue(close_lifecycle(self._ctx(ws), branch="feat-nano", mode="local").ok)
         self.assertEqual(sorted(state_mod.read_json_file(ws / ".harness" / "config.json")["review"]["prAuditorFullDimensions"]), [1, 2, 3, 4, 6])
 
-        sc = [m for m in state_mod.read_metrics(ws) if m.get("kind") == "lifecycle_closed" and m.get("branch") == "feat-nano"][0]
+        all_metrics = state_mod.read_metrics(ws)
+        self.assertTrue(any(m.get("kind") == "code_footprint" and m.get("nanoFileCount") == 1 for m in all_metrics))
+        self.assertTrue(any(m.get("kind") == "token_ledger" and m.get("modelCalls") == 6 for m in all_metrics))
+        sc = [m for m in all_metrics if m.get("kind") == "lifecycle_closed" and m.get("branch") == "feat-nano"][0]
         self.assertEqual((sc["nanoFileCount"], sc["tokenLedger"]["modelCalls"]), (1, 6))
         self.assertGreaterEqual(sc["hookLatencyMs"]["p95"], 45)
+        # Idempotent close_lifecycle does not double-count merges (F3-M6)
+        closed_before = sum(1 for m in state_mod.read_metrics(ws) if m.get("kind") == "lifecycle_closed")
+        close_lifecycle(self._ctx(ws), branch="feat-nano", mode="local")
+        self.assertEqual(sum(1 for m in state_mod.read_metrics(ws) if m.get("kind") == "lifecycle_closed"), closed_before)
 
         self.assertTrue(cmd_evolve(self._evo_args(check=True), self._ctx(ws)).data["triggered"])
         prop = cmd_evolve(self._evo_args(propose=True), self._ctx(ws))
@@ -524,9 +547,7 @@ class EvolveTests(_Faz3TestCase):
         self.assertTrue(all(g not in evolved_txt for g in ("AGR-002", "AGR-003", "AGR-004")))
         self.assertIn("AGR-002", (ws / "docs" / "canon" / "lessons.md").read_text(encoding="utf-8"))
 
-        # Subsequent propose with active rule_hit on newly added rules reports agentsMdStatus == "up_to_date"
-        for added_r in agents_prop["addedRules"]:
-            state_mod.append_metric(ws, "rule_hit", {"ruleId": added_r["ruleId"], "source": "review"})
+        # Subsequent propose WITHOUT injecting fake rule_hits on newly added AGR-005+ MUST keep new rules (age=0 < 6) and report up_to_date (F3-I2)
         prop_clean = cmd_evolve(self._evo_args(propose=True), self._ctx(ws))
         self.assertEqual(prop_clean.data["agentsMdStatus"], "up_to_date")
 
@@ -538,10 +559,11 @@ class EvolveTests(_Faz3TestCase):
         rb = cmd_evolve(self._evo_args(rollback_id=app.data["evolutionId"]), self._ctx(ws))
         self.assertTrue(rb.ok, msg=rb.summary)
         self.assertEqual((ws / "AGENTS.md").read_text(encoding="utf-8"), initial_agents)
+        self.assertTrue((ws / "docs" / "canon" / "lessons.md").is_file())
         self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=ws, env=env, capture_output=True, text=True).stdout.strip(), "")
 
     def test_untouchable_security_floor_and_paired_quality_rollback_recommendation(self) -> None:
-        from harness_lib import state as state_mod
+        from harness_lib import close_lifecycle, state as state_mod
         from harness_lib.evolve import cmd_evolve
 
         ws = self._repo("floor")
@@ -550,19 +572,27 @@ class EvolveTests(_Faz3TestCase):
             {"proposalId": "bad-hook", "target": "command_guard.py", "kind": "file", "content": "# weaken"},
             {"proposalId": "bad-thresh", "target": ".harness/config.json", "kind": "config", "patch": {"mutationThreshold": 50}},
             {"proposalId": "bad-rounds", "target": ".harness/config.json", "kind": "config", "patch": {"review": {"maxReviewRounds": 0}}},
+            {"proposalId": "bad-relax", "target": ".harness/config.json", "kind": "config", "userApprovedRelaxation": True, "patch": {"review": {"prAuditorFullDimensions": [1]}}},
             {"proposalId": "bad-secrets", "target": ".harness/secrets.env", "kind": "file", "content": "OPENROUTER_API_KEY=x"},
             {"proposalId": "good-econ", "target": ".harness/config.json", "kind": "config", "category": "economy", "patch": {"routingProfile": "economy"}},
         ]})
-        for pid in ("bad-hook", "bad-thresh", "bad-rounds", "bad-secrets"):
+        for pid in ("bad-hook", "bad-thresh", "bad-rounds", "bad-relax", "bad-secrets"):
             rej = cmd_evolve(self._evo_args(apply_id=pid), self._ctx(ws))
             self.assertFalse(rej.ok, msg=pid)
             self.assertIn("security-floor", rej.summary)
 
         ok_econ = cmd_evolve(self._evo_args(apply_id="good-econ"), self._ctx(ws))
         self.assertTrue(ok_econ.ok)
-        state_mod.append_metric(ws, "escapeCount", {"branch": "feat-reg", "postPrCritical": 1, "postPrImportant": 0, "escapedDimensions": ["d4"], "postPrFixCommits": 1})
-        state_mod.append_metric(ws, "lifecycle_closed", {"branch": "feat-reg", "mode": "local", "escapeCount": 1})
+        state_mod.append_metric(ws, "escapeCount", {"branch": "feat-reg", "postPrCritical": 1, "postPrImportant": 0, "escapedDimensions": ["d2"], "postPrFixCommits": 1})
+        close_lifecycle(self._ctx(ws), branch="feat-reg", mode="local")
         self.assertEqual(cmd_evolve(self._evo_args(check=True), self._ctx(ws)).data.get("recommendedRollbackId"), ok_econ.data["evolutionId"])
+
+        # Rolling back economy config MUST restore routingProfile='quality' WITHOUT undoing post-apply d2 ratchet! (F3-C1)
+        rb_cfg = cmd_evolve(self._evo_args(rollback_id=ok_econ.data["evolutionId"]), self._ctx(ws))
+        self.assertTrue(rb_cfg.ok, msg=rb_cfg.summary)
+        final_cfg = state_mod.read_json_file(ws / ".harness" / "config.json")
+        self.assertEqual(final_cfg["routingProfile"], "quality")
+        self.assertEqual(sorted(final_cfg["review"]["prAuditorFullDimensions"]), [1, 2, 3, 4])
 
 
 if __name__ == "__main__":

@@ -62,28 +62,39 @@ def _run_proc(cmd: str, cwd: Path, timeout_sec: float) -> tuple[Optional[int], b
             os.killpg(proc.pid, signal.SIGKILL)
         out, _ = proc.communicate()
         return None, True, out or ""
+def _is_safe_rel_pattern(pattern: str) -> bool:
+    norm = (pattern or "").replace("\\", "/").strip()
+    return bool(norm) and not os.path.isabs(norm) and ".." not in norm.split("/")
 def _resolve_report_path(root: Path, report_pattern: str) -> Optional[Path]:
-    full = str(root / report_pattern)
+    if not _is_safe_rel_pattern(report_pattern):
+        return None
+    real_root = root.resolve()
+    full = str(real_root / report_pattern)
     if any(ch in report_pattern for ch in ("*", "?", "[")):
-        hits = [Path(p) for p in glob.glob(full, recursive=True) if Path(p).is_file()]
+        hits = [Path(p) for p in glob.glob(full, recursive=True) if Path(p).is_file() and not Path(p).is_symlink() and state_mod.is_path_within(real_root, Path(p).resolve())]
         return max(hits, key=lambda p: p.stat().st_mtime) if hits else None
-    return Path(full) if Path(full).is_file() else None
+    cand = Path(full)
+    return cand if (cand.is_file() and not cand.is_symlink() and state_mod.is_path_within(real_root, cand.resolve())) else None
 def _clean_stale_reports(root: Path, report_pattern: str) -> None:
-    full = str(root / report_pattern)
+    if not _is_safe_rel_pattern(report_pattern):
+        return
+    real_root = root.resolve()
+    full = str(real_root / report_pattern)
     for p in ([Path(x) for x in glob.glob(full, recursive=True)] if any(ch in report_pattern for ch in ("*", "?", "[")) else [Path(full)]):
-        if p.is_file() and state_mod.is_path_within(root, p):
+        if p.is_file() and not p.is_symlink() and state_mod.is_path_within(real_root, p.resolve()):
             with contextlib.suppress(OSError):
                 p.unlink()
 def _clean_artifact_paths(root: Path, rel_paths: Sequence[str]) -> None:
     real_root = root.resolve()
     for rel in rel_paths:
-        if rel and not os.path.isabs(rel) and (real_root / rel) != real_root:
+        if _is_safe_rel_pattern(rel):
             cand = real_root / rel
-            with contextlib.suppress(OSError):
-                if cand.is_symlink() or cand.is_file():
-                    cand.unlink()
-                elif cand.is_dir() and state_mod.is_path_within(real_root, cand.resolve()):
-                    shutil.rmtree(cand)
+            if cand != real_root and state_mod.is_path_within(real_root, cand.parent.resolve()):
+                with contextlib.suppress(OSError):
+                    if cand.is_symlink() or (cand.is_file() and state_mod.is_path_within(real_root, cand.resolve())):
+                        cand.unlink()
+                    elif cand.is_dir() and not cand.is_symlink() and state_mod.is_path_within(real_root, cand.resolve()):
+                        shutil.rmtree(cand)
 def _save_failure_log(ctx: HarnessContext, sub_group: str, unit_label: str, cwd: Path, cmd: str, output: str) -> str:
     safe_g, safe_u = re.sub(r"[^A-Za-z0-9._-]+", "_", sub_group) or "default", re.sub(r"[^A-Za-z0-9._-]+", "_", unit_label) or "run"
     dest = ctx.harness_dir / "mutation-logs" / ctx.branch_slug / safe_g / f"{safe_u}.log"
@@ -145,6 +156,10 @@ def _execute_grouped(ctx: HarnessContext, prof: dict[str, Any], root: Path, tool
     pl = discover.plan_groups(root, prof, discover.workdir_relative(ctx.workspace, root, run_files))
     if "error" in pl:
         return {"status": "error", "mode": "error", "errorKind": "config", "reason": pl["error"]}
+    bad_unmapped = [u for u in (pl.get("unmappedFiles") or []) if str(u.get("reason") or "") in ("no project", "project not in any group")]
+    if bad_unmapped:
+        desc = ", ".join(f"{u['file']} ({u['reason']})" for u in bad_unmapped[:8])
+        return {"status": "error", "mode": "error", "errorKind": "config", "reason": f"changed production file(s) unmapped by mutation groups: {desc}"}
     exclude = [str(x) for x in (prof.get("exclude") or [])] if isinstance(prof.get("exclude"), list) else []
     allowed = prof.get("allowedExitCodes") if isinstance(prof.get("allowedExitCodes"), list) else [0, 1]
     specs: dict[tuple[str, int], dict[str, Any]] = {}
@@ -329,6 +344,8 @@ def cmd_mutation(args: Any, ctx: HarnessContext) -> GateResult:
     threshold = int(raw_thr) if raw_thr is not None else int(ctx.config.get("mutationThreshold", 70))
     if threshold < 1 or threshold > 100:
         return GateResult(ok=False, gate="mutation", summary=f"invalid-threshold:{threshold}")
+    if getattr(args, "auto_stamp", False) and threshold < 70:
+        return GateResult(ok=False, gate="mutation", summary=f"threshold-below-security-floor:{threshold}<70")
     state_dir = ctx.branch_state_dir
     if getattr(args, "reset_rounds", False):
         with state_mod.locked_state_file(state_dir, "mutation"):
