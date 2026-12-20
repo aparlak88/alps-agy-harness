@@ -31,20 +31,17 @@ ACTIVE_JEV_TOOL_DESCRIPTIONS: dict[str, str] = {
     "jev_ask": "Evaluate multiple typed check, score, or classify questions in one batched call.",
     "jev_triage": "Batch-screen items (by path or text) against typed risk questions with calibrated scores.",
     "jev_check": "Evaluate a yes/no grounding or invariant check with calibrated probability threshold.",
-    "jev_score": "Calibrate a finding or option onto an ordered severity or quality levels scale.",
-}
+    "jev_score": "Calibrate a finding or option onto an ordered severity or quality levels scale."}
 _ALLOWED_PARENT_ENV_KEYS: frozenset[str] = frozenset({
-    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SYSTEMROOT", "USER", "LOGNAME", "SHELL",
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
-})
+    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SYSTEMROOT", "USER", "LOGNAME", "SHELL", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy"})
 _SCHEMA_MAP_KEYS: frozenset[str] = frozenset({"properties", "patternProperties", "$defs", "definitions"})
 _SCHEMA_LIST_KEYS: frozenset[str] = frozenset({"anyOf", "oneOf", "allOf", "prefixItems"})
 _SCHEMA_NODE_KEYS: frozenset[str] = frozenset({"not", "if", "then", "else", "propertyNames", "additionalItems"})
 _SCHEMA_SCALAR_KEYS: frozenset[str] = frozenset({
     "type", "required", "items", "enum", "$ref", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
     "multipleOf", "minItems", "maxItems", "uniqueItems", "minLength", "maxLength", "minProperties",
-    "maxProperties", "pattern", "format", "default", "const", "additionalProperties", "nullable",
-})
+    "maxProperties", "pattern", "format", "default", "const", "additionalProperties", "nullable"})
 _SENTENCE_SPLIT_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)\.\s+|;\s+|\s+—\s+")
 def _condense_sentence(text: str, max_chars: int = 56) -> str:
     clean = " ".join((text or "").split()).strip()
@@ -130,8 +127,7 @@ def _build_child_env_and_cmd(main_project_root: Path, cmd_override: Optional[Seq
     env.update({
         "NPM_CONFIG_PREFIX": str(npm_cache / "prefix"), "COREPACK_HOME": str(npm_cache / "corepack"),
         "XDG_CACHE_HOME": str(xdg_dir / "cache"), "XDG_CONFIG_HOME": str(xdg_dir / "config"),
-        "TMPDIR": str(tmp_dir), "NPM_CONFIG_UPDATE_NOTIFIER": "false", "NO_UPDATE_NOTIFIER": "1", "GIT_CONFIG_NOSYSTEM": "1",
-    })
+        "TMPDIR": str(tmp_dir), "NPM_CONFIG_UPDATE_NOTIFIER": "false", "NO_UPDATE_NOTIFIER": "1", "GIT_CONFIG_NOSYSTEM": "1"})
     if cmd_override: return [str(x) for x in cmd_override], env, ts_key
     raw_env_cmd = os.environ.get("HARNESS_JEV_MCP_CMD", "").strip()
     if raw_env_cmd:
@@ -172,8 +168,7 @@ def _write_rpc_frame(stream: BinaryIO, payload_bytes: bytes, framing: str) -> No
     stream.flush()
 def run_bridge(
     stdin_buf: Optional[BinaryIO] = None, stdout_buf: Optional[BinaryIO] = None,
-    stderr_buf: Optional[BinaryIO] = None, plugin_root: Optional[Path] = None, cmd_override: Optional[Sequence[str]] = None,
-) -> int:
+    stderr_buf: Optional[BinaryIO] = None, plugin_root: Optional[Path] = None, cmd_override: Optional[Sequence[str]] = None) -> int:
     """Launch jev-mcp under in-project sandbox and proxy stdio JSON-RPC with tools/list compression."""
     in_s = sys.stdin.buffer if stdin_buf is None else stdin_buf
     out_s = sys.stdout.buffer if stdout_buf is None else stdout_buf

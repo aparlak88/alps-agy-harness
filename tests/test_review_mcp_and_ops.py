@@ -8,9 +8,7 @@ if str(SCRIPTS_DIR) not in sys.path: sys.path.insert(0, str(SCRIPTS_DIR))
 def _git_env() -> dict[str, str]:
     return {
         **os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
-        "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
-    }
+        "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com"}
 def _make_hermetic_git_repo(prefix: str = "f2") -> Path:
     base = REPO_ROOT / ".harness" / "cache" / "test-workspaces"
     base.mkdir(parents=True, exist_ok=True)
@@ -32,8 +30,7 @@ def _build_bloated_jev_tools(extra_props: int = 0) -> list[dict]:
         ("jev_triage", ["items", "questions"], {"items": {"type": "array", "minItems": 1, "maxItems": 50, "description": "Items." + pad, "items": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string", "description": "ID." + pad}, "path": {"type": "string", "description": "Path." + pad}, "text": {"type": "string", "description": "Text." + pad}}}}, "questions": {"type": "array", "minItems": 1, "items": q_ref, "description": "Questions." + pad}}, {"QuestionItem": q_def}),
         ("jev_check", ["state", "question"], {"state": {"type": "string", "description": "Evidence." + pad}, "question": {"type": "string", "description": "Check." + pad}, "yes_at_or_above": {"type": "number", "description": "Threshold." + pad}}, None),
         ("jev_score", ["state", "question", "levels"], {"state": {"type": "string", "description": "Finding." + pad}, "question": {"type": "string", "description": "Criterion." + pad}, "levels": {"type": "array", "minItems": 2, "items": {"type": "string"}, "description": "Levels." + pad}}, None),
-        ("jev_models", [], {"verbose": {"type": "boolean", "description": "Verbose." + pad}}, None),
-    ]
+        ("jev_models", [], {"verbose": {"type": "boolean", "description": "Verbose." + pad}}, None)]
     out = []
     for n, req, props, defs in specs:
         in_s = {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "required": req, "properties": props, **({"$defs": defs} if defs else {})}
@@ -76,8 +73,7 @@ class JevMcpLauncherTests(unittest.TestCase):
             encoding="utf-8",
         )
         reqs = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "jev_classify", "arguments": {"classes": ["quick_fix", "full_project"], "query": "Fix typo"}}},
         ]
         c_env = {**env, "GITHUB_TOKEN": "ghp_parentsecret1234567890", "NPM_TOKEN": "npm_secret", "DATABASE_URL": "postgres://secret", "ANTHROPIC_API_KEY": "sk-ant-api03-parentsecret123456", "AWS_SECRET_ACCESS_KEY": "awssecret", "HARNESS_JEV_MCP_CMD": json.dumps([sys.executable, str(fake_server)])}
@@ -109,8 +105,7 @@ class JevMcpLauncherTests(unittest.TestCase):
         huge_msg = {"jsonrpc": "2.0", "id": 9, "result": {"tools": _build_bloated_jev_tools(extra_props=18)}}
         wt_chk = subprocess.run(
             [sys.executable, "-c", f"import importlib.util, io, json, pathlib; p = pathlib.Path('scripts/run-jev-mcp.py').resolve(); s = importlib.util.spec_from_file_location('m', p); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); ok, root, _ = m.resolve_launcher_scope(); c = m.compress_tools_list_response({huge_msg!r}); assert ok and len(json.dumps(c, separators=(',', ':')).encode()) <= 3500 and m._read_rpc_frame(io.BytesIO(b'Content-Type: x\\r\\nContent-Length: bad\\r\\n\\r\\n{{}}')) is None; print(root.resolve())"],
-            cwd=wt_self, env=env, capture_output=True, text=True, timeout=10,
-        )
+            cwd=wt_self, env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(wt_chk.returncode, 0, msg=wt_chk.stderr)
         self.assertEqual(Path(wt_chk.stdout.strip()), ws_self.resolve())
         subprocess.run(["git", "worktree", "remove", "--force", str(wt_self)], cwd=ws_self, env=env, check=True)
@@ -192,8 +187,7 @@ class ReviewEngineAndContextPackTests(unittest.TestCase):
         defaults = {
             "kind": "pre-pr", "provider": None, "model": None, "max_rounds": None, "plan": None, "allow_file": [],
             "target": [], "auto_stamp": True, "reset_rounds": False, "prepare": False, "resume": False,
-            "record_file": None, "record_stdin": False, "agent_step_failed": None,
-        }
+            "record_file": None, "record_stdin": False, "agent_step_failed": None}
         return type("RevArgs", (), {**defaults, **kw})()
     def test_context_pack_375_line_deletion_rename_preservation_lockfiles_and_regression_hygiene(self) -> None:
         from harness_lib import review as rev_mod, state as state_mod
@@ -286,8 +280,7 @@ class ReviewEngineAndContextPackTests(unittest.TestCase):
         self.assertIn("workflow-executed", rev_mod.cmd_review(self._rev_args(resume=True), ctx).summary)
         state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-executed.json", {
             "kind": "pre-pr", "nonce": agent_step["nonce"], "stepIdx": 14, "scriptSha256": agent_step["scriptSha256"],
-            "verdict": wf_verdict["verdict"], "resultSha256": wf_verdict["resultSha256"], "verifiedAt": state_mod.utc_now_iso(),
-        })
+            "verdict": wf_verdict["verdict"], "resultSha256": wf_verdict["resultSha256"], "verifiedAt": state_mod.utc_now_iso()})
         # I-N3: Same-kind --reset-rounds DENIED when witnessed verdict exists and tree has NOT drifted!
         self.assertIn("cannot-reset-unconsumed-witnessed-verdict", rev_mod.cmd_review(self._rev_args(reset_rounds=True), ctx).summary)
         self.assertIn("verdict-shopping", rev_mod.cmd_review(self._rev_args(agent_step_failed="crash"), ctx).summary)
@@ -311,6 +304,8 @@ class ReviewEngineAndContextPackTests(unittest.TestCase):
         ctx2 = state_mod.build_context(plugin_root=mount, cwd=ws)
         self.assertEqual(rev_mod.cmd_review(self._rev_args(), ctx2).exit_code, EXIT_AGENT_STEP_REQUIRED)
         self.assertTrue(rev_mod.cmd_review(self._rev_args(agent_step_failed="workflow crashed"), ctx2).ok)
+        # I-R1: Fallback --resume MUST reject narrowed --target scope instead of resetting unscoped breaker!
+        self.assertIn("scope-changed-on-resume", rev_mod.cmd_review(self._rev_args(resume=True, target=["app.py"]), ctx2).summary)
         class _FakeResp:
             def __enter__(self): return self
             def __exit__(self, *a): return False
@@ -337,18 +332,24 @@ class ReviewEngineAndContextPackTests(unittest.TestCase):
         (ws / ".harness" / "state" / "runtime-capabilities.json").write_text(json.dumps({"schemaVersion": 1, "verifiedAt": "2026-12-20T00:00:00Z", "agyOpusSupported": True, "toolNames": {}}), encoding="utf-8")
         ctx = state_mod.build_context(plugin_root=mount, cwd=ws)
         v_pass = {"verdict": "PASS", "criticalCount": 0, "importantCount": 0, "summary": "ok", "findings": []}
+        # C2 + I-R2: Orphan or tampered workflow-executed.json rejected on --resume AND recoverable via --reset-rounds (zero deadlock!)
         state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-executed.json", {
             "kind": "pre-pr", "nonce": "abc", "stepIdx": 1, "scriptSha256": "deadbeef",
-            "verdict": v_pass, "resultSha256": rev_mod.canonical_verdict_sha256(v_pass), "verifiedAt": state_mod.utc_now_iso(),
-        })
+            "verdict": v_pass, "resultSha256": rev_mod.canonical_verdict_sha256(v_pass), "verifiedAt": state_mod.utc_now_iso()})
         self.assertIn("orphan", rev_mod.cmd_review(self._rev_args(resume=True), ctx).summary)
-        (ctx.branch_state_dir / "workflow-executed.json").unlink()
+        self.assertTrue(rev_mod.cmd_review(self._rev_args(reset_rounds=True, prepare=True), ctx).ok)
+        self.assertEqual(rev_mod.cmd_review(self._rev_args(), ctx).exit_code, EXIT_AGENT_STEP_REQUIRED)
+        step_bad_sha = state_mod.read_json_file(ctx.branch_state_dir / "agent-step.json")
+        state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-executed.json", {
+            "kind": "pre-pr", "nonce": step_bad_sha["nonce"], "stepIdx": 1, "scriptSha256": step_bad_sha["scriptSha256"],
+            "verdict": v_pass, "resultSha256": "0" * 64, "verifiedAt": state_mod.utc_now_iso()})
+        self.assertIn("resultSha256-mismatch", rev_mod.cmd_review(self._rev_args(resume=True), ctx).summary)
+        self.assertTrue(rev_mod.cmd_review(self._rev_args(reset_rounds=True, prepare=True), ctx).ok)
         self.assertEqual(rev_mod.cmd_review(self._rev_args(target=["svc.py"], auto_stamp=False), ctx).exit_code, EXIT_AGENT_STEP_REQUIRED)
         step_sc = state_mod.read_json_file(ctx.branch_state_dir / "agent-step.json")
         state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-executed.json", {
             "kind": "pre-pr", "nonce": step_sc["nonce"], "stepIdx": 2, "scriptSha256": step_sc["scriptSha256"],
-            "verdict": v_pass, "resultSha256": rev_mod.canonical_verdict_sha256(v_pass), "verifiedAt": state_mod.utc_now_iso(),
-        })
+            "verdict": v_pass, "resultSha256": rev_mod.canonical_verdict_sha256(v_pass), "verifiedAt": state_mod.utc_now_iso()})
         self.assertIn("scope-changed", rev_mod.cmd_review(self._rev_args(resume=True, auto_stamp=True), ctx).summary)
         ok_scoped = rev_mod.cmd_review(self._rev_args(resume=True, auto_stamp=False), ctx)
         self.assertTrue(ok_scoped.ok and not ok_scoped.data["stamped"] and not (ctx.branch_state_dir / "pr-review-pass.json").exists())
@@ -357,8 +358,7 @@ class ReviewEngineAndContextPackTests(unittest.TestCase):
         v_fail = {"verdict": "FAIL", "criticalCount": 1, "importantCount": 0, "summary": "Auth bypass", "findings": [{"id": "C1", "severity": "Critical", "file": "svc.py", "line": 1, "message": "Bypass"}]}
         state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-executed.json", {
             "kind": "pre-pr", "nonce": step_dr["nonce"], "stepIdx": 3, "scriptSha256": step_dr["scriptSha256"],
-            "verdict": v_fail, "resultSha256": rev_mod.canonical_verdict_sha256(v_fail), "verifiedAt": state_mod.utc_now_iso(),
-        })
+            "verdict": v_fail, "resultSha256": rev_mod.canonical_verdict_sha256(v_fail), "verifiedAt": state_mod.utc_now_iso()})
         self.assertIn("pending-agent-step-for-pre-pr", rev_mod.cmd_review(self._rev_args(kind="tdd", reset_rounds=True), ctx).summary)
         (ws / "svc.py").write_text("def auth() -> bool:\n    return False\n", encoding="utf-8")
         subprocess.run(["git", "add", "svc.py"], cwd=ws, env=env, check=True)
@@ -372,8 +372,7 @@ class ReviewEngineAndContextPackTests(unittest.TestCase):
         malformed_fail = {"verdict": "FAIL", "criticalCount": 0, "importantCount": 1, "summary": "Broken auth", "extraField": 1, "findings": [{"severity": "High", "file": "svc.py", "line": None, "message": "Missing check"}]}
         state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-executed.json", {
             "kind": "pre-pr", "nonce": step_mf["nonce"], "stepIdx": 4, "scriptSha256": step_mf["scriptSha256"],
-            "verdict": malformed_fail, "resultSha256": rev_mod.canonical_verdict_sha256(malformed_fail), "verifiedAt": state_mod.utc_now_iso(),
-        })
+            "verdict": malformed_fail, "resultSha256": rev_mod.canonical_verdict_sha256(malformed_fail), "verifiedAt": state_mod.utc_now_iso()})
         res_mf = rev_mod.cmd_review(self._rev_args(resume=True), ctx)
         self.assertEqual((res_mf.ok, res_mf.exit_code, res_mf.data["provider"]), (False, 1, "agy_opus"))
         self.assertEqual(state_mod.read_json_file(ctx.branch_state_dir / "review-rounds-pre-pr.json")["currentRound"], 1)
@@ -395,8 +394,7 @@ class ReviewEngineAndContextPackTests(unittest.TestCase):
         bad_v = {**v_pass, "unexpectedExtraKey": True}
         state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-executed.json", {
             "kind": "pre-pr", "nonce": step_bad["nonce"], "stepIdx": 5, "scriptSha256": step_bad["scriptSha256"],
-            "verdict": bad_v, "resultSha256": rev_mod.canonical_verdict_sha256(bad_v), "verifiedAt": state_mod.utc_now_iso(),
-        })
+            "verdict": bad_v, "resultSha256": rev_mod.canonical_verdict_sha256(bad_v), "verifiedAt": state_mod.utc_now_iso()})
         with mock.patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}", "OPENROUTER_API_KEY": "sk-or-v1-envsecret1234567890", "ANTHROPIC_API_KEY": "sk-ant-api03-validclaudeauth123456"}):
             res_fall = rev_mod.cmd_review(self._rev_args(resume=True), state_mod.build_context(plugin_root=mount, cwd=ws))
         self.assertTrue(res_fall.ok and res_fall.data["provider"] == "claude_cli" and (ctx.branch_state_dir / "pr-review-pass.json").is_file())
@@ -404,12 +402,14 @@ class ReviewEngineAndContextPackTests(unittest.TestCase):
         self.assertTrue(logged["hasAnthKey"] and not logged["hasOrKey"] and "--safe-mode" in logged["argv"] and "Read,Grep,Glob" in logged["argv"])
         self.assertTrue(str(ctx.branch_state_dir) in logged["argv"] and "--dangerously-skip-permissions" not in logged["argv"])
         self.assertEqual(logged["argv"][logged["argv"].index("--max-turns") + 1], "12")
-        # I-N4 + I7: pr-review --verdict FAIL revokes pr-review-pass.json AND locks full config provider chain (no downgrade to openrouter!)
+        # I-N4 + I-R1 + I7: pr-review FAIL revokes stamp, locks full config chain AND locks scopeLocked={"targets": [], ...}
         pr_f = rev_mod.cmd_pr_review(type("PR", (), {"verdict": "FAIL", "critical": 0, "important": 1, "provider": "openrouter", "model": "qwen/qwen3-coder:free", "max_rounds": None, "circuit_breaker_override": False, "reason": ""})(), ctx)
         self.assertFalse(pr_f.ok)
         self.assertFalse((ctx.branch_state_dir / "pr-review-pass.json").exists())
-        locked_chain = [p["provider"] for p in state_mod.read_json_file(ctx.branch_state_dir / "review-rounds-pre-pr.json")["providersLocked"]]
-        self.assertEqual(locked_chain, ["agy_opus", "claude_cli", "openrouter"])
+        pr_rounds = state_mod.read_json_file(ctx.branch_state_dir / "review-rounds-pre-pr.json")
+        self.assertEqual([p["provider"] for p in pr_rounds["providersLocked"]], ["agy_opus", "claude_cli", "openrouter"])
+        self.assertIn("scope-locked", rev_mod.cmd_review(self._rev_args(target=["svc.py"]), ctx).summary)
+        self.assertIsNotNone(rev_mod.extract_verdict_from_text("Findings:\n{\n  \"verdict\": \"FAIL\",\n  \"criticalCount\": 0,\n  \"importantCount\": 1,\n  \"findings\": [{\"severity\": \"High\", \"line\": null}]\n}\nTrailing note.", coerce_fail=True)[0])
         for v_t, c_t in (("PASS", 0), ("FAIL", 2)):
             self.assertFalse(rev_mod.cmd_pr_review(type("PR", (), {"verdict": v_t, "critical": c_t, "important": 0, "provider": "agy_opus", "model": "claude-opus-5-5", "max_rounds": None, "circuit_breaker_override": True, "reason": "bad"})(), ctx).ok)
         rpath = ctx.branch_state_dir / "review-rounds-pre-pr.json"
@@ -434,8 +434,7 @@ class ReviewEngineAndContextPackTests(unittest.TestCase):
             "custom=my_custom_env_secret_val SAFE: task_list risk_score disk-usage ask_question network_timeout framework-agnostic Bearer authentication"
         )
         redacted = rev_mod.redact_secrets(raw_secret_sample, extra_secrets=["my_custom_env_secret_val"])
-        for leaked in ("ts_live_", "sk-live-", "ghp_", "github_pat_", "AIzaSy", "eyJhbGci", "my_custom_env_secret_val"):
-            self.assertNotIn(leaked, redacted)
+        for leaked in ("ts_live_", "sk-live-", "ghp_", "github_pat_", "AIzaSy", "eyJhbGci", "my_custom_env_secret_val"): self.assertNotIn(leaked, redacted)
         for safe_tok in ("task_list", "risk_score", "disk-usage", "ask_question", "network_timeout", "framework-agnostic", "Bearer authentication"):
             self.assertIn(safe_tok, redacted)
         ws, mount = self._setup_branch_repo("turns", cfg={"review": {"maxReviewRounds": 2, "providers": ["claude_cli", "openrouter"]}})
@@ -497,7 +496,7 @@ class OpsShieldsAndPrePrRunTests(unittest.TestCase):
         noisy_script = (
             "for i in range(140):\n"
             "    if i == 10: print('0 failed in AGR_888 suite')\n"
-            "    elif i == 25: print('ERROR: [AGR_012] REMEDIATION: Domain layer must not import Infrastructure')\n"
+            "    elif i == 25: print('ERROR: test_AGR_012_domain_isolation REMEDIATION: Domain layer must not import Infrastructure')\n"
             "    elif i == 90: print('AssertionError: expected pure domain entity')\n"
             "    else: print(f'info line {i}')\n"
             "raise SystemExit(44)\n"
@@ -600,8 +599,7 @@ class OpsShieldsAndPrePrRunTests(unittest.TestCase):
         v_pass = {"verdict": "PASS", "criticalCount": 0, "importantCount": 0, "summary": "All clean.", "findings": []}
         state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-executed.json", {
             "kind": "pre-pr", "nonce": step["nonce"], "stepIdx": 5, "scriptSha256": step["scriptSha256"],
-            "verdict": v_pass, "resultSha256": rev_mod.canonical_verdict_sha256(v_pass), "verifiedAt": state_mod.utc_now_iso(),
-        })
+            "verdict": v_pass, "resultSha256": rev_mod.canonical_verdict_sha256(v_pass), "verifiedAt": state_mod.utc_now_iso()})
         (ws / "orders.py").write_text("def create_order() -> str:\n    return 'dirty'\n", encoding="utf-8")
         self.assertIn("dirty-working-tree", ops_mod.cmd_pre_pr_run(type("P", (), {"plan": None, "target": [], "resume": True, "json": False})(), ctx).summary)
         (ws / "orders.py").write_text("def create_order() -> str:\n    return 'ok'\n", encoding="utf-8")

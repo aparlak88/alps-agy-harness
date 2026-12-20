@@ -7,11 +7,10 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 from harness_lib import (
     EXIT_AGENT_STEP_REQUIRED, EXIT_CIRCUIT_BREAKER, EXIT_FAIL, EXIT_PROVIDER_UNAVAILABLE,
-    GateResult, HarnessContext, TRACK_CLASSES, dispatch_command, format_gate_result, normalize_rel_path, state as state_mod,
-)
+    GateResult, HarnessContext, TRACK_CLASSES, dispatch_command, format_gate_result, normalize_rel_path, state as state_mod)
 WARN_LINE_RE = re.compile(r"\b(?:warning|warn)\b|\b(?:CS|TS)\d{4}\b", re.IGNORECASE)
-ERR_SLICE_RE = re.compile(r"(?:error|exception|(?<!\b0\s)fail|fatal|panic|traceback|assert|syntax|remediation:)", re.IGNORECASE)
-AGR_FITNESS_RE = re.compile(r"\bAGR[-_](\d{3,})\b")
+ERR_SLICE_RE = re.compile(r"(?:(?<!\b0\s)error|exception|(?<!\b0\s)fail|fatal|panic|traceback|assert|syntax|remediation:)", re.IGNORECASE)
+AGR_FITNESS_RE = re.compile(r"(?<![A-Za-z0-9])AGR[-_](\d{3,})(?!\d)")
 IOS_NOISE_RE = re.compile(r"(?:runningboardd|SpringBoard|mDNSResponder|CoreAnalytics|symptomsd|analyticsd|distnoted|dasd|powerd)", re.IGNORECASE)
 ANDROID_NOISE_RE = re.compile(r"(?:WindowManager|SurfaceFlinger|WifiService|ActivityTaskManager|AudioFlinger|InputDispatcher|system_server)", re.IGNORECASE)
 ANDROID_KEEP_RE = re.compile(r"(?:FATAL EXCEPTION|ANR|AndroidRuntime|NullPointerException|Crash|Exception|Error|E/|F/)", re.IGNORECASE)
@@ -72,7 +71,8 @@ def cmd_quiet(args: Any, ctx: HarnessContext) -> GateResult:
         proc = subprocess.run(cmd_list, cwd=str(ctx.workspace), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=timeout_s)
         raw_out, raw_rc = proc.stdout or "", proc.returncode
     except subprocess.TimeoutExpired as exc:
-        raw_out, raw_rc = f"{exc.stdout or ''}\nCommand timed out after {timeout_s}s\n", 124
+        p_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        raw_out, raw_rc = f"{p_out}\nCommand timed out after {timeout_s}s\n", 124
     except OSError as exc:
         raw_out, raw_rc = f"Failed to execute {cmd_list[0]}: {exc}\n", 127
     elapsed = time.monotonic() - t0
@@ -96,8 +96,7 @@ def cmd_quiet(args: Any, ctx: HarnessContext) -> GateResult:
     rendered_fail = f"FAIL quiet {summary}\n" + ("\n".join(slice_80) + "\n" if slice_80 else "")
     res = GateResult(
         ok=False, gate="quiet", exit_code=eff_rc, summary=summary, details=slice_80,
-        data={"label": label, "exitCode": eff_rc, "childExitCode": raw_rc, "logPath": str(last_log)},
-        raw_stdout=None if as_json else rendered_fail,
+        data={"label": label, "exitCode": eff_rc, "childExitCode": raw_rc, "logPath": str(last_log)}, raw_stdout=None if as_json else rendered_fail,
     )
     emitted_b = len((format_gate_result(res, as_json=True) + "\n").encode("utf-8")) if as_json else len(rendered_fail.encode("utf-8"))
     state_mod.append_metric(ctx.main_project_root, "context_shield", {"label": label, "rawBytes": raw_bytes, "emittedBytes": emitted_b, "exitCode": eff_rc})
@@ -247,8 +246,7 @@ def cmd_retro(args: Any, ctx: HarnessContext) -> GateResult:
     if out_path is not None: state_mod.atomic_write_text(out_path, report)
     return GateResult(
         ok=True, gate="retro", summary=f"records={len(window)} escapes={total_escaped} savedBytes={saved_b}" + (f" out={out_path.name}" if out_path else ""),
-        data={"records": len(window), "postPrEscapes": total_escaped, "avgMutationScore": avg_mut, "savedBytes": saved_b, "report": report},
-    )
+        data={"records": len(window), "postPrEscapes": total_escaped, "avgMutationScore": avg_mut, "savedBytes": saved_b, "report": report})
 def cmd_lessons_suggest(args: Any, ctx: HarnessContext) -> GateResult:
     """Propose read-only docs/canon/lessons.md rules from recurring metrics without modifying files."""
     records = state_mod.read_metrics(ctx.main_project_root)
