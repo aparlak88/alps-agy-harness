@@ -44,4 +44,4 @@ Yeni bir PR açıldığında (`gh pr create`), `main` üzerinde damgalı yerel `
      ```bash
      python3 <cli> clear-pr-audit --verdict CHANGES_REQUESTED --critical <C> --important <I> --dimensions <d1,d4,...>
      ```
-   - Ana ajan bulguları **en fazla 1 odaklı düzeltme commit'inde** giderir (uzak PR dalında commit + `git push`; korumalı `main` üzerine yerel `--ff-only` birleşmiş dalda ise kısa ömürlü düzeltme dalı + kapılı `--ff-only` merge ile), ardından ikinci bir `pr-auditor` döngüsüne girmeden `python3 <cli> clear-pr-audit --verdict PASS --critical 0 --important 0 --dimensions <d1,d4,...>` komutuyla kilidi kapatıp oturumu sonlandırır.
+   - Ana ajan bulguları **en fazla 1 odaklı düzeltme commit'inde** giderir (uzak PR dalında commit + `git push`; korumalı `main` üzerine yerel `--ff-only` birleşmiş dalda ise kısa ömürlü düzeltme dalı + kapılı `--ff-only` merge ile), ardından ikinci bir `pr-auditor` döngüsüne girmeden ve mükerrer kaçak metriği yazmamak için `--dimensions` bayrağını tekrarlamadan `python3 <cli> clear-pr-audit --verdict PASS --critical 0 --important 0` komutuyla kilidi kapatıp oturumu sonlandırır.

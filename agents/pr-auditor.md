@@ -83,7 +83,7 @@ Tag every surviving `Critical`/`Important` finding with its dimension (`d1..d7`)
   ```bash
   python3 <cli> clear-pr-audit --verdict PASS --critical 0 --important 0
   ```
-- **`CHANGES_REQUESTED` (`Critical > 0 || Important > 0`):** Record escaped dimensions in `.harness/metrics.jsonl` (feeds the automatic `evolve` `prAuditorFullDimensions` ratchet while keeping `pr-audit-pending.json` active until the caller lands at most **1** remediation commit and clears with `--verdict PASS --critical 0 --important 0 --dimensions <d1,...>`):
+- **`CHANGES_REQUESTED` (`Critical > 0 || Important > 0`):** Record escaped dimensions in `.harness/metrics.jsonl` (feeds the automatic `evolve` `prAuditorFullDimensions` ratchet while keeping `pr-audit-pending.json` active until the caller lands at most **1** remediation commit and clears with `--verdict PASS --critical 0 --important 0` without repeating `--dimensions`, avoiding duplicate `escapeCount` entries):
   ```bash
   python3 <cli> clear-pr-audit --verdict CHANGES_REQUESTED --critical <C> --important <I> --dimensions <comma-separated d1..d7>
   ```

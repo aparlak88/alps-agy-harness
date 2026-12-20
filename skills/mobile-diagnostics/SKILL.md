@@ -10,7 +10,7 @@ iOS Simulator ve Android Emulator üzerinde çalışan uygulamaların çalışma
 ## 1. Kum Havuzu İzolasyonu ve Kabuk Kalkanı Kuralları
 
 1. **Süresiz Akış Yasağı:** `PreToolUse` kalkanı oturumu kilitleyen süresiz `adb logcat` (`-d` bayraksız) ve `xcrun simctl ... log stream` komutlarını engeller veya `mobile-logs` içine sarar.
-2. **Sıfır Proje-Dışı Okuma/Yazma:** `mobile-logs` komutu `~/Library/Logs/DiagnosticReports`, `/tmp` veya kullanıcı ev dizinindeki hiçbir yola erişmez; yalnızca `xcrun simctl spawn booted log show` ve `adb logcat -d` çıktılarını süzerek `<proje>/.harness/logs/` altına yazar.
+2. **Sıfır Proje-Dışı Okuma/Yazma:** `mobile-logs` komutu kullanıcı ev dizini altındaki işletim sistemi tanılama klasörlerine veya sistem geçici dizinlerine erişmez; yalnızca `xcrun simctl spawn booted log show` ve `adb logcat -d` çıktılarını süzerek `<proje>/.harness/logs/` altına yazar.
 3. **Güvenli Mobil Veri Kuralı:** Log çıktılarında hassas belirteçlerin düz metin görünmemesi ve `Keychain` / `Keystore` saklama kuralları için [platform-contracts.md](../spec-governance/references/platform-contracts.md) sözleşmesini izleyin.
 
 ---

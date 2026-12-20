@@ -1,16 +1,16 @@
-# Alps Antigravity Harness — Constitution
+# Alps Antigravity Harness
 
-Project-scoped harness (0 external I/O); run gates via `SessionStart` `cli` (`python3 .agents/plugins/alps-agy-harness/scripts/harness.py <cmd>`).
+Project-scoped (0 external I/O); run gates via `SessionStart` `cli` (`python3 .agents/plugins/alps-agy-harness/scripts/harness.py <cmd>`).
 
 ## 1. Intake & Parallel Phases
-- **Capsule:** If `.harness/state/<slug>/phase-brief.md` + `track.json` exist:
+- **Capsule:** When `.harness/state/<slug>/{phase-brief.md,track.json}` exist:
   - Read `phase-brief.md` first; skip `jev_classify` and `spec-governance`.
   - Touch ONLY `modifyFiles` and `createFiles`.
 - **Intake (`harness-orchestrator`):**
   - Call `call_mcp_tool` (`alps-jev` -> `jev_classify`, `act_above: 0.80`; `< 0.80` -> `full_project`).
   - If `jev` fails, STOP & run `doctor`; stamp `track --class <track>`.
 - **Plan (`spec-governance`):** `Plan -> Fazlar (Faz 0..N) -> Görevler (Görev 1..K)`.
-  - Sub-phases (`Faz 1A`, `Phase 1.1`) forbidden (`validate-plan`).
+  - No sub-phases (`Faz 1A`, `Phase 1.1` rejected by `validate-plan`).
   - Multi-phase: `Faz 0` -> merge -> `init-worktrees`.
   - Commit per green **Görev**; PR/`--ff-only` merge **once per Faz**.
 
@@ -31,8 +31,8 @@ Project-scoped harness (0 external I/O); run gates via `SessionStart` `cli` (`py
 ## 4. JIT, Shield, Subagents & PR Gates
 - **JIT & Shield:** `PreInvocation` injects `dotnet|android|angular|ios` slices; `PreToolUse` wraps builds/tests in `quiet` and logs in `mobile-logs`.
 - **Subagents & `jev`:** Prefix `invoke_subagent` with `[TIER: ...]` (`workspace="branch"` denied); batch findings in 1 `jev_ask`/`jev_triage` (`> 8` files).
-- **Standards:** English code, `docs/canon/glossary.md` (`0` `forbiddenAliases`), boundary docstrings (no parrot comments), `REMEDIATION:` checks; `glossary`/`walkthrough` default `"off"`.
+- **Standards:** English code, `docs/canon/glossary.md` (`0` `forbiddenAliases`), boundary docstrings (no parrot), `REMEDIATION:` checks; `glossary`/`walkthrough` default `"off"`.
 - **Gates (`pre-pr-readiness`, `review-pr`):**
   - `quick_fix` (`0` new, `<= 80` LOC): green `quiet` tests.
-  - Other tracks: `pre-pr-run` (`exit 44` -> `run_workflow` `agy-opus-workflow.py` -> `pre-pr-run --resume`; `exit 43` breaker; `exit 42` none) + conditional `ui` + `verify-pr-stamps`.
-  - `Stop`: single-pass `pr-auditor` + `clear-pr-audit --dimensions <d1..d7>`.
+  - Others: `pre-pr-run` (`exit 44` -> `run_workflow` `agy-opus-workflow.py` -> `pre-pr-run --resume`; `exit 43` breaker; `exit 42` none) + `ui` + `verify-pr-stamps`.
+  - `Stop`: single-pass `pr-auditor` + `clear-pr-audit` (`--dimensions` on `CHANGES_REQUESTED`).

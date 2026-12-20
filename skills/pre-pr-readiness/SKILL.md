@@ -24,7 +24,7 @@ Aktif dalın `.harness/state/<branch-slug>/track.json` kaydını kontrol edin:
    ```
    Mimari fitness (`REMEDIATION:`) testlerinin geçtiğini, mobil değişiklik varsa `mobile-logs` çıktısının temiz olduğunu ve tüm üretim/test değişikliklerinin commit edildiğini doğrulayın.
 2. **Koşullu UI & Yerleşik `browser` Sıfır-Konsol Kapısı (`ui-pass.json`):**
-   Dal farkında UI dosyası (`.html`, `.tsx`, `.jsx`, `.vue`, `.svelte`, `.css`, `.scss`, `.component.ts`, `res/layout/*.xml` veya SwiftUI/Compose görünümleri) değiştiyse:
+   Dal farkında deterministik UI dosyası (`.html`, `.htm`, `.tsx`, `.jsx`, `.vue`, `.svelte`, `.astro`, `.css`, `.scss`, `.sass`, `.less`, `.component.ts` veya `res/layout/*.xml`) değiştiyse `verify-pr-stamps` `ui-pass.json` damgasını zorunlu tutar *(SwiftUI `.swift` ve Jetpack Compose `.kt` görünüm değişikliklerinde isteğe bağlı/önerilen kalite adımı olarak da çalıştırılabilir)*:
    - Antigravity'nin yerleşik `browser` alt ajanını (`[TIER: bounded_execution]`) ve varsa Playwright E2E paketini kullanarak **0 `pageerror`, 0 beklenmeyen `console.error`, 0 HTTP `5xx`** ve `P0 = 0, P1 = 0` erişilebilirlik/görsel uyumunu doğrulayın.
    - Commit sonrasında `codeTreeSha`-bağlı UI damgasını yazın:
      ```bash
@@ -52,7 +52,7 @@ python3 <cli> pre-pr-run [--plan PLAN.md]
 
 ### B. Parametrik `review.maxReviewRounds` (`1..5`, Varsayılan `2`) ve Artımlı Mutasyon
 - **Tur ve Sağlayıcı Kilidi:** 1. turda (`full`) etkin tur tavanı (`maxRoundsLocked`) ve sağlayıcı zinciri (`providersLocked`: `["agy_opus", "claude_cli", "openrouter"]`) `review-rounds-pre-pr.json` içine kilitlenir (`PASS` alındığında sayaç arşivlenip sıfırlanır).
-- **Regresyon ve Devre Kesici:** 1. tur `FAIL` dönerse tüm `Critical`/`Important` bulguları **tek toplu düzeltme commit'inde** giderin (UI varsa `ui` damgasını tazeleyin) ve `pre-pr-run` komutunu yeniden çalıştırın (`2..maxRoundsLocked` turları yalnızca açık bulguları + `fix_diff ±20` kesitini gönderir). Son turda da `FAIL` olursa **`exit 43`** devre kesicisi tetiklenir: otomatik döngüyü durdurup kullanıcıya raporlayın (`--reset-rounds`, `--circuit-breaker-override`, `--provider`/`--model` sapmaları ve `config.json` üstü `--max-rounds` `force_ask` gerektirir). Tüm sağlayıcılar erişilemezse tur yakmadan **`exit 42`** döner.
+- **Regresyon ve Devre Kesici:** 1. tur `FAIL` dönerse tüm `Critical`/`Important` bulguları **tek toplu düzeltme commit'inde** giderin (UI varsa `ui` damgasını tazeleyin) ve `pre-pr-run` komutunu yeniden çalıştırın (`2..maxRoundsLocked` turları yalnızca açık bulguları + `fix_diff ±20` kesitini gönderir). Son turda da `FAIL` olursa **`exit 43`** devre kesicisi tetiklenir: otomatik döngüyü durdurup kullanıcıya raporlayın (`review --reset-rounds`, `pr-review ... --circuit-breaker-override --reason "<gerekçe>"`, `review` üzerindeki `--provider`/`--model` sapmaları ve `config.json` üstü `--max-rounds` `force_ask` gerektirir). Tüm sağlayıcılar erişilemezse tur yakmadan **`exit 42`** döner.
 - **7 Dilli Artımlı Mutasyon (`schemaVersion: 2`, Eşik `>= 70`):** Pre-PR `PASS` sonrasında yalnızca etkilenen üretim birimleri mutasyona girer (`test-only` ve `/AGENTS.md` değişikliklerinde `carried` olarak anında geçer). Hayatta kalan mutant varsa yalnızca testleri güçlendirip commit edin ve yeniden koşturun (`needs_llm` durumunda `--llm-report <dosya>` `force_ask` onayına tabidir).
 
 ---

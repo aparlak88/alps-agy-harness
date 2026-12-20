@@ -5,7 +5,7 @@ description: "Proje içi doctor (--only agents-md ve bütçe kapısı), telemetr
 
 # Harness Operations: Proje Doktoru, Telemetri ve Kök `AGENTS.md` Öz-Geliştirme
 
-Hiçbir proje-dışı dizine (`~/.gemini`, `~/.config`, `/tmp`) dokunmadan ortam sağlığını, sabit bağlam token bütçesini, kalite/performans telemetrisini ve yaşayan kök `<proje>/AGENTS.md` dosyasının `AGR-<NNN>` ekleme-çıkarma evrimini yönetir.
+Hiçbir proje-dışı dizine (kullanıcı ev dizini, global yapılandırma/önbellek klasörleri veya sistem geçici dizinleri) dokunmadan ortam sağlığını, sabit bağlam token bütçesini, kalite/performans telemetrisini ve yaşayan kök `<proje>/AGENTS.md` dosyasının `AGR-<NNN>` ekleme-çıkarma evrimini yönetir.
 
 ## 1. Proje Kapsamlı Ortam ve Sabit Bağlam Bütçesi Doktoru (`doctor`)
 
@@ -34,7 +34,7 @@ python3 <cli> doctor --fix --only agents-md --yes
 Proje içi `.harness/metrics.jsonl` kayıtlarından (`escapeCount`, `escapedDimensions`, `rule_hit`, `code_footprint`/`nanoFileCount`, `hook_latency_ms` `p50`/`p95`, `mutation_efficiency`, `context_shield`, `token_ledger`) özet rapor üretir:
 
 ```bash
-python3 <cli> retro --last 10 [--out .harness/state/retro-report.md]
+python3 <cli> retro --last 10 [--out .harness/logs/retro-report.md]
 python3 <cli> lessons-suggest
 ```
 

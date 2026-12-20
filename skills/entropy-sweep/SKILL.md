@@ -1,6 +1,6 @@
 ---
 name: entropy-sweep
-description: "Açık istek üzerine docs/parking-lot.md ve teknik borçları jev_score ile puanlayıp maks. 5 dosyalık mikro-PR temizliği yürütür."
+description: "Açık istek üzerine docs/parking-lot.md ve teknik borçları toplu jev_ask ile puanlayıp maks. 5 dosyalık mikro-PR temizliği yürütür."
 ---
 
 # Entropy Sweep: Kontrollü Teknik Borç ve Hijyen Temizliği

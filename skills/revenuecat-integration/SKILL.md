@@ -46,10 +46,11 @@ namespace App.Infrastructure.Billing;
 
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using App.Domain.Subscriptions;
 
-/// <summary>Infrastructure RevenueCat adapter enforcing constant-time webhook auth and DTO-to-Domain mapping.</summary>
-public sealed class RevenueCatBillingGateway(HttpClient httpClient) : IBillingGateway
+/// <summary>Infrastructure RevenueCat adapter enforcing constant-time webhook auth, in-body error checks, and fail-closed entitlement verification.</summary>
+public sealed class RevenueCatBillingGateway(HttpClient httpClient, TimeProvider timeProvider) : IBillingGateway
 {
     /// <summary>Verifies webhook bearer secret in length-hiding constant time using SHA-256 digests.</summary>
     public static bool VerifyWebhookAuthorization(string? providedHeader, string expectedHeader)
@@ -66,8 +67,26 @@ public sealed class RevenueCatBillingGateway(HttpClient httpClient) : IBillingGa
     {
         using var response = await httpClient.GetAsync($"v1/subscribers/{Uri.EscapeDataString(customerId)}", ct);
         response.EnsureSuccessStatusCode();
-        // Inspect parsed JSON body for subscriber.entitlements[entitlementId] active window before granting Pro.
-        return SubscriptionTier.Pro;
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+        var root = doc.RootElement;
+
+        if (root.TryGetProperty("code", out _) || root.TryGetProperty("errors", out _))
+            throw new InvalidOperationException("RevenueCat returned an in-body logical error payload inside HTTP 2xx.");
+
+        if (!root.TryGetProperty("subscriber", out var sub) ||
+            !sub.TryGetProperty("entitlements", out var entitlements) ||
+            !entitlements.TryGetProperty(entitlementId, out var ent))
+        {
+            return SubscriptionTier.Free;
+        }
+
+        if (!ent.TryGetProperty("expires_date", out var expProp) || expProp.ValueKind == JsonValueKind.Null)
+            return SubscriptionTier.Pro; // Lifetime verified entitlement
+
+        return DateTimeOffset.TryParse(expProp.GetString(), out var expiresAtUtc) && expiresAtUtc > timeProvider.GetUtcNow()
+            ? SubscriptionTier.Pro
+            : SubscriptionTier.Free;
     }
 }
 ```

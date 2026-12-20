@@ -237,7 +237,7 @@ export function calculateProratedCredit(cycle: BillingCycle, usedSeconds: number
   - `Domain` (`dependencies: []`, Pure Swift): Co-locate value-semantic `struct`/`enum` Entities & Value Objects (`Sendable`, `Equatable`, `<= ~300` LOC), UseCases, Domain Errors, and outbound Repository/Gateway `protocol` ports. **MUST NOT** `import SwiftUI`, `UIKit`, `Combine` UI publishers, `SwiftData`, `CoreData`, `Firebase*`, or `RevenueCat`.
   - `Data`: Implements `Domain` protocols (`URLSession`/`SwiftData`/SDK adapters + explicit DTO -> `Domain` mappers), enforces deterministic `defer` resource cleanup, checks HTTP `2xx` in-body error envelopes, avoids silent `try?` error swallowing, and stores tokens/keys/PII strictly in **`Keychain`** (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` / `WhenUnlockedThisDeviceOnly` — **never** `UserDefaults`, `@AppStorage`, or `Plist`).
   - `Features` (`Features/<BoundedContext>`): Depends only on `Domain` (+ shared UI primitives) — **MUST NOT `import Data`**. Use `@Observable` `@MainActor` ViewModels with unidirectional intent methods and thin declarative SwiftUI `View` structs.
-- **Zero-Outside-Read Diagnostics, Docs & Verification:** Never run unbounded `xcrun simctl ... log stream` and **never read `~/Library/Logs/DiagnosticReports` or outside-project paths**; always run `harness.py mobile-logs --platform ios --bundle-id <bundle.id> --last 2m` (writes filtered `simctl log show` output into `<project>/.harness/logs/`). English `Swift DocC` (`///` + `- Parameters:` / `- Returns:` / `- Throws:`) on public/internal domain, use-case, protocol, and ViewModel contracts (`*Tests.swift` exempt; no parrot comments). Verify via `harness.py quiet swift-test -- swift test` (`REMEDIATION:` fitness tests green) and stamp `harness.py ui --verdict PASS --p0 0 --p1 0` on SwiftUI view changes.
+- **Zero-Outside-Read Diagnostics, Docs & Verification:** Never run unbounded `xcrun simctl ... log stream` and **never read OS diagnostic report directories, user home paths, or system temp folders outside `<project>/`**; always run `harness.py mobile-logs --platform ios --bundle-id <bundle.id> --last 2m` (writes filtered `simctl log show` output into `<project>/.harness/logs/`). English `Swift DocC` (`///` + `- Parameters:` / `- Returns:` / `- Throws:`) on public/internal domain, use-case, protocol, and ViewModel contracts (`*Tests.swift` exempt; no parrot comments). Verify via `harness.py quiet swift-test -- swift test` (`REMEDIATION:` fitness tests green) and stamp `harness.py ui --verdict PASS --p0 0 --p1 0` on SwiftUI view changes.
 <!-- JIT_END:ios -->
 
 ### `iOS` Task-1 Architectural Fitness (`Swift Testing`) & `Swift DocC` Template
@@ -247,6 +247,15 @@ import Foundation
 import Testing
 
 struct ArchitectureFitnessTests {
+    private func swiftFiles(in root: URL) -> [URL] {
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return [] }
+        return enumerator.compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+    }
+
+    private func importsModule(_ source: String, pattern: String) -> Bool {
+        source.range(of: pattern, options: .regularExpression) != nil
+    }
+
     @Test("Domain and Features SPM targets preserve Clean Architecture import boundaries")
     func verifyCleanArchitectureImports() throws {
         let packageRoot = URL(fileURLWithPath: #filePath)
@@ -254,20 +263,28 @@ struct ArchitectureFitnessTests {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        let forbiddenInDomain = ["SwiftUI", "UIKit", "SwiftData", "CoreData", "Firebase", "RevenueCat", "Data"]
-        for file in try swiftFiles(in: packageRoot.appendingPathComponent("Sources/Domain")) {
+        let forbiddenInDomain: [(label: String, pattern: String)] = [
+            ("SwiftUI", #"(?m)^\s*import\s+SwiftUI\b"#),
+            ("UIKit", #"(?m)^\s*import\s+UIKit\b"#),
+            ("SwiftData", #"(?m)^\s*import\s+SwiftData\b"#),
+            ("CoreData", #"(?m)^\s*import\s+CoreData\b"#),
+            ("Firebase*", #"(?m)^\s*import\s+Firebase\w*\b"#),
+            ("RevenueCat", #"(?m)^\s*import\s+RevenueCat\w*\b"#),
+            ("Data", #"(?m)^\s*import\s+Data\b"#),
+        ]
+        for file in swiftFiles(in: packageRoot.appendingPathComponent("Sources/Domain")) {
             let source = try String(contentsOf: file, encoding: .utf8)
-            for mod in forbiddenInDomain where source.contains("import \(mod)") {
+            for rule in forbiddenInDomain where importsModule(source, pattern: rule.pattern) {
                 Issue.record(Comment(rawValue:
-                    "REMEDIATION: \(file.lastPathComponent) imports '\(mod)' inside Sources/Domain. Keep Domain pure Swift, declare a protocol port in Domain, and move framework/SDK adapters to Sources/Data."
+                    "REMEDIATION: \(file.lastPathComponent) imports '\(rule.label)' inside Sources/Domain. Keep Domain pure Swift, declare a protocol port in Domain, and move framework/SDK adapters to Sources/Data."
                 ))
             }
         }
 
-        for file in try swiftFiles(in: packageRoot.appendingPathComponent("Sources/Features")) {
+        for file in swiftFiles(in: packageRoot.appendingPathComponent("Sources/Features")) {
             let source = try String(contentsOf: file, encoding: .utf8)
             #expect(
-                !source.contains("import Data"),
+                !importsModule(source, pattern: #"(?m)^\s*import\s+Data\b"#),
                 "REMEDIATION: \(file.lastPathComponent) in Sources/Features must not import Data directly. Depend on Domain protocols and wire concrete adapters in the App Composition Root."
             )
         }
