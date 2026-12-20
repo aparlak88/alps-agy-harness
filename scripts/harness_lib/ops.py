@@ -7,11 +7,11 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 from harness_lib import (
     EXIT_AGENT_STEP_REQUIRED, EXIT_CIRCUIT_BREAKER, EXIT_FAIL, EXIT_PROVIDER_UNAVAILABLE,
-    GateResult, HarnessContext, dispatch_command, format_gate_result, normalize_rel_path, state as state_mod,
+    GateResult, HarnessContext, TRACK_CLASSES, dispatch_command, format_gate_result, normalize_rel_path, state as state_mod,
 )
 WARN_LINE_RE = re.compile(r"\b(?:warning|warn)\b|\b(?:CS|TS)\d{4}\b", re.IGNORECASE)
-ERR_SLICE_RE = re.compile(r"(?:error|exception|fail|fatal|panic|traceback|assert|syntax|remediation:)", re.IGNORECASE)
-AGR_FITNESS_RE = re.compile(r"\b(AGR-\d{3,})\b")
+ERR_SLICE_RE = re.compile(r"(?:error|exception|(?<!\b0\s)fail|fatal|panic|traceback|assert|syntax|remediation:)", re.IGNORECASE)
+AGR_FITNESS_RE = re.compile(r"\bAGR[-_](\d{3,})\b")
 IOS_NOISE_RE = re.compile(r"(?:runningboardd|SpringBoard|mDNSResponder|CoreAnalytics|symptomsd|analyticsd|distnoted|dasd|powerd)", re.IGNORECASE)
 ANDROID_NOISE_RE = re.compile(r"(?:WindowManager|SurfaceFlinger|WifiService|ActivityTaskManager|AudioFlinger|InputDispatcher|system_server)", re.IGNORECASE)
 ANDROID_KEEP_RE = re.compile(r"(?:FATAL EXCEPTION|ANR|AndroidRuntime|NullPointerException|Crash|Exception|Error|E/|F/)", re.IGNORECASE)
@@ -19,6 +19,12 @@ SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 DUR_RE = re.compile(r"^(\d+)([smhd])?$")
 RESERVED_EXIT_CODES = frozenset({EXIT_PROVIDER_UNAVAILABLE, EXIT_CIRCUIT_BREAKER, EXIT_AGENT_STEP_REQUIRED})
 PINNED_LOG_NAMES = frozenset({"last.log", "mobile-ios-last.log", "mobile-android-last.log"})
+def _num_int(val: Any, default: int = 0) -> int:
+    try: return default if isinstance(val, bool) else int(val or 0)
+    except (TypeError, ValueError): return default
+def _num_float(val: Any, default: float = 0.0) -> float:
+    try: return default if isinstance(val, bool) else float(val or 0.0)
+    except (TypeError, ValueError): return default
 def _lexical_safe_path(raw_path: str, default_base: Path, allowed_roots: Sequence[Path]) -> tuple[Optional[Path], str]:
     """Validate lexical containment inside allowed_roots BEFORE calling lstat/is_symlink/resolve."""
     if not raw_path or "\x00" in raw_path: return None, "invalid-empty-path"
@@ -32,16 +38,6 @@ def _lexical_safe_path(raw_path: str, default_base: Path, allowed_roots: Sequenc
         if cur.is_symlink(): return None, "symlink-rejected"
     resolved = cur.resolve()
     return (resolved, "") if any(state_mod.is_path_within(r, resolved) for r in allowed_roots) else (None, "outside-allowed-roots")
-def _ensure_local_git_exclude(ctx: HarnessContext) -> None:
-    res = state_mod.run_git(ctx.workspace, ["rev-parse", "--git-path", "info/exclude"])
-    if res.returncode != 0 or not res.stdout.strip(): return
-    allowed = [r for r in (ctx.main_project_root, ctx.git_common_dir, ctx.workspace) if r is not None]
-    ex_path, err = _lexical_safe_path(res.stdout.strip(), ctx.workspace, allowed)
-    if ex_path is None or err: return
-    existing = ex_path.read_text(encoding="utf-8", errors="replace") if ex_path.is_file() else ""
-    if ".harness/" not in existing.splitlines():
-        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
-        state_mod.atomic_write_text(ex_path, f"{existing}{prefix}.harness/\n")
 def _prune_old_logs(logs_dir: Path, keep: int = 25) -> None:
     if not logs_dir.is_dir(): return
     candidates = sorted((p for p in logs_dir.glob("*.log") if p.name not in PINNED_LOG_NAMES and not p.is_symlink()), key=lambda p: p.name)
@@ -50,12 +46,14 @@ def _prune_old_logs(logs_dir: Path, keep: int = 25) -> None:
 def _extract_smart_error_slice(lines: Sequence[str], cap: int = 80) -> list[str]:
     if len(lines) <= cap: return list(lines)
     err_idx = [i for i, ln in enumerate(lines) if ERR_SLICE_RE.search(ln)]
+    picked = [*err_idx[:16], *err_idx[-10:]] if len(err_idx) > 26 else err_idx
     selected: set[int] = set()
-    for idx in err_idx[:35]:
-        selected.update(i for i in (idx - 1, idx, idx + 1) if 0 <= i < len(lines))
+    for idx in picked:
+        for i in (idx - 1, idx, idx + 1):
+            if 0 <= i < len(lines) and len(selected) < cap: selected.add(i)
     rem = cap - len(selected)
     if rem > 0: selected.update(range(max(0, len(lines) - rem), len(lines)))
-    return [lines[i] for i in sorted(selected)[-cap:]]
+    return [lines[i] for i in sorted(selected)[:cap]]
 def _normalize_child_rc(raw_rc: int) -> int:
     return 0 if raw_rc == 0 else ((128 + abs(raw_rc)) if raw_rc < 0 else (EXIT_FAIL if raw_rc in RESERVED_EXIT_CODES else raw_rc))
 def cmd_quiet(args: Any, ctx: HarnessContext) -> GateResult:
@@ -65,14 +63,16 @@ def cmd_quiet(args: Any, ctx: HarnessContext) -> GateResult:
     cmd_list = list(getattr(args, "cmd", []) or [])
     cmd_list = cmd_list[1:] if (cmd_list and cmd_list[0] == "--") else cmd_list
     if not cmd_list: return GateResult(ok=False, gate="quiet", summary="missing-command")
-    _ensure_local_git_exclude(ctx)
     ctx.logs_dir.mkdir(parents=True, exist_ok=True)
     run_log = ctx.logs_dir / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}-{label}.log"
     last_log = ctx.logs_dir / "last.log"
+    timeout_s = max(10, _num_int(os.environ.get("HARNESS_QUIET_TIMEOUT_SEC"), 900))
     t0 = time.monotonic()
     try:
-        proc = subprocess.run(cmd_list, cwd=str(ctx.workspace), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        proc = subprocess.run(cmd_list, cwd=str(ctx.workspace), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=timeout_s)
         raw_out, raw_rc = proc.stdout or "", proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        raw_out, raw_rc = f"{exc.stdout or ''}\nCommand timed out after {timeout_s}s\n", 124
     except OSError as exc:
         raw_out, raw_rc = f"Failed to execute {cmd_list[0]}: {exc}\n", 127
     elapsed = time.monotonic() - t0
@@ -89,8 +89,8 @@ def cmd_quiet(args: Any, ctx: HarnessContext) -> GateResult:
         state_mod.append_metric(ctx.main_project_root, "context_shield", {"label": label, "rawBytes": raw_bytes, "emittedBytes": emitted_b, "exitCode": 0})
         return res
     eff_rc = _normalize_child_rc(raw_rc)
-    for rid in dict.fromkeys(r for ln in out_lines if ERR_SLICE_RE.search(ln) for r in AGR_FITNESS_RE.findall(ln)):
-        state_mod.append_metric(ctx.main_project_root, "rule_hit", {"ruleId": rid, "source": "fitness_test"})
+    for num in dict.fromkeys(num for ln in out_lines if ERR_SLICE_RE.search(ln) for num in AGR_FITNESS_RE.findall(ln)):
+        state_mod.append_metric(ctx.main_project_root, "rule_hit", {"ruleId": f"AGR-{num}", "source": "fitness_test"})
     slice_80 = _extract_smart_error_slice(out_lines, cap=80)
     summary = f"[{label}] (exit={raw_rc}, log=.harness/logs/last.log)"
     rendered_fail = f"FAIL quiet {summary}\n" + ("\n".join(slice_80) + "\n" if slice_80 else "")
@@ -103,17 +103,17 @@ def cmd_quiet(args: Any, ctx: HarnessContext) -> GateResult:
     state_mod.append_metric(ctx.main_project_root, "context_shield", {"label": label, "rawBytes": raw_bytes, "emittedBytes": emitted_b, "exitCode": eff_rc})
     return res
 def _resolve_in_project_screenshot(ctx: HarnessContext, raw_shot: str) -> tuple[Optional[Path], str]:
-    resolved, err = _lexical_safe_path(raw_shot, ctx.workspace, (ctx.workspace, ctx.main_project_root))
-    if resolved is None: return None, "screenshot-cannot-target-symlink" if err == "symlink-rejected" else "screenshot-path-outside-project"
-    if not resolved.name.lower().endswith(".png"): return None, "screenshot-must-have-png-extension"
-    base_root = ctx.workspace.resolve() if state_mod.is_path_within(ctx.workspace, resolved) else ctx.main_project_root.resolve()
-    rel_parts = resolved.relative_to(base_root).parts
-    if not rel_parts: return None, "screenshot-invalid-target"
-    if rel_parts[0].startswith("."):
-        if len(rel_parts) < 3 or rel_parts[:2] != (".harness", "logs") or any(p.startswith(".") for p in rel_parts[2:]):
-            return None, "screenshot-cannot-target-protected-dot-directory"
-    elif any(p.startswith(".") for p in rel_parts): return None, "screenshot-cannot-target-hidden-path"
+    allowed_logs = [ctx.main_project_root / ".harness" / "logs", ctx.workspace / ".harness" / "logs"]
+    resolved, err = _lexical_safe_path(raw_shot, ctx.workspace, allowed_logs)
+    if resolved is None: return None, "screenshot-cannot-target-symlink" if err == "symlink-rejected" else "screenshot-must-be-inside-harness-logs"
+    if not resolved.name.lower().endswith(".png") or resolved.name.startswith("."): return None, "screenshot-must-have-png-extension"
     return resolved, ""
+def _atomic_write_bytes(target_path: Path, payload: bytes) -> None:
+    if target_path.is_symlink(): raise OSError("refusing symlink target")
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target_path.parent / f".{target_path.name}.tmp.{os.getpid()}"
+    tmp.write_bytes(payload)
+    os.replace(tmp, target_path)
 def _parse_android_since_arg(last_dur: str) -> list[str]:
     m = DUR_RE.fullmatch(last_dur)
     if not m: return []
@@ -123,10 +123,8 @@ def cmd_mobile_logs(args: Any, ctx: HarnessContext) -> GateResult:
     """Capture and filter iOS simctl or Android adb logcat strictly in-project without external DiagnosticReports reads."""
     platform, as_json = str(getattr(args, "platform", "") or "").strip(), bool(getattr(args, "json", False))
     if platform not in ("ios", "android"): return GateResult(ok=False, gate="mobile-logs", summary=f"invalid-platform:{platform}")
-    bundle_id = str(getattr(args, "bundle_id", "") or "").strip()
-    package = str(getattr(args, "package", "") or "").strip()
-    last_dur = str(getattr(args, "last", "5m") or "5m").strip()
-    raw_shot = str(getattr(args, "screenshot", "") or "").strip()
+    bundle_id, package = str(getattr(args, "bundle_id", "") or "").strip(), str(getattr(args, "package", "") or "").strip()
+    last_dur, raw_shot = str(getattr(args, "last", "5m") or "5m").strip(), str(getattr(args, "screenshot", "") or "").strip()
     for ident in (bundle_id, package, last_dur):
         if ident and (ident.startswith("-") or not SAFE_ID_RE.fullmatch(ident)):
             return GateResult(ok=False, gate="mobile-logs", summary=f"invalid-identifier:{ident}")
@@ -139,20 +137,17 @@ def cmd_mobile_logs(args: Any, ctx: HarnessContext) -> GateResult:
         xcrun_bin = os.environ.get("HARNESS_XCRUN_BIN", "").strip() or shutil.which("xcrun") or ""
         if not xcrun_bin: return GateResult(ok=False, gate="mobile-logs", summary="xcrun-not-found")
         cmd = [xcrun_bin, "simctl", "spawn", "booted", "log", "show", "--style", "compact", "--last", last_dur]
-        if bundle_id:
-            cmd.extend(["--predicate", f"subsystem CONTAINS '{bundle_id}' OR processImagePath CONTAINS '{bundle_id}' OR composedMessage CONTAINS '{bundle_id}'"])
-        try:
-            proc = subprocess.run(cmd, cwd=str(ctx.workspace), capture_output=True, text=True, errors="replace", timeout=20)
+        if bundle_id: cmd.extend(["--predicate", f"subsystem CONTAINS '{bundle_id}' OR processImagePath CONTAINS '{bundle_id}' OR composedMessage CONTAINS '{bundle_id}'"])
+        try: proc = subprocess.run(cmd, cwd=str(ctx.workspace), capture_output=True, text=True, errors="replace", timeout=20)
         except (OSError, subprocess.TimeoutExpired) as exc: return GateResult(ok=False, gate="mobile-logs", summary=f"simctl-failed:{exc}")
-        if proc.returncode != 0 and not (proc.stdout or "").strip():
-            return GateResult(ok=False, gate="mobile-logs", summary=f"simctl-exit-{proc.returncode}")
+        if proc.returncode != 0 and not (proc.stdout or "").strip(): return GateResult(ok=False, gate="mobile-logs", summary=f"simctl-exit-{proc.returncode}")
         raw_dump = f"{proc.stdout or ''}{proc.stderr or ''}"
+        log_path = state_mod.atomic_write_text(ctx.logs_dir / "mobile-ios-last.log", raw_dump)
         if shot_path is not None:
             shot_path.parent.mkdir(parents=True, exist_ok=True)
             s_proc = subprocess.run([xcrun_bin, "simctl", "io", "booted", "screenshot", str(shot_path)], cwd=str(ctx.workspace), capture_output=True, timeout=15)
             if s_proc.returncode != 0: return GateResult(ok=False, gate="mobile-logs", summary=f"simctl-screenshot-failed:rc={s_proc.returncode}")
-        log_path = state_mod.atomic_write_text(ctx.logs_dir / "mobile-ios-last.log", raw_dump)
-        filtered = [ln.rstrip("\r") for ln in raw_dump.splitlines() if ln.strip() and (not IOS_NOISE_RE.search(ln) or (bundle_id and bundle_id in ln))][:100]
+        filtered = [ln.rstrip("\r") for ln in raw_dump.splitlines() if ln.strip() and (not IOS_NOISE_RE.search(ln) or (bundle_id and bundle_id in ln))][-100:]
     else:
         adb_bin = os.environ.get("HARNESS_ADB_BIN", "").strip() or shutil.which("adb") or ""
         if not adb_bin: return GateResult(ok=False, gate="mobile-logs", summary="adb-not-found")
@@ -167,20 +162,17 @@ def cmd_mobile_logs(args: Any, ctx: HarnessContext) -> GateResult:
             m_proc = subprocess.run([adb_bin, "logcat", "-d", *since_args, *([f"--pid={pid}"] if pid else [])], cwd=str(ctx.workspace), capture_output=True, text=True, errors="replace", timeout=20)
             c_proc = subprocess.run([adb_bin, "logcat", "-b", "crash", "-d", *since_args], cwd=str(ctx.workspace), capture_output=True, text=True, errors="replace", timeout=15)
         except (OSError, subprocess.TimeoutExpired) as exc: return GateResult(ok=False, gate="mobile-logs", summary=f"adb-failed:{exc}")
-        if m_proc.returncode != 0 and c_proc.returncode != 0:
-            return GateResult(ok=False, gate="mobile-logs", summary=f"adb-logcat-exit-{m_proc.returncode}")
+        if m_proc.returncode != 0 and c_proc.returncode != 0: return GateResult(ok=False, gate="mobile-logs", summary=f"adb-logcat-exit-{m_proc.returncode}")
         crash_txt, main_txt = (c_proc.stdout or "").strip(), (m_proc.stdout or "")
         raw_dump = f"=== CRASH BUFFER ===\n{crash_txt}\n=== MAIN LOGCAT ===\n{main_txt}" if crash_txt else main_txt
-        if shot_path is not None:
-            shot_path.parent.mkdir(parents=True, exist_ok=True)
-            s_proc = subprocess.run([adb_bin, "exec-out", "screencap", "-p"], cwd=str(ctx.workspace), capture_output=True, timeout=15)
-            if s_proc.returncode != 0 or not s_proc.stdout:
-                return GateResult(ok=False, gate="mobile-logs", summary=f"adb-screencap-failed:rc={s_proc.returncode}")
-            shot_path.write_bytes(s_proc.stdout)
         log_path = state_mod.atomic_write_text(ctx.logs_dir / "mobile-android-last.log", raw_dump)
+        if shot_path is not None:
+            s_proc = subprocess.run([adb_bin, "exec-out", "screencap", "-p"], cwd=str(ctx.workspace), capture_output=True, timeout=15)
+            if s_proc.returncode != 0 or not s_proc.stdout: return GateResult(ok=False, gate="mobile-logs", summary=f"adb-screencap-failed:rc={s_proc.returncode}")
+            _atomic_write_bytes(shot_path, s_proc.stdout)
         filtered = [ln.rstrip("\r") for ln in crash_txt.splitlines() if ln.strip()]
         filtered.extend(ln.rstrip("\r") for ln in main_txt.splitlines() if ln.strip() and not ANDROID_NOISE_RE.search(ln) and ((package and package in ln) or ANDROID_KEEP_RE.search(ln)))
-        filtered = filtered[:100]
+        filtered = filtered[-100:]
     summary = f"platform={platform} lines={len(filtered)} log=.harness/logs/{log_path.name}"
     rendered_txt = f"OK mobile-logs {summary}\n" + ("\n".join(filtered) + "\n" if filtered else "")
     res = GateResult(ok=True, gate="mobile-logs", summary=summary, data={"platform": platform, "logPath": str(log_path), "lines": filtered}, raw_stdout=None if as_json else rendered_txt)
@@ -197,14 +189,14 @@ def _collect_lesson_candidates(records: Sequence[dict[str, Any]]) -> list[str]:
     for rec in records:
         kind = str(rec.get("kind") or rec.get("gate") or "")
         if kind == "escapeCount":
-            c, im = int(rec.get("postPrCritical") or 0), int(rec.get("postPrImportant") or 0)
+            c, im = _num_int(rec.get("postPrCritical")), _num_int(rec.get("postPrImportant"))
             dims = ",".join(_sanitize_md(d) for d in (rec.get("escapedDimensions") or [])) or "unspecified"
             if c + im > 0 or rec.get("escapedDimensions"):
                 escapes.append(f"- [escape] branch={_sanitize_md(rec.get('branch'))} dims={dims} (critical={c}, important={im}) — promote check into Pre-PR / TDD fitness test.")
         elif kind == "rule_hit" and _sanitize_md(rec.get("ruleId")):
             rid = _sanitize_md(rec.get("ruleId"))
             rule_counts[rid] = rule_counts.get(rid, 0) + 1
-        elif kind == "pre_pr_catch" and (int(rec.get("criticalCount") or 0) + int(rec.get("importantCount") or 0) > 0):
+        elif kind == "pre_pr_catch" and (_num_int(rec.get("criticalCount")) + _num_int(rec.get("importantCount")) > 0):
             br = _sanitize_md(rec.get("branch") or "branch")
             catch_branches[br] = catch_branches.get(br, 0) + 1
         elif kind in ("mutation_efficiency", "mutation"):
@@ -226,7 +218,7 @@ def _validate_retro_out(ctx: HarnessContext, raw_out: str) -> tuple[Optional[Pat
     return resolved, ""
 def cmd_retro(args: Any, ctx: HarnessContext) -> GateResult:
     """Render read-only quality, latency, mutation, and context-shield telemetry report from .harness/metrics.jsonl."""
-    last = int(getattr(args, "last", 10) or 0)
+    last = _num_int(getattr(args, "last", 10), -1)
     if last < 0: return GateResult(ok=False, gate="retro", summary="invalid-last-count")
     raw_out = str(getattr(args, "out", "") or "").strip()
     out_path: Optional[Path] = None
@@ -236,12 +228,12 @@ def cmd_retro(args: Any, ctx: HarnessContext) -> GateResult:
     records = state_mod.read_metrics(ctx.main_project_root)
     window = records[-last:] if last > 0 else records
     escapes = [r for r in window if r.get("kind") == "escapeCount"]
-    total_escaped = sum(int(r.get("postPrCritical") or 0) + int(r.get("postPrImportant") or 0) for r in escapes)
+    total_escaped = sum(_num_int(r.get("postPrCritical")) + _num_int(r.get("postPrImportant")) for r in escapes)
     muts = [r for r in window if r.get("kind") == "mutation_efficiency"]
-    avg_mut = round(sum(float(r.get("score") or 0.0) for r in muts) / len(muts), 1) if muts else None
-    hooks = [float(r.get("durationMs") or 0.0) for r in window if r.get("kind") == "hook_latency_ms"]
+    avg_mut = round(sum(_num_float(r.get("score")) for r in muts) / len(muts), 1) if muts else None
+    hooks = [_num_float(r.get("durationMs")) for r in window if r.get("kind") == "hook_latency_ms"]
     shields = [r for r in window if r.get("kind") == "context_shield"]
-    saved_b = sum(max(0, int(r.get("rawBytes") or 0) - int(r.get("emittedBytes") or 0)) for r in shields)
+    saved_b = sum(max(0, _num_int(r.get("rawBytes")) - _num_int(r.get("emittedBytes"))) for r in shields)
     hints = _collect_lesson_candidates(window)
     report = "\n".join([
         "# Harness Telemetry Retro",
@@ -268,49 +260,35 @@ def cmd_pre_pr_run(args: Any, ctx: HarnessContext) -> GateResult:
     is_resume = bool(getattr(args, "resume", False))
     targets = [normalize_rel_path(t) for t in (getattr(args, "target", None) or []) if normalize_rel_path(t)]
     plan_arg, as_json = getattr(args, "plan", None), bool(getattr(args, "json", False))
-    if targets:
-        return GateResult(ok=False, gate="pre-pr-run", summary="targets-not-supported-in-pre-pr-run:use-review", next_cmd=f"python3 {ctx.cli_path} review --kind pre-pr --target {targets[0]}")
+    if targets: return GateResult(ok=False, gate="pre-pr-run", summary="targets-not-supported-in-pre-pr-run:use-review", next_cmd=f"python3 {ctx.cli_path} review --kind pre-pr --target {targets[0]}")
     if has_dirty_code_tree(ctx.workspace): return GateResult(ok=False, gate="pre-pr-run", summary="dirty-working-tree:commit-or-stash-changes-first")
     t_class = str((state_mod.read_json_file(ctx.branch_state_dir / "track.json") or {}).get("class") or "")
+    if t_class not in TRACK_CLASSES: return GateResult(ok=False, gate="pre-pr-run", summary="missing-track-stamp", next_cmd=f"python3 {ctx.cli_path} track --class small_change")
     if t_class == "pr_review": return GateResult(ok=False, gate="pre-pr-run", summary="pr_review-track-is-read-only")
     if t_class == "quick_fix":
         v_res = dispatch_command("verify-pr-stamps", type("VArgs", (), {"branch": None})(), ctx)
-        if not v_res.ok:
-            return GateResult(ok=False, gate="pre-pr-run", exit_code=v_res.exit_code, status=v_res.status, summary=v_res.summary, next_cmd=v_res.next_cmd, details=v_res.details, data=v_res.data)
+        if not v_res.ok: return GateResult(ok=False, gate="pre-pr-run", exit_code=v_res.exit_code, status=v_res.status, summary=v_res.summary, next_cmd=v_res.next_cmd, details=v_res.details, data=v_res.data)
         return GateResult(ok=True, gate="pre-pr-run", summary=f"quick_fix-exempt ({v_res.summary})", data={"track": "quick_fix", "exempt": True, "verify": v_res.data})
     state_dir = ctx.branch_state_dir
     a_step, w_exec = state_mod.read_json_file(state_dir / "agent-step.json"), state_mod.read_json_file(state_dir / "workflow-executed.json")
     other_p = next((d.get("kind") for d in (a_step, w_exec) if isinstance(d, dict) and d.get("kind") != "pre-pr"), None)
-    if other_p:
-        return GateResult(ok=False, gate="pre-pr-run", summary=f"pending-agent-step-for-{other_p}", next_cmd=f"python3 {ctx.cli_path} review --kind {other_p} --resume")
+    if other_p: return GateResult(ok=False, gate="pre-pr-run", summary=f"pending-agent-step-for-{other_p}", next_cmd=f"python3 {ctx.cli_path} review --kind {other_p} --resume")
     has_pending = (isinstance(a_step, dict) and a_step.get("kind") == "pre-pr") or (isinstance(w_exec, dict) and w_exec.get("kind") == "pre-pr")
-    if has_pending and not is_resume:
-        return GateResult(ok=False, gate="pre-pr-run", summary="pending-agent-step-use-resume", next_cmd=f"python3 {ctx.cli_path} pre-pr-run --resume")
+    if has_pending and not is_resume: return GateResult(ok=False, gate="pre-pr-run", summary="pending-agent-step-use-resume", next_cmd=f"python3 {ctx.cli_path} pre-pr-run --resume")
     cur_sha = state_mod.compute_code_tree_sha(ctx.workspace)
     pr_stamp = state_mod.read_json_file(state_dir / "pr-review-pass.json") or {}
-    stamp_fresh = (
-        not is_resume and not has_pending and pr_stamp.get("verdict") == "PASS"
-        and pr_stamp.get("criticalCount") == 0 and pr_stamp.get("importantCount") == 0
-        and pr_stamp.get("codeTreeSha") == cur_sha and cur_sha != "UNBORN"
-    )
+    stamp_fresh = not is_resume and not has_pending and pr_stamp.get("verdict") == "PASS" and pr_stamp.get("criticalCount") == 0 and pr_stamp.get("importantCount") == 0 and pr_stamp.get("codeTreeSha") == cur_sha and cur_sha != "UNBORN"
     rev_data: dict[str, Any] = pr_stamp if stamp_fresh else {}
     if not stamp_fresh:
-        rev_ns = type("RevArgs", (), {
-            "kind": "pre-pr", "provider": None, "model": None, "max_rounds": None, "plan": plan_arg,
-            "allow_file": [], "target": [], "auto_stamp": True, "reset_rounds": False,
-            "prepare": False, "resume": is_resume, "record_file": None, "record_stdin": False, "agent_step_failed": None, "json": as_json,
-        })()
+        rev_ns = type("RevArgs", (), {"kind": "pre-pr", "provider": None, "model": None, "max_rounds": None, "plan": plan_arg, "allow_file": [], "target": [], "auto_stamp": True, "reset_rounds": False, "prepare": False, "resume": is_resume, "record_file": None, "record_stdin": False, "agent_step_failed": None, "json": as_json})()
         rev_res = dispatch_command("review", rev_ns, ctx)
         if rev_res.exit_code == EXIT_AGENT_STEP_REQUIRED:
             return GateResult(ok=False, gate="pre-pr-run", exit_code=EXIT_AGENT_STEP_REQUIRED, status="AGENT_STEP_REQUIRED", summary=rev_res.summary, next_cmd=f"python3 {ctx.cli_path} pre-pr-run --resume", data=rev_res.data)
-        if not rev_res.ok:
-            return GateResult(ok=False, gate="pre-pr-run", exit_code=rev_res.exit_code, status=rev_res.status, summary=f"review:{rev_res.summary}", next_cmd=rev_res.next_cmd, details=rev_res.details, data=rev_res.data)
+        if not rev_res.ok: return GateResult(ok=False, gate="pre-pr-run", exit_code=rev_res.exit_code, status=rev_res.status, summary=f"review:{rev_res.summary}", next_cmd=rev_res.next_cmd, details=rev_res.details, data=rev_res.data)
         rev_data = rev_res.data
     mut_ns = type("MutArgs", (), {"auto_stamp": True, "threshold": None, "llm_report": None, "dry_run": False, "reset_rounds": False, "full": False, "incremental": False, "json": as_json})()
     mut_res = dispatch_command("mutation", mut_ns, ctx)
-    if not mut_res.ok:
-        return GateResult(ok=False, gate="pre-pr-run", exit_code=mut_res.exit_code, status=mut_res.status, summary=f"mutation:{mut_res.summary}", next_cmd=mut_res.next_cmd, details=mut_res.details, data={"review": rev_data, "mutation": mut_res.data})
+    if not mut_res.ok: return GateResult(ok=False, gate="pre-pr-run", exit_code=mut_res.exit_code, status=mut_res.status, summary=f"mutation:{mut_res.summary}", next_cmd=mut_res.next_cmd, details=mut_res.details, data={"review": rev_data, "mutation": mut_res.data})
     v_res = dispatch_command("verify-pr-stamps", type("VArgs", (), {"branch": None})(), ctx)
-    if not v_res.ok:
-        return GateResult(ok=False, gate="pre-pr-run", exit_code=v_res.exit_code, status=v_res.status, summary=f"verify-pr-stamps:{v_res.summary}", next_cmd=v_res.next_cmd, details=v_res.details, data={"review": rev_data, "mutation": mut_res.data, "verify": v_res.data})
+    if not v_res.ok: return GateResult(ok=False, gate="pre-pr-run", exit_code=v_res.exit_code, status=v_res.status, summary=f"verify-pr-stamps:{v_res.summary}", next_cmd=v_res.next_cmd, details=v_res.details, data={"review": rev_data, "mutation": mut_res.data, "verify": v_res.data})
     return GateResult(ok=True, gate="pre-pr-run", summary=f"all-gates-passed ({v_res.summary})", data={"review": rev_data, "mutation": mut_res.data, "verify": v_res.data})

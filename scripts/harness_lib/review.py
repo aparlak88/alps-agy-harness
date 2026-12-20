@@ -1,4 +1,4 @@
-"""Pre-indexed review context pack, locked maxReviewRounds/providers state machine, and cross-agent provider chain."""
+"""Pre-indexed review context pack, locked maxReviewRounds/providers/scope state machine, and cross-agent provider chain."""
 from __future__ import annotations
 import codecs, contextlib, fnmatch, hashlib, json, os, re, subprocess, sys, time  # noqa: E401
 from pathlib import Path
@@ -32,8 +32,9 @@ SECRET_DATA_GLOBS: tuple[str, ...] = (
 )
 SAFE_ENV_TEMPLATES: frozenset[str] = frozenset({".env.example", ".env.sample", ".env.template"})
 CANON_STOPWORDS: frozenset[str] = frozenset({"src", "lib", "app", "pkg", "cmd", "test", "tests", "spec", "specs", "docs", "main", "init", "index", "core", "base", "util", "utils"})
+# Note: ANTHROPIC_API_KEY is intentionally retained for claude_cli API-key auth while scrubbed from outputs/verdicts.
 REVIEW_SCRUB_ENV_KEYS: frozenset[str] = frozenset({
-    "CLAUDECODE", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+    "CLAUDECODE", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY",
     "GITHUB_TOKEN", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_ACCESS_KEY_ID", "STRIPE_SECRET_KEY", "STRIPE_API_KEY",
 })
 SECRET_REDACT_RE = re.compile(
@@ -48,12 +49,10 @@ SECRET_REDACT_RE = re.compile(
     r"|\b[Bb]earer\s+(?:eyJ[A-Za-z0-9._-]+|(?=[A-Za-z0-9._+/=-]*[0-9/_+=-])[A-Za-z0-9._+/=-]{20,})"
 )
 def _safe_int(val: Any, default: int = 0) -> int:
-    try:
-        return default if isinstance(val, bool) else int(val)
+    try: return default if isinstance(val, bool) else int(val)
     except (TypeError, ValueError): return default
 def _safe_float(val: Any, default: float = 0.0) -> float:
-    try:
-        return default if isinstance(val, bool) else float(val)
+    try: return default if isinstance(val, bool) else float(val)
     except (TypeError, ValueError): return default
 def _review_timeout_sec() -> int:
     return max(5, _safe_int(os.environ.get("HARNESS_REVIEW_TIMEOUT_SEC", "").strip(), DEFAULT_REVIEW_TIMEOUT_SEC))
@@ -62,7 +61,7 @@ def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
     out = text or ""
     for val in extra_secrets:
         clean = (val or "").strip()
-        if len(clean) >= 6: out = out.replace(clean, "[REDACTED]")
+        if len(clean) >= 12: out = out.replace(clean, "[REDACTED]")
     return SECRET_REDACT_RE.sub("[REDACTED]", out)
 def _scrub_verdict_secrets(verdict_obj: dict[str, Any], extra_secrets: Iterable[str]) -> dict[str, Any]:
     return {
@@ -72,19 +71,43 @@ def _scrub_verdict_secrets(verdict_obj: dict[str, Any], extra_secrets: Iterable[
 def canonical_verdict_sha256(verdict: Any) -> str:
     """Compute canonical SHA-256 over a JSON-serializable verdict payload."""
     return hashlib.sha256(json.dumps(verdict, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+def _coerce_fail_verdict(raw: Any) -> Optional[dict[str, Any]]:
+    """Coerce a malformed FAIL (or non-zero-finding PASS) into a valid FAIL verdict so rounds cannot be laundered."""
+    if not isinstance(raw, dict): return None
+    v_str = str(raw.get("verdict") or "").strip().upper()
+    c_val = max(0, _safe_int(raw.get("criticalCount", raw.get("criticalGaps")), 0))
+    i_val = max(0, _safe_int(raw.get("importantCount", raw.get("importantGaps")), 0))
+    raw_f = raw.get("findings") if isinstance(raw.get("findings"), list) else []
+    minor_tags = ("minor", "low", "nit", "info", "note", "p2", "p3")
+    has_block = any(isinstance(x, dict) and str(x.get("severity") or "Important").strip().lower() not in minor_tags for x in raw_f)
+    if not (v_str == "FAIL" or (v_str == "PASS" and (c_val > 0 or i_val > 0 or has_block))): return None
+    norm_f: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_f, start=1):
+        if not isinstance(item, dict): continue
+        rs = str(item.get("severity") or "Important").strip().lower()
+        sev = "Critical" if rs in ("critical", "blocker", "p0", "fatal") else ("Minor" if rs in minor_tags else "Important")
+        fc: dict[str, Any] = {
+            "id": str(item.get("id") or f"F{idx}"), "severity": sev, "file": str(item.get("file") or "(general)"),
+            "line": max(0, _safe_int(item.get("line"), 0)), "message": str(item.get("message") or item.get("summary") or "Reviewer finding"),
+        }
+        for ok_k in ("ruleId", "dimension"):
+            if isinstance(item.get(ok_k), str): fc[ok_k] = item[ok_k]
+        norm_f.append(fc)
+    crit = max(c_val, sum(1 for f in norm_f if f["severity"] == "Critical"))
+    imp = max(i_val, sum(1 for f in norm_f if f["severity"] == "Important"))
+    if crit == 0 and imp == 0: imp = 1
+    return {"verdict": "FAIL", "criticalCount": crit, "importantCount": imp, "summary": str(raw.get("summary") or "Reviewer reported FAIL verdict"), "findings": norm_f}
 def validate_verdict_dict(raw: Any, strict_schema: bool = False) -> tuple[Optional[dict[str, Any]], str]:
     """Validate and normalize a verdict object strictly against VERDICT_SCHEMA."""
     if not isinstance(raw, dict): return None, "verdict payload is not a JSON object"
     allowed_top = {"verdict", "criticalCount", "importantCount", "summary", "findings"}
     if strict_schema and set(raw.keys()) != allowed_top: return None, f"verdict keys mismatch VERDICT_SCHEMA: {sorted(raw.keys())}"
-    if not strict_schema and any(k not in (allowed_top | {"criticalGaps", "importantGaps"}) for k in raw):
-        return None, "unexpected extra keys in verdict payload"
+    if not strict_schema and any(k not in (allowed_top | {"criticalGaps", "importantGaps"}) for k in raw): return None, "unexpected extra keys in verdict payload"
     verdict = raw.get("verdict")
     if verdict not in ("PASS", "FAIL"): return None, f"invalid verdict='{verdict}'"
     crit = raw.get("criticalCount", None if strict_schema else raw.get("criticalGaps"))
     imp = raw.get("importantCount", None if strict_schema else raw.get("importantGaps"))
-    if type(crit) is not int or crit < 0 or type(imp) is not int or imp < 0:
-        return None, "criticalCount and importantCount must be non-negative integers"
+    if type(crit) is not int or crit < 0 or type(imp) is not int or imp < 0: return None, "criticalCount and importantCount must be non-negative integers"
     summary = raw.get("summary")
     if not isinstance(summary, str):
         if strict_schema: return None, "summary must be a string"
@@ -94,8 +117,7 @@ def validate_verdict_dict(raw: Any, strict_schema: bool = False) -> tuple[Option
     allowed_f, req_f = {"id", "severity", "file", "line", "ruleId", "dimension", "message"}, {"id", "severity", "file", "line", "message"}
     norm_findings: list[dict[str, Any]] = []
     for item in raw_findings:
-        if not isinstance(item, dict) or not req_f.issubset(item.keys()) or any(k not in allowed_f for k in item):
-            return None, "invalid finding item keys"
+        if not isinstance(item, dict) or not req_f.issubset(item.keys()) or any(k not in allowed_f for k in item): return None, "invalid finding item keys"
         sev, ln = item.get("severity"), item.get("line")
         if sev not in ("Critical", "Important", "Minor") or type(ln) is not int or ln < 0: return None, "invalid finding severity or line"
         if not all(isinstance(item.get(k), str) for k in ("id", "file", "message")): return None, "finding id/file/message must be strings"
@@ -108,26 +130,30 @@ def validate_verdict_dict(raw: Any, strict_schema: bool = False) -> tuple[Option
     if verdict == "PASS" and (crit != 0 or imp != 0 or any(f["severity"] in ("Critical", "Important") for f in norm_findings)):
         return None, "PASS verdict forbidden when critical/important counts or findings are non-zero"
     return {"verdict": verdict, "criticalCount": crit, "importantCount": imp, "summary": summary, "findings": norm_findings}, ""
-def extract_verdict_from_text(text: str) -> tuple[Optional[dict[str, Any]], str]:
+def extract_verdict_from_text(text: str, coerce_fail: bool = False) -> tuple[Optional[dict[str, Any]], str]:
     """Extract VERDICT_JSON from the final non-empty line or pure JSON output."""
     stripped = (text or "").strip()
     if not stripped: return None, "empty reviewer output"
+    def _parse_obj(raw_json: str) -> tuple[Optional[dict[str, Any]], str]:
+        try: parsed = json.loads(raw_json)
+        except ValueError as exc: return None, f"malformed VERDICT_JSON: {exc}"
+        v, err = validate_verdict_dict(parsed, strict_schema=False)
+        if v is not None: return v, ""
+        if coerce_fail:
+            coerced = _coerce_fail_verdict(parsed)
+            if coerced is not None: return coerced, ""
+        return None, err
     if stripped.startswith("{") and stripped.endswith("}"):
-        with contextlib.suppress(ValueError):
-            v, _ = validate_verdict_dict(json.loads(stripped), strict_schema=False)
-            if v is not None: return v, ""
+        v, _ = _parse_obj(stripped)
+        if v is not None: return v, ""
     for cand in reversed([ln.strip() for ln in stripped.splitlines() if ln.strip()][-5:]):
         m = VERDICT_JSON_RE.search(cand)
-        if m:
-            try:
-                return validate_verdict_dict(json.loads(m.group(1)), strict_schema=False)
-            except ValueError as exc: return None, f"malformed VERDICT_JSON: {exc}"
+        if m: return _parse_obj(m.group(1))
     return None, "missing VERDICT_JSON line"
 def _unquote_git_path(raw: str) -> str:
     s = (raw or "").strip()
     if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        try:
-            s = codecs.escape_decode(s[1:-1].encode("utf-8"))[0].decode("utf-8", errors="replace")
+        try: s = codecs.escape_decode(s[1:-1].encode("utf-8"))[0].decode("utf-8", errors="replace")
         except Exception: s = s[1:-1]
     return normalize_rel_path(s)
 def _is_secret_file(rel_path: str) -> bool:
@@ -146,7 +172,7 @@ def _is_non_prod_file(rel_path: str) -> bool:
     norm = normalize_rel_path(rel_path)
     return stamps_mod.is_test_file(norm) or norm.startswith(("docs/", "fixtures/", "examples/")) or norm.endswith(".md")
 def has_dirty_code_tree(workspace: Path) -> bool:
-    st = state_mod.run_git(workspace, ["status", "--porcelain"])
+    st = state_mod.run_git(workspace, ["status", "--porcelain", "-uall"])
     if st.returncode != 0: return True
     exempt_prefixes = (".harness/", "docs/walkthroughs/", "docs/superpowers/", ".agents/")
     exempt_files = {"docs/parking-lot.md", "PLAN.md", "SPEC.md", "harness_analysis.md"}
@@ -157,12 +183,16 @@ def has_dirty_code_tree(workspace: Path) -> bool:
         if not norm or (norm.startswith("docs/canon/") and raw[:2] == "??"): continue
         if not norm.startswith(exempt_prefixes) and norm not in exempt_files: return True
     return False
+def _short_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8] if text else ""
 def _short_integrity(meta: Mapping[str, Any]) -> str:
     raw = f"{meta.get('resolved', '')}|{meta.get('integrity', '')}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8] if raw != "|" else ""
-def _parse_lockfile_packages(filename: str, content: Optional[str]) -> tuple[dict[str, tuple[str, str]], bool]:
+    return _short_hash(raw) if raw != "|" else ""
+def _parse_lockfile_packages(filename: str, content: Optional[str]) -> tuple[dict[str, list[tuple[str, str]]], bool]:
     if not content: return {}, True
     base, pkgs = os.path.basename(filename), {}
+    def _add(k: str, ver: str, sig: str) -> None:
+        if k and ver: pkgs.setdefault(k, []).append((ver, sig))
     if base == "package-lock.json":
         try:
             data = json.loads(content)
@@ -170,9 +200,9 @@ def _parse_lockfile_packages(filename: str, content: Optional[str]) -> tuple[dic
             for k, v in (data.get("packages") or {}).items():
                 if k and isinstance(v, dict) and v.get("version"):
                     chain = ">".join(p.strip("/") for p in k.split("node_modules/") if p.strip("/"))
-                    if chain: pkgs[chain] = (str(v["version"]), _short_integrity(v))
+                    _add(chain, str(v["version"]), _short_integrity(v))
             for k, v in ((data.get("dependencies") or {}).items() if not pkgs else ()):
-                if isinstance(v, dict) and v.get("version"): pkgs[k] = (str(v["version"]), _short_integrity(v))
+                if isinstance(v, dict) and v.get("version"): _add(k, str(v["version"]), _short_integrity(v))
         except Exception: return {}, False
     elif base == "packages.lock.json":
         try:
@@ -181,44 +211,91 @@ def _parse_lockfile_packages(filename: str, content: Optional[str]) -> tuple[dic
             for tfm, tfm_map in (data.get("dependencies") or {}).items():
                 if isinstance(tfm_map, dict):
                     for k, v in tfm_map.items():
-                        if isinstance(v, dict) and v.get("resolved"):
-                            pkgs[k if k not in pkgs else f"{k}[{tfm}]"] = (str(v["resolved"]), str(v.get("contentHash") or "")[:8])
+                        if isinstance(v, dict) and v.get("resolved"): _add(f"{k}[{tfm}]" if len(data.get("dependencies") or {}) > 1 else k, str(v["resolved"]), str(v.get("contentHash") or "")[:8])
         except Exception: return {}, False
     elif base == "Cargo.lock":
         cur = ver = src = ""
         for ln in content.splitlines():
             s = ln.strip()
             if s == "[[package]]":
-                if cur and ver: pkgs[cur] = (ver, hashlib.sha256(src.encode("utf-8")).hexdigest()[:8] if src else "")
+                _add(cur, ver, _short_hash(src))
                 cur = ver = src = ""
             elif s.startswith('name = "') and s.endswith('"'): cur = s[8:-1]
             elif s.startswith('version = "') and s.endswith('"'): ver = s[11:-1]
             elif s.startswith(('source = "', 'checksum = "')): src += s
-        if cur and ver: pkgs[cur] = (ver, hashlib.sha256(src.encode("utf-8")).hexdigest()[:8] if src else "")
+        _add(cur, ver, _short_hash(src))
     elif base == "Podfile.lock":
+        pod_vers, checksums, in_chk = [], {}, False
         for ln in content.splitlines():
-            m = re.match(r"^\s*-\s+([A-Za-z0-9_./-]+)\s+\(([^)]+)\)", ln)
-            if m:
-                pkgs[m.group(1)] = (m.group(2), "")
+            if not ln.startswith(" ") and ln.strip().endswith(":"): in_chk = ln.strip() == "SPEC CHECKSUMS:"
+            elif in_chk and ":" in ln:
+                k, v = ln.strip().split(":", 1)
+                checksums[k.strip(" '\"")] = v.strip(" '\"'")[:8]
+            else:
+                m = re.match(r"^\s{2}-\s+([A-Za-z0-9_./-]+)\s+\(([^)]+)\)", ln)
+                if m: pod_vers.append((m.group(1), m.group(2)))
+        for k, ver in pod_vers: _add(k, ver, checksums.get(k.split("/", 1)[0], ""))
+    elif base == "pnpm-lock.yaml":
+        hdr_re = re.compile(r"^(\s{0,4})['\"]?/?(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)[@/]([0-9][A-Za-z0-9_.-]*)(?:\([^:\n]*\))?['\"]?:\s*$")
+        cur_k, cur_v, cur_ind, sig_lns = "", "", -1, []
+        for ln in content.splitlines():
+            if not ln.strip(): continue
+            ind = len(ln) - len(ln.lstrip(" "))
+            m = hdr_re.match(ln)
+            if m and not ln.strip().startswith(("packages:", "snapshots:", "importers:", "dependencies:", "devDependencies:")):
+                _add(cur_k, cur_v, _short_hash("\n".join(sig_lns)))
+                cur_ind, cur_k, cur_v, sig_lns = len(m.group(1)), m.group(2), m.group(3), []
+            elif cur_k and ind > cur_ind:
+                s = ln.strip()
+                if any(tok in s for tok in ("resolution:", "integrity:", "tarball:", "directory:", "commit:")): sig_lns.append(s)
+            elif cur_k and ind <= cur_ind:
+                _add(cur_k, cur_v, _short_hash("\n".join(sig_lns)))
+                cur_k, cur_v, cur_ind, sig_lns = "", "", -1, []
+        _add(cur_k, cur_v, _short_hash("\n".join(sig_lns)))
     else:
-        for m in re.finditer(r"^['\"]?(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)@(?:npm:|workspace:|patch:|file:|link:)?[^:\n]+:\s*\n(?:\s+[^\n]+\n)*?\s+version:?\s+['\"]?([^'\"\s]+)(?:\n(?:\s+[^\n]+\n)*?\s+(?:resolved|resolution|integrity|checksum):?\s+['\"]?([^'\"\n]+))?", content, re.MULTILINE):
-            sig = hashlib.sha256((m.group(3) or "").encode("utf-8")).hexdigest()[:8] if m.group(3) else ""
-            pkgs[m.group(1)] = (m.group(2), sig)
-        for m in re.finditer(r"^\s*/?['\"]?(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)@([0-9][A-Za-z0-9_.-]*):", content, re.MULTILINE):
-            pkgs.setdefault(m.group(1), (m.group(2), ""))
+        hdr_re = re.compile(r"^['\"]?(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)@(?:npm:|workspace:|patch:|file:|link:)?[^:\n]+:\s*$")
+        ver_re = re.compile(r"^version:?\s+['\"]?([^'\"\s]+)")
+        cur_k, cur_v, sig_lns = "", "", []
+        for ln in content.splitlines():
+            if not ln.strip() or ln.lstrip().startswith("#"): continue
+            if not ln.startswith((" ", "\t")):
+                _add(cur_k, cur_v, _short_hash("\n".join(sig_lns)))
+                first_desc = ln.split(",", 1)[0].strip().rstrip(":") + ":"
+                m = hdr_re.match(first_desc)
+                cur_k, cur_v, sig_lns = (m.group(1) if m else ""), "", []
+            elif cur_k:
+                s = ln.strip()
+                vm = ver_re.match(s)
+                if vm: cur_v = vm.group(1)
+                elif s.startswith(("resolved", "resolution", "integrity", "checksum")): sig_lns.append(s)
+        _add(cur_k, cur_v, _short_hash("\n".join(sig_lns)))
+    for k in pkgs: pkgs[k].sort()
     return pkgs, True
 def summarize_lockfile_diff(rel_path: str, old_text: Optional[str], new_text: Optional[str]) -> list[str]:
-    """Render deterministic pkg@old->new (plus integrity/tarball swap) summary instead of raw lockfile diff."""
+    """Render deterministic multiset pkg@old->new (plus integrity/tarball swap) summary instead of raw lockfile diff."""
     (old_p, ok_old), (new_p, ok_new) = _parse_lockfile_packages(rel_path, old_text), _parse_lockfile_packages(rel_path, new_text)
     if not (ok_old and ok_new): return [f"- `{rel_path}`: (lockfile parse failed — inspect raw lockfile directly with Read)"]
     deltas: list[str] = []
     for n in sorted(set(old_p) | set(new_p)):
-        ov, nv = old_p.get(n), new_p.get(n)
-        if ov is None and nv is not None: deltas.append(f"+{n}@{nv[0]}")
-        elif nv is None and ov is not None: deltas.append(f"-{n}@{ov[0]}")
-        elif ov != nv and ov is not None and nv is not None:
-            deltas.append(f"{n}@{ov[0]}→{nv[0]}" if ov[0] != nv[0] else f"{n}@{nv[0]}[integrity/source-changed]")
-    if not deltas: return [f"- `{rel_path}`: (metadata-only or unchanged package versions)"]
+        rem_o, rem_n = list(old_p.get(n, ())), []
+        for item in new_p.get(n, ()):
+            if item in rem_o: rem_o.remove(item)
+            else: rem_n.append(item)
+        still_o, still_n = [], list(rem_n)
+        for ov in rem_o:
+            same_v = next((nv for nv in still_n if nv[0] == ov[0]), None)
+            if same_v is not None:
+                still_n.remove(same_v)
+                deltas.append(f"{n}@{ov[0]}[integrity/source-changed]")
+            else: still_o.append(ov)
+        paired = min(len(still_o), len(still_n))
+        for i in range(paired): deltas.append(f"{n}@{still_o[i][0]}→{still_n[i][0]}")
+        for nv in still_n[paired:]: deltas.append(f"+{n}@{nv[0]}")
+        for ov in still_o[paired:]: deltas.append(f"-{n}@{ov[0]}")
+    if not deltas:
+        if (old_text or "") != (new_text or ""):
+            return [f"- `{rel_path}`: content changed ({len((new_text or '').splitlines())} lines) — no version/integrity delta parsed; inspect raw lockfile"]
+        return [f"- `{rel_path}`: (unchanged lockfile content)"]
     extra = f" (+{len(deltas) - 80} more)" if len(deltas) > 80 else ""
     return [f"- `{rel_path}` ({len(deltas)} package delta(s)): {', '.join(deltas[:80])}{extra}"]
 def _git_blob_info(workspace: Path, ref: str, rel_path: str) -> tuple[Optional[str], int, str]:
@@ -237,8 +314,7 @@ def _parse_glossary_forbidden_aliases(glossary_text: str) -> list[tuple[str, lis
             alias_col = next((i for i, c in enumerate(cols) if "forbidden" in c.lower() or "kaçınılacak" in c.lower() or "alias" in c.lower()), -1)
             continue
         canon = cols[0].strip("` ").strip()
-        if not canon or "Canonical" in canon or "İngilizce" in canon or canon.lower() in ("term", "terim") or (alias_col < 0 and len(cols) < 5):
-            continue
+        if not canon or "Canonical" in canon or "İngilizce" in canon or canon.lower() in ("term", "terim") or (alias_col < 0 and len(cols) < 5): continue
         raw_aliases = cols[alias_col] if 0 <= alias_col < len(cols) else cols[-1]
         aliases = [a.strip("` ").strip() for a in re.split(r"[,;/]", raw_aliases) if a.strip("` ").strip()]
         aliases = [a for a in aliases if a and a.lower() not in ("-", "none", "yok", "n/a") and "alias" not in a.lower()]
@@ -260,12 +336,12 @@ def _scan_added_lines_and_preserve_deletions(diff_text: str) -> tuple[str, list[
             cur_file = ""
             out_lines.append(line)
         elif not hunk_buf and line.startswith("--- ") and line[4:].strip() != "/dev/null":
-            raw_a = line[4:].strip()
-            cur_file = _unquote_git_path(raw_a[2:] if raw_a.startswith("a/") else raw_a)
+            unq = _unquote_git_path(line[4:].strip())
+            cur_file = unq[2:] if unq.startswith("a/") else unq
             out_lines.append(line)
         elif not hunk_buf and line.startswith("+++ ") and line[4:].strip() != "/dev/null":
-            raw_b = line[4:].strip()
-            cur_file = _unquote_git_path(raw_b[2:] if raw_b.startswith("b/") else raw_b)
+            unq = _unquote_git_path(line[4:].strip())
+            cur_file = unq[2:] if unq.startswith("b/") else unq
             out_lines.append(line)
         elif line.startswith("@@ "):
             _flush()
@@ -305,8 +381,7 @@ def _scan_runtime_semantics_signals(added_lines: Sequence[tuple[str, int, str]])
         s = code.strip()
         if err_re.search(s) and "ProblemDetails" not in s and "problem+json" not in s:
             signals.append(f"- [RFC-7807] `{rel_f}:{ln_no}`: HTTP 4xx/5xx surface — verify RFC 7807 ProblemDetails envelope (`{s[:90]}`)")
-        if ok_re.search(s):
-            signals.append(f"- [HTTP-2xx] `{rel_f}:{ln_no}`: HTTP 2xx check — verify in-body logical error envelope inspection (`{s[:90]}`)")
+        if ok_re.search(s): signals.append(f"- [HTTP-2xx] `{rel_f}:{ln_no}`: HTTP 2xx check — verify in-body logical error envelope inspection (`{s[:90]}`)")
         if pool_re.search(s) and not any(k in s for k in ("with ", "using ", "defer ")):
             signals.append(f"- [RESOURCE-RELEASE] `{rel_f}:{ln_no}`: pooled handle — verify `using`/`with`/`finally`/`defer` release (`{s[:90]}`)")
         if len(signals) >= 25: break
@@ -319,10 +394,7 @@ def _read_canon_text(ctx: HarnessContext, rel_canon: str) -> str:
         if cp.is_file() and not cp.is_symlink() and state_mod.is_path_within(root, cp): return cp.read_text(encoding="utf-8", errors="replace")
     return ""
 def _slice_canon_docs(ctx: HarnessContext, touched_files: Sequence[str], symbols: Sequence[str]) -> list[str]:
-    tokens = {
-        tok.lower() for f in touched_files for tok in re.split(r"[/._-]+", os.path.splitext(normalize_rel_path(f))[0])
-        if len(tok) >= 4 and tok.lower() not in CANON_STOPWORDS
-    } | {s.lower() for s in symbols if len(s) >= 4 and s.lower() not in CANON_STOPWORDS}
+    tokens = {tok.lower() for f in touched_files for tok in re.split(r"[/._-]+", os.path.splitext(normalize_rel_path(f))[0]) if len(tok) >= 4 and tok.lower() not in CANON_STOPWORDS} | {s.lower() for s in symbols if len(s) >= 4 and s.lower() not in CANON_STOPWORDS}
     slices: list[str] = []
     for name in ("glossary.md", "flows.md", "lessons.md"):
         txt = _read_canon_text(ctx, f"docs/canon/{name}")
@@ -334,9 +406,10 @@ def _slice_canon_docs(ctx: HarnessContext, touched_files: Sequence[str], symbols
 def _collect_hygienic_diff(
     ws: Path, base_oid: str, diff_range: str, clean_targets: Sequence[str], context_lines: int, func_context: bool,
 ) -> tuple[list[str], list[str], str, list[tuple[str, int, str]], list[str], list[str], list[str]]:
+    # Pass --no-renames so renamed/copied production files emit explicit D + A hunks, preserving 100% of deleted lines.
     entries: list[tuple[str, str]] = []
-    if ".." in diff_range or diff_range == "HEAD":
-        ns_res = state_mod.run_git(ws, ["-c", "core.quotePath=true", "diff", "--name-status", diff_range, "--", *clean_targets])
+    if ".." in diff_range:
+        ns_res = state_mod.run_git(ws, ["-c", "core.quotePath=true", "diff", "--no-renames", "--name-status", diff_range, "--", *clean_targets])
         if ns_res.returncode == 0:
             for raw_ln in ns_res.stdout.splitlines():
                 parts = raw_ln.split("\t")
@@ -354,8 +427,8 @@ def _collect_hygienic_diff(
             gen_index.append(f"- `{rel_p}` (status={st}, lines={n_ln}, blobSha={b_sha})")
         else: diff_files.append(rel_p)
     raw_diff = ""
-    if diff_files:
-        u_res = state_mod.run_git(ws, ["-c", "core.quotePath=true", "diff", f"-U{context_lines}", *(["-W"] if func_context else []), diff_range, "--", *diff_files])
+    if diff_files and ".." in diff_range:
+        u_res = state_mod.run_git(ws, ["-c", "core.quotePath=true", "diff", "--no-renames", f"-U{context_lines}", *(["-W"] if func_context else []), diff_range, "--", *diff_files])
         raw_diff = u_res.stdout if u_res.returncode == 0 else ""
     preserved_diff, added_lines, symbols = _scan_added_lines_and_preserve_deletions(raw_diff)
     return lock_lines, gen_index, preserved_diff, added_lines, symbols, diff_files, touched_all
@@ -385,18 +458,19 @@ def build_review_context_pack(
         if kind in ("pre-pr", "tdd"):
             base_ref, cur_head = state_mod.resolve_base_branch(ws), state_mod.get_head_oid(ws)
             has_prev = bool(prev_head_oid and state_mod.HEX_OID_RE.fullmatch(prev_head_oid) and state_mod.get_head_oid(ws, prev_head_oid) != "UNBORN")
-            if has_prev and prev_head_oid != cur_head:
-                base_oid, rng = prev_head_oid, f"{prev_head_oid}..HEAD"
+            if has_prev and prev_head_oid != cur_head: base_oid, rng = prev_head_oid, f"{prev_head_oid}..HEAD"
+            elif has_prev and prev_head_oid == cur_head: base_oid, rng = prev_head_oid, ""
             else:
                 mb = state_mod.run_git(ws, ["merge-base", base_ref, "HEAD"]).stdout.strip() if base_ref else ""
                 base_oid = mb if state_mod.HEX_OID_RE.fullmatch(mb) else ""
-                rng = f"{base_oid}..HEAD" if base_oid else "HEAD"
+                rng = f"{base_oid}..HEAD" if base_oid else ""
             lock_lines, gen_index, preserved, added_lns, _, _, _ = _collect_hygienic_diff(ws, base_oid, rng, clean_targets, context_lines=20, func_context=False)
             if lock_lines: sections.extend(["\n## Lockfile Dependency Delta", *lock_lines])
             if gen_index: sections.extend(["\n## Generated, Secret & Deleted Non-Production File Index", *gen_index])
             alias_hits = _scan_forbidden_alias_hits(added_lns, alias_rules)
             if alias_hits: sections.extend(["\n## Deterministic Glossary Forbidden-Alias Hits", *alias_hits])
-            sections.extend(["\n## Fix Diff (±20 Context Lines, Production Deletions 100% Preserved)", "```diff\n" + (preserved.strip() or "(empty fix diff)") + "\n```"])
+            no_commit_msg = "(no new commits since previous round)" if (has_prev and prev_head_oid == cur_head) else "(empty fix diff)"
+            sections.extend(["\n## Fix Diff (±20 Context Lines, Production Deletions 100% Preserved)", "```diff\n" + (preserved.strip() or no_commit_msg) + "\n```"])
         else:
             sections.append("\n## Updated Spec/Plan Excerpts")
             for rel_d in (clean_targets or ([normalize_rel_path(plan_rel)] if plan_rel else ["PLAN.md", "SPEC.md"])):
@@ -430,7 +504,7 @@ def build_review_context_pack(
         mb_res = state_mod.run_git(ws, ["merge-base", base_ref, "HEAD"])
         if mb_res.returncode == 0 and state_mod.HEX_OID_RE.fullmatch(mb_res.stdout.strip()): mb_oid = mb_res.stdout.strip()
     lock_lines, gen_index, preserved_diff, added_lines, symbols, diff_files, touched_all = _collect_hygienic_diff(
-        ws, mb_oid, f"{mb_oid}..HEAD" if mb_oid else "HEAD", clean_targets, context_lines=5, func_context=True,
+        ws, mb_oid, f"{mb_oid}..HEAD" if mb_oid else "", clean_targets, context_lines=5, func_context=True,
     )
     if lock_lines: sections.extend(["\n## Lockfile Dependency Delta", *lock_lines])
     if gen_index: sections.extend(["\n## Generated, Minified & Deleted Non-Production File Index", *gen_index])
@@ -438,7 +512,7 @@ def build_review_context_pack(
     if alias_hits: sections.extend(["\n## Deterministic Glossary Forbidden-Alias Hits", *alias_hits])
     rt_signals = _scan_runtime_semantics_signals(added_lines)
     if rt_signals: sections.extend(["\n## Runtime Error & Resource Semantics Signals", *rt_signals])
-    sections.extend(["\n## Function-Context Unified Diff (`git diff -U5 -W`, Production Deletions 100% Preserved)", "```diff\n" + (preserved_diff.strip() or "(no code diff hunks)") + "\n```"])
+    sections.extend(["\n## Function-Context Unified Diff (`git diff --no-renames -U5 -W`, Production Deletions 100% Preserved)", "```diff\n" + (preserved_diff.strip() or "(no code diff hunks)") + "\n```"])
     small_bodies: list[str] = []
     for rel_p in diff_files[:15]:
         if _is_secret_file(rel_p): continue
@@ -474,8 +548,8 @@ def _determine_max_rounds_source(args: Any) -> str:
 def _fresh_rounds_state(kind: str, config: Mapping[str, Any], source: str = "config", archived_cycles: int = 0) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "kind": kind, "currentRound": 0, "maxRoundsLocked": int(config["review"]["maxReviewRounds"]),
-        "maxRoundsSource": source, "providersLocked": [], "openFindings": [], "circuitBreakerTripped": False,
-        "failedProviders": [], "lastRoundHeadOid": "", "lastRoundCodeTreeSha": "",
+        "maxRoundsSource": source, "providersLocked": [], "scopeLocked": None, "openFindings": [],
+        "circuitBreakerTripped": False, "failedProviders": [], "lastRoundHeadOid": "", "lastRoundCodeTreeSha": "",
         "archivedCycles": archived_cycles, "updatedAt": state_mod.utc_now_iso(),
     }
     payload["roundsStateSha256"] = state_mod.compute_rounds_state_sha256(payload)
@@ -486,8 +560,7 @@ def _load_rounds_state(state_dir: Path, kind: str, config: Mapping[str, Any], so
     existing = state_mod.read_json_file(rpath)
     if not isinstance(existing, dict) or existing.get("kind") != kind: return None, f"tampered-rounds-state:{rpath.name}"
     ok_schema, _ = validate_stamp_payload(f"review-rounds-{kind}", existing)
-    if not ok_schema or existing.get("roundsStateSha256") != state_mod.compute_rounds_state_sha256(existing):
-        return None, f"tampered-rounds-state:{rpath.name}"
+    if not ok_schema or existing.get("roundsStateSha256") != state_mod.compute_rounds_state_sha256(existing): return None, f"tampered-rounds-state:{rpath.name}"
     provs = existing.get("providersLocked")
     if not isinstance(provs, list) or any(not isinstance(p, dict) or p.get("provider") not in REVIEW_PROVIDERS or not str(p.get("model") or "").strip() for p in provs):
         return None, f"tampered-rounds-state:{rpath.name}"
@@ -507,8 +580,7 @@ def _clear_step_files(state_dir: Path, include_script: bool = True) -> None:
 def _revoke_pr_review_stamp_if_present(state_dir: Path) -> None:
     stamp_file = state_dir / "pr-review-pass.json"
     if stamp_file.is_file() or stamp_file.is_symlink():
-        with state_mod.locked_state_file(state_dir, "pr-review-pass"), contextlib.suppress(OSError):
-            stamp_file.unlink()
+        with state_mod.locked_state_file(state_dir, "pr-review-pass"), contextlib.suppress(OSError): stamp_file.unlink()
 def _resolve_in_project_record_file(ctx: HarnessContext, raw_file: str) -> Optional[Path]:
     if not raw_file or "\x00" in raw_file: return None
     norm = os.path.normpath(raw_file if os.path.isabs(raw_file) else os.path.join(str(ctx.workspace), raw_file))
@@ -521,7 +593,7 @@ def _resolve_in_project_record_file(ctx: HarnessContext, raw_file: str) -> Optio
         if cur.is_symlink(): return None
     resolved = cur.resolve()
     return None if (_is_secret_file(str(resolved.relative_to(matched.resolve()))) or not resolved.is_file()) else resolved
-def _build_reviewer_prompt(kind: str, mode: str, round_num: int, max_rounds: int, pack_path: Path, inline_pack: bool) -> str:
+def _build_reviewer_prompt(kind: str, mode: str, round_num: int, max_rounds: int, pack_path: Path, inline_pack: bool, omit_body: bool = False) -> str:
     verdict_line = (
         'End your response with a single final line in exact JSON format:\n'
         'VERDICT_JSON: {"verdict":"PASS"|"FAIL","criticalCount":<int>,"importantCount":<int>,'
@@ -530,10 +602,7 @@ def _build_reviewer_prompt(kind: str, mode: str, round_num: int, max_rounds: int
         '(Use "PASS" ONLY when criticalCount == 0 and importantCount == 0 and zero Critical/Important findings exist.)'
     )
     if mode == "regression":
-        scope = (
-            f"REGRESSION-ONLY AUDIT (Round {round_num} of {max_rounds}, kind={kind}): "
-            "Verify closure of every open Critical/Important finding in the pack and check the ±20 fix diff for newly introduced defects. Do NOT invent new style/scope requests."
-        )
+        scope = f"REGRESSION-ONLY AUDIT (Round {round_num} of {max_rounds}, kind={kind}): Verify closure of every open Critical/Important finding in the pack and check the ±20 fix diff for newly introduced defects. Do NOT invent new style/scope requests."
     elif kind == "spec-plan":
         scope = "FULL SPEC & PLAN AUDIT (Round 1): Verify Intent, 3-level hierarchy (no sub-phases), 1-to-1 createFiles justifications, vertical-slice Clean Architecture, minimum-footprint ADR, and glossary alias hits."
     elif kind == "tdd":
@@ -546,6 +615,7 @@ def _build_reviewer_prompt(kind: str, mode: str, round_num: int, max_rounds: int
             "and (e) TDD behavioral coverage (inspecting 100%-preserved production deletion hunks)."
         )
     rule_note = 'Include `ruleId: "AGR-NNN"` when a project AGENTS.md rule matches.'
+    if omit_body: return f"{scope}\n{rule_note}\nUse Read/Grep/Glob ONLY for external callers outside the inlined context pack below.\n\n{verdict_line}"
     if inline_pack: return f"{scope}\n{rule_note}\n\n{pack_path.read_text(encoding='utf-8', errors='replace')}\n\n{verdict_line}\n"
     return f"{scope}\n{rule_note}\nPre-indexed review context pack (complete): {pack_path}\nRead the pack first; use Read/Grep/Glob ONLY for external callers outside the pack.\n\n{verdict_line}\n"
 def _generate_agy_opus_workflow(
@@ -556,12 +626,12 @@ def _generate_agy_opus_workflow(
     state_dir.mkdir(parents=True, exist_ok=True)
     head_oid, code_sha = state_mod.get_head_oid(ctx.workspace), state_mod.compute_code_tree_sha(ctx.workspace)
     pack_sha = state_mod.sha256_bytes(pack_path.read_bytes())
-    # PostToolUse witnessing enforces integrity; SHA-256 correlation nonce avoids /dev/urandom open under workspace-only sys.addaudithook.
+    # Note: macOS Xcode Python 3.9 os.urandom()/secrets triggers open('/dev/urandom') under workspace-only sys.addaudithook; PostToolUse witnessing provides integrity.
     nonce = hashlib.sha256(f"{os.getpid()}:{time.time_ns()}:{time.perf_counter_ns()}:{head_oid}:{pack_sha}:{kind}:{round_num}".encode("utf-8")).hexdigest()[:32]
     script_path = state_dir / "agy-opus-workflow.py"
     if script_path.exists():
         with contextlib.suppress(OSError): os.chmod(script_path, 0o644)
-    prompt_hdr = _build_reviewer_prompt(kind, mode, round_num, max_rounds, pack_path, inline_pack=False)
+    prompt_hdr = _build_reviewer_prompt(kind, mode, round_num, max_rounds, pack_path, inline_pack=True, omit_body=True)
     code_lines = [
         "import hashlib, json, os", "from pathlib import Path",
         f"STATE_DIR, PACK_PATH, NONCE, EXPECTED_PACK_SHA256 = Path({str(state_dir)!r}), Path({str(pack_path)!r}), {nonce!r}, {pack_sha!r}",
@@ -569,6 +639,7 @@ def _generate_agy_opus_workflow(
         "raw_pack = PACK_PATH.read_bytes() if PACK_PATH.is_file() else b''",
         "if hashlib.sha256(raw_pack).hexdigest() != EXPECTED_PACK_SHA256: raise RuntimeError('review-context-pack.md changed or missing since exit 44')",
         "step_idx = int(globals().get('STEP_INDEX', 0))",
+        # run_workflow SDK uses model='pro' tier selector to route to the host's configured agyOpusModel.
         "verdict = await agent(PROMPT_HEADER + '\\n\\n' + raw_pack.decode('utf-8', errors='replace'), schema=VERDICT_SCHEMA, role='Opus Cross-Agent Reviewer [TIER: critical_architecture_or_audit]', type_name='opus-reviewer', workspace='inherit', model='pro')",
         "result_sha = hashlib.sha256(json.dumps(verdict, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')).hexdigest()",
         "payload = {'nonce': NONCE, 'stepIndex': step_idx, 'packSha256': EXPECTED_PACK_SHA256, 'verdict': verdict, 'resultSha256': result_sha}",
@@ -579,9 +650,9 @@ def _generate_agy_opus_workflow(
     state_mod.atomic_write_text(script_path, "\n".join(code_lines) + "\n", mode=0o444)
     step_payload: dict[str, Any] = {
         "kind": kind, "nonce": nonce, "scriptPath": str(script_path), "scriptSha256": state_mod.sha256_bytes(script_path.read_bytes()),
-        "round": round_num, "mode": mode, "model": agy_model, "headOid": head_oid, "codeTreeSha": code_sha,
-        "packSha256": pack_sha, "targets": list(targets), "allowedFiles": list(allowed_files),
-        "plan": plan_rel, "autoStamp": bool(auto_stamp), "createdAt": state_mod.utc_now_iso(),
+        "round": round_num, "mode": mode, "model": agy_model, "workflowModelTier": "pro", "headOid": head_oid, "codeTreeSha": code_sha,
+        "packSha256": pack_sha, "targets": list(targets), "allowedFiles": list(allowed_files), "plan": plan_rel, "autoStamp": bool(auto_stamp),
+        "createdAt": state_mod.utc_now_iso(),
     }
     ok, err = validate_stamp_payload("agent-step", step_payload)
     if not ok: raise ValueError(err)
@@ -590,6 +661,7 @@ def _generate_agy_opus_workflow(
     return script_path, step_payload
 def _invoke_claude_cli(ctx: HarnessContext, kind: str, mode: str, round_num: int, max_rounds: int, model: str, pack_path: Path, claude_bin: str) -> tuple[Optional[dict[str, Any]], dict[str, Any]]:
     rev_cfg, secrets = ctx.config["review"], config_mod.load_secrets_env(ctx.main_project_root)
+    scrub_vals = [*secrets.values(), os.environ.get("ANTHROPIC_API_KEY", "")]
     is_reg = mode == "regression" or kind == "spec-plan"
     effort = str(rev_cfg["claudeCliEffortRegression"] if is_reg else rev_cfg["claudeCliEffort"])
     max_turns = int(rev_cfg["claudeCliMaxTurnsRegression"] if is_reg else rev_cfg["claudeCliMaxTurnsFull"])
@@ -597,18 +669,18 @@ def _invoke_claude_cli(ctx: HarnessContext, kind: str, mode: str, round_num: int
         claude_bin, "-p", "--model", model, "--effort", effort, "--max-turns", str(max_turns),
         "--output-format", "json", "--safe-mode", "--no-session-persistence",
         "--add-dir", str(ctx.branch_state_dir), "--tools", "Read,Grep,Glob",
-        "--disallowed-tools", "Read(**/.harness/secrets.env),Read(.harness/secrets.env),Grep(**/.harness/**)",
+        "--disallowed-tools", "Read(**/.harness/secrets.env),Read(.harness/secrets.env),Read(**/.env),Read(**/.env.*),Read(**/*.pem),Read(**/*.key),Grep(**/.harness/**)",
         "--permission-mode", "plan", "--permission-prompts", "none", "--",
         _build_reviewer_prompt(kind, mode, round_num, max_rounds, pack_path, inline_pack=False),
     ]
     clean_env = {k: v for k, v in os.environ.items() if k not in REVIEW_SCRUB_ENV_KEYS}
+    if not clean_env.get("ANTHROPIC_API_KEY") and secrets.get("ANTHROPIC_API_KEY"): clean_env["ANTHROPIC_API_KEY"] = secrets["ANTHROPIC_API_KEY"]
     t0 = time.monotonic()
-    try:
-        proc = subprocess.run(cmd, cwd=str(ctx.workspace), env=clean_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=_review_timeout_sec())
+    try: proc = subprocess.run(cmd, cwd=str(ctx.workspace), env=clean_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=_review_timeout_sec())
     except (OSError, subprocess.TimeoutExpired) as exc:
         ms = round((time.monotonic() - t0) * 1000, 1)
         state_mod.append_metric(ctx.main_project_root, "provider_attempt", {"kind": kind, "provider": "claude_cli", "model": model, "status": "unavailable", "durationMs": ms})
-        return None, {"provider": "claude_cli", "model": model, "status": "unavailable", "reason": redact_secrets(str(exc), secrets.values())[:240]}
+        return None, {"provider": "claude_cli", "model": model, "status": "unavailable", "reason": redact_secrets(str(exc), scrub_vals)[:240]}
     ms, raw_out = round((time.monotonic() - t0) * 1000, 1), (proc.stdout or "").strip()
     usage_meta, inner_text, hit_max_turns = {}, raw_out, False
     if raw_out.startswith("{"):
@@ -626,13 +698,13 @@ def _invoke_claude_cli(ctx: HarnessContext, kind: str, mode: str, round_num: int
                 res_f = env_json.get("result")
                 inner_text = json.dumps(res_f, ensure_ascii=False) if isinstance(res_f, dict) else (res_f if isinstance(res_f, str) else inner_text)
                 if env_json.get("is_error") is True and not inner_text: hit_max_turns = True
-    verdict, v_err = extract_verdict_from_text(inner_text)
+    verdict, v_err = extract_verdict_from_text(inner_text, coerce_fail=True)
     if verdict is None:
         st = "insufficient_evidence" if (hit_max_turns or proc.returncode == 0) else "unavailable"
-        rsn = f"max_turns ({max_turns}) exceeded without VERDICT_JSON" if hit_max_turns else (v_err if proc.returncode == 0 else redact_secrets(f"rc={proc.returncode} {proc.stderr or raw_out}", secrets.values())[:200])
+        rsn = f"max_turns ({max_turns}) exceeded without VERDICT_JSON" if hit_max_turns else (v_err if proc.returncode == 0 else redact_secrets(f"rc={proc.returncode} {proc.stderr or raw_out}", scrub_vals)[:200])
         state_mod.append_metric(ctx.main_project_root, "provider_attempt", {"kind": kind, "provider": "claude_cli", "model": model, "status": st, "durationMs": ms, "reviewTokens": usage_meta})
         return None, {"provider": "claude_cli", "model": model, "status": st, "reason": rsn}
-    clean_v = _scrub_verdict_secrets(verdict, secrets.values())
+    clean_v = _scrub_verdict_secrets(verdict, scrub_vals)
     state_mod.append_metric(ctx.main_project_root, "provider_attempt", {"kind": kind, "provider": "claude_cli", "model": model, "status": "ok", "durationMs": ms, "reviewTokens": usage_meta})
     return clean_v, {"provider": "claude_cli", "model": model, "status": "ok", "usage": usage_meta}
 def _validate_openrouter_base_url(raw_url: str) -> tuple[Optional[str], str]:
@@ -644,6 +716,7 @@ def _validate_openrouter_base_url(raw_url: str) -> tuple[Optional[str], str]:
         return None, f"untrusted-or-non-https-openrouter-url:{parsed.scheme}://{host}"
     return url, ""
 def _invoke_openrouter(ctx: HarnessContext, kind: str, mode: str, round_num: int, max_rounds: int, model: str, pack_path: Path) -> tuple[Optional[dict[str, Any]], dict[str, Any]]:
+    # Outbound HTTPS uses stdlib ssl system CA bundle strictly to openrouter.ai (same read-only system trust exception as claude/gh).
     import http.client, urllib.error, urllib.request  # noqa: E401
     class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl): return None  # noqa: ANN001
@@ -679,25 +752,25 @@ def _invoke_openrouter(ctx: HarnessContext, kind: str, mode: str, round_num: int
         msg = redact_secrets(str(payload["error"].get("message") or "OpenRouter error"), all_secrets)[:240]
         state_mod.append_metric(ctx.main_project_root, "provider_attempt", {"kind": kind, "provider": "openrouter", "model": model, "status": "unavailable", "durationMs": ms})
         return None, {"provider": "openrouter", "model": model, "status": "unavailable", "reason": msg}
-    try:
-        content = payload["choices"][0]["message"]["content"]
+    try: content = payload["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError): content = ""
     if isinstance(content, list): content = "".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
     u = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
     usage_meta = {"prompt": _safe_int(u.get("prompt_tokens")), "completion": _safe_int(u.get("completion_tokens")), "cached": 0, "cost": _safe_float(u.get("cost")), "readTurns": 0}
-    verdict, v_err = extract_verdict_from_text(str(content or ""))
+    verdict, v_err = extract_verdict_from_text(str(content or ""), coerce_fail=True)
     st = "ok" if verdict is not None else "insufficient_evidence"
     state_mod.append_metric(ctx.main_project_root, "provider_attempt", {"kind": kind, "provider": "openrouter", "model": model, "status": st, "durationMs": ms, "reviewTokens": usage_meta})
     if verdict is None: return None, {"provider": "openrouter", "model": model, "status": st, "reason": v_err}
     return _scrub_verdict_secrets(verdict, all_secrets), {"provider": "openrouter", "model": model, "status": "ok", "usage": usage_meta}
 def _write_pr_review_stamp(
     ctx: HarnessContext, verdict: str, crit: int, imp: int, provider: str, model: str,
-    override: bool = False, reason: str = "", record_source: str = "provider",
+    head_oid: str = "", code_sha: str = "", override: bool = False, reason: str = "", record_source: str = "provider",
 ) -> dict[str, Any]:
-    head_oid, code_sha = state_mod.get_head_oid(ctx.workspace), state_mod.compute_code_tree_sha(ctx.workspace)
+    eff_head = head_oid or state_mod.get_head_oid(ctx.workspace)
+    eff_sha = code_sha or state_mod.compute_code_tree_sha(ctx.workspace)
     eff_ovr = bool(override and verdict == "PASS")
     payload: dict[str, Any] = {
-        "verdict": verdict, "codeTreeSha": code_sha, "headOid": "" if head_oid == "UNBORN" else head_oid,
+        "verdict": verdict, "codeTreeSha": eff_sha, "headOid": "" if eff_head == "UNBORN" else eff_head,
         "provider": provider, "model": model, "recordSource": record_source,
         "criticalCount": crit, "importantCount": imp, "circuitBreakerOverride": eff_ovr,
         "overrideReason": reason.strip() if eff_ovr else "", "timestamp": state_mod.utc_now_iso(),
@@ -707,10 +780,15 @@ def _write_pr_review_stamp(
     with state_mod.locked_state_file(ctx.branch_state_dir, "pr-review-pass"):
         state_mod.atomic_write_json(ctx.branch_state_dir, "pr-review-pass.json", payload)
     return payload
+def _has_branch_diff_from_base(workspace: Path, head_oid: str) -> bool:
+    base_ref = state_mod.resolve_base_branch(workspace)
+    if not base_ref or head_oid == "UNBORN": return False
+    mb = state_mod.run_git(workspace, ["merge-base", base_ref, head_oid])
+    return mb.returncode == 0 and state_mod.HEX_OID_RE.fullmatch(mb.stdout.strip()) is not None and mb.stdout.strip() != head_oid
 def _finalize_round_verdict(
     ctx: HarnessContext, kind: str, round_num: int, max_rounds: int, mode: str,
     provider: str, model: str, verdict_obj: dict[str, Any], rounds_state: dict[str, Any],
-    auto_stamp: bool, targets: Sequence[str], record_source: str = "provider",
+    auto_stamp: bool, targets: Sequence[str], rev_head: str, rev_sha: str, record_source: str = "provider",
 ) -> GateResult:
     verdict, crit, imp = str(verdict_obj["verdict"]), int(verdict_obj["criticalCount"]), int(verdict_obj["importantCount"])
     findings = list(verdict_obj.get("findings") or [])
@@ -718,44 +796,50 @@ def _finalize_round_verdict(
     for rid in dict.fromkeys(str(f.get("ruleId") or "").strip() for f in findings):
         if AGR_RULE_ID_RE.fullmatch(rid) and rid not in prior_rule_ids:
             state_mod.append_metric(ctx.main_project_root, "rule_hit", {"ruleId": rid, "source": "review"})
-    if kind == "pre-pr":
-        state_mod.append_metric(ctx.main_project_root, "pre_pr_catch", {"branch": ctx.branch, "round": round_num, "criticalCount": crit, "importantCount": imp})
+    if kind == "pre-pr": state_mod.append_metric(ctx.main_project_root, "pre_pr_catch", {"branch": ctx.branch, "round": round_num, "criticalCount": crit, "importantCount": imp})
     cycle_idx = int(rounds_state.get("archivedCycles") or 0) + 1
     round_doc = {
         "kind": kind, "cycle": cycle_idx, "round": round_num, "mode": mode, "provider": provider,
-        "model": model, "recordSource": record_source, "verdict": verdict_obj, "timestamp": state_mod.utc_now_iso(),
+        "model": model, "recordSource": record_source, "reviewedHeadOid": rev_head, "verdict": verdict_obj, "timestamp": state_mod.utc_now_iso(),
     }
     state_mod.atomic_write_json(ctx.branch_state_dir, f"{kind}-review-round-{round_num}.json", round_doc)
     state_mod.atomic_write_json(ctx.branch_state_dir, f"{kind}-cycle-{cycle_idx}-round-{round_num}.json", round_doc)
-    head_oid, code_sha = state_mod.get_head_oid(ctx.workspace), state_mod.compute_code_tree_sha(ctx.workspace)
+    live_head, live_sha = state_mod.get_head_oid(ctx.workspace), state_mod.compute_code_tree_sha(ctx.workspace)
     if verdict == "PASS":
-        stamped = False
-        if auto_stamp and kind == "pre-pr" and "UNBORN" not in (head_oid, code_sha) and not targets and not has_dirty_code_tree(ctx.workspace):
-            _write_pr_review_stamp(ctx, "PASS", 0, 0, provider, model, record_source=record_source)
-            stamped = True
+        stamped, skip_rsn = False, ""
+        if auto_stamp and kind == "pre-pr" and not targets:
+            if "UNBORN" in (rev_head, rev_sha) or not _has_branch_diff_from_base(ctx.workspace, rev_head): skip_rsn = "empty-or-base-branch"
+            elif rev_head != live_head or rev_sha != live_sha or has_dirty_code_tree(ctx.workspace): skip_rsn = "head-or-tree-moved"
+            else:
+                _write_pr_review_stamp(ctx, "PASS", 0, 0, provider, model, head_oid=rev_head, code_sha=rev_sha, record_source=record_source)
+                stamped = True
         state_mod.append_metric(ctx.main_project_root, "provider_attempt", {
             "kind": kind, "provider": provider, "model": model, "status": "cycle_passed",
             "durationMs": 0.0, "completedRounds": round_num, "cycleIndex": cycle_idx, "recordSource": record_source,
         })
         reset_st = _fresh_rounds_state(kind, ctx.config, source=str(rounds_state.get("maxRoundsSource") or "config"), archived_cycles=cycle_idx)
-        reset_st["lastRoundHeadOid"], reset_st["lastRoundCodeTreeSha"] = head_oid, code_sha
+        reset_st["lastRoundHeadOid"], reset_st["lastRoundCodeTreeSha"] = rev_head, rev_sha
         _save_rounds_state(ctx.branch_state_dir, kind, reset_st)
+        extra_s = f" stampSkipped={skip_rsn}" if skip_rsn else ""
         return GateResult(
-            ok=True, gate="review", summary=f"kind={kind} round={round_num}/{max_rounds} verdict=PASS provider={provider} stamped={stamped}",
+            ok=True, gate="review", summary=f"kind={kind} round={round_num}/{max_rounds} verdict=PASS provider={provider} stamped={stamped}{extra_s}",
             data={"kind": kind, "round": round_num, "maxRounds": max_rounds, "provider": provider, "model": model, "recordSource": record_source, "verdict": verdict_obj, "stamped": stamped},
         )
     if kind == "pre-pr": _revoke_pr_review_stamp_if_present(ctx.branch_state_dir)
     blocking = [f for f in findings if f.get("severity") in ("Critical", "Important")] or findings
     tripped = round_num >= max_rounds
+    cleaned_st = {k: v for k, v in rounds_state.items() if k not in ("pendingFallbackResume", "pendingStepScope")}
     _save_rounds_state(ctx.branch_state_dir, kind, {
-        **rounds_state, "currentRound": round_num, "maxRoundsLocked": max_rounds, "openFindings": blocking,
-        "circuitBreakerTripped": tripped, "failedProviders": [], "lastRoundHeadOid": head_oid, "lastRoundCodeTreeSha": code_sha,
+        **cleaned_st, "currentRound": round_num, "maxRoundsLocked": max_rounds, "openFindings": blocking,
+        "circuitBreakerTripped": tripped, "failedProviders": [], "lastRoundHeadOid": rev_head, "lastRoundCodeTreeSha": rev_sha,
     })
     detail_lines = [f"[{f.get('severity')}] {f.get('file')}:{f.get('line')} ({f.get('id')}) — {f.get('message')}" for f in blocking[:60]]
     if tripped:
+        ovr_hint = f" (or pr-review --circuit-breaker-override --reason ...)" if kind == "pre-pr" else ""
         return GateResult(
             ok=False, gate="review", exit_code=EXIT_CIRCUIT_BREAKER, status="CIRCUIT_BREAKER",
-            summary=f"kind={kind} round={round_num}/{max_rounds} verdict=FAIL critical={crit} important={imp} circuit-breaker-tripped",
+            summary=f"kind={kind} round={round_num}/{max_rounds} verdict=FAIL critical={crit} important={imp} circuit-breaker-tripped{ovr_hint}",
+            next_cmd=f"python3 {ctx.cli_path} review --kind {kind} --reset-rounds",
             details=detail_lines, data={"kind": kind, "round": round_num, "maxRounds": max_rounds, "provider": provider, "model": model, "verdict": verdict_obj, "circuitBreakerTripped": True},
         )
     return GateResult(
@@ -764,19 +848,20 @@ def _finalize_round_verdict(
         next_cmd=f"python3 {ctx.cli_path} review --kind {kind}" + (" --auto-stamp" if auto_stamp else ""),
         details=detail_lines, data={"kind": kind, "round": round_num, "maxRounds": max_rounds, "provider": provider, "model": model, "verdict": verdict_obj, "circuitBreakerTripped": False},
     )
-def _check_mid_cycle_lock(args: Any, ctx: HarnessContext, kind: str, rounds_state: Mapping[str, Any], has_pending_step: bool) -> Optional[GateResult]:
+def _check_mid_cycle_lock(args: Any, ctx: HarnessContext, kind: str, rounds_state: Mapping[str, Any], has_pending_step: bool, cur_scope: Mapping[str, Any], is_resume: bool) -> Optional[GateResult]:
     locked_provs = rounds_state.get("providersLocked") or []
     if not (locked_provs and (int(rounds_state.get("currentRound") or 0) >= 1 or has_pending_step)): return None
     cli_reset = f"python3 {ctx.cli_path} review --kind {kind} --reset-rounds"
+    locked_sc = rounds_state.get("scopeLocked")
+    if not is_resume and isinstance(locked_sc, dict) and dict(cur_scope) != locked_sc:
+        return GateResult(ok=False, gate="review", summary="scope-locked-mid-cycle:use-reset-rounds", next_cmd=cli_reset)
     req_prov, req_model, req_max = getattr(args, "provider", None), getattr(args, "model", None), getattr(args, "max_rounds", None)
     locked_names = [p.get("provider") for p in locked_provs if isinstance(p, dict)]
-    if req_prov and [req_prov] != locked_names:
-        return GateResult(ok=False, gate="review", summary="providers-locked-mid-cycle:use-reset-rounds", next_cmd=cli_reset)
+    if req_prov and [req_prov] != locked_names: return GateResult(ok=False, gate="review", summary="providers-locked-mid-cycle:use-reset-rounds", next_cmd=cli_reset)
     if req_model:
         t_prov = req_prov or locked_names[0]
         locked_m = next((p.get("model") for p in locked_provs if isinstance(p, dict) and p.get("provider") == t_prov), None)
-        if locked_m and req_model.strip() != locked_m:
-            return GateResult(ok=False, gate="review", summary="model-locked-mid-cycle:use-reset-rounds", next_cmd=cli_reset)
+        if locked_m and req_model.strip() != locked_m: return GateResult(ok=False, gate="review", summary="model-locked-mid-cycle:use-reset-rounds", next_cmd=cli_reset)
     if req_max is not None and int(req_max) != int(rounds_state.get("maxRoundsLocked") or 0):
         return GateResult(ok=False, gate="review", summary="max-rounds-locked-mid-cycle:use-reset-rounds", next_cmd=cli_reset)
     env_p = os.environ.get("HARNESS_REVIEW_PROVIDERS", "").strip()
@@ -793,41 +878,50 @@ def cmd_review(args: Any, ctx: HarnessContext) -> GateResult:
     if kind not in REVIEW_KINDS: return GateResult(ok=False, gate="review", summary=f"invalid-kind:{kind}")
     state_dir = ctx.branch_state_dir
     state_dir.mkdir(parents=True, exist_ok=True)
-    with state_mod.locked_state_file(state_dir, "review-cycle"):
-        return _cmd_review_locked(args, ctx, kind, state_dir)
+    with state_mod.locked_state_file(state_dir, "review-cycle"): return _cmd_review_locked(args, ctx, kind, state_dir)
 def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Path) -> GateResult:
     source = _determine_max_rounds_source(args)
     reset_rounds, auto_stamp = bool(getattr(args, "reset_rounds", False)), bool(getattr(args, "auto_stamp", False))
     targets = [normalize_rel_path(t) for t in (getattr(args, "target", None) or []) if normalize_rel_path(t)]
     allowed_files = [normalize_rel_path(a) for a in (getattr(args, "allow_file", None) or []) if normalize_rel_path(a)]
     plan_rel = normalize_rel_path(str(getattr(args, "plan", "") or ""))
+    cur_scope = {"targets": targets, "allowedFiles": allowed_files, "plan": plan_rel}
     agent_step, wf_exec = state_mod.read_json_file(state_dir / "agent-step.json"), state_mod.read_json_file(state_dir / "workflow-executed.json")
     other_pending = (isinstance(agent_step, dict) and agent_step.get("kind") != kind) or (isinstance(wf_exec, dict) and wf_exec.get("kind") != kind)
     if other_pending:
         p_kind = (agent_step if (isinstance(agent_step, dict) and agent_step.get("kind") != kind) else wf_exec or {}).get("kind", "unknown")
         return GateResult(ok=False, gate="review", summary=f"pending-agent-step-for-{p_kind}", next_cmd=f"python3 {ctx.cli_path} review --kind {p_kind} --resume")
+    witness_has_verdict = (
+        isinstance(wf_exec, dict) and wf_exec.get("kind") == kind
+        and wf_exec.get("verdict") != "insufficient_evidence" and wf_exec.get("status") != "insufficient_evidence" and not wf_exec.get("error")
+    )
     if reset_rounds:
-        prior = state_mod.read_json_file(state_dir / f"review-rounds-{kind}.json") or {}
-        prev_cycles = _safe_int(prior.get("archivedCycles"))
-        if _safe_int(prior.get("currentRound")) > 0:
+        if witness_has_verdict and isinstance(agent_step, dict):
+            ex_pack = state_dir / "review-context-pack.md"
+            p_same = ex_pack.is_file() and state_mod.sha256_bytes(ex_pack.read_bytes()) == agent_step.get("packSha256")
+            t_same = True if kind == "spec-plan" else (not has_dirty_code_tree(ctx.workspace) and state_mod.get_head_oid(ctx.workspace) == agent_step.get("headOid") and state_mod.compute_code_tree_sha(ctx.workspace) == agent_step.get("codeTreeSha"))
+            if p_same and t_same:
+                return GateResult(ok=False, gate="review", summary="cannot-reset-unconsumed-witnessed-verdict:use-resume", next_cmd=f"python3 {ctx.cli_path} review --kind {kind} --resume")
+        valid_prior, _ = _load_rounds_state(state_dir, kind, ctx.config, source=source)
+        prev_cycles = _safe_int((valid_prior or {}).get("archivedCycles"))
+        abandoned_r = _safe_int((valid_prior or {}).get("currentRound"))
+        if abandoned_r > 0 or witness_has_verdict:
             state_mod.append_metric(ctx.main_project_root, "provider_attempt", {
-                "kind": kind, "provider": "manual_reset", "model": "reset-rounds", "status": "cycle_reset",
-                "durationMs": 0.0, "abandonedRound": _safe_int(prior.get("currentRound")),
+                "kind": kind, "provider": "manual_reset", "model": "reset-rounds", "status": "cycle_reset", "durationMs": 0.0,
+                "abandonedRound": abandoned_r, "discardedResultSha256": str((wf_exec or {}).get("resultSha256") or ""),
             })
+        if kind == "pre-pr": _revoke_pr_review_stamp_if_present(state_dir)
         _clear_step_files(state_dir)
         _save_rounds_state(state_dir, kind, _fresh_rounds_state(kind, ctx.config, source=source, archived_cycles=prev_cycles))
-        agent_step = wf_exec = None
+        agent_step, wf_exec, witness_has_verdict = None, None, False
     rounds_state, load_err = _load_rounds_state(state_dir, kind, ctx.config, source=source)
-    if rounds_state is None:
-        return GateResult(ok=False, gate="review", summary=load_err, next_cmd=f"python3 {ctx.cli_path} review --kind {kind} --reset-rounds")
+    if rounds_state is None: return GateResult(ok=False, gate="review", summary=load_err, next_cmd=f"python3 {ctx.cli_path} review --kind {kind} --reset-rounds")
     has_pending = (isinstance(agent_step, dict) and agent_step.get("kind") == kind) or (isinstance(wf_exec, dict) and wf_exec.get("kind") == kind)
-    witness_has_verdict = isinstance(wf_exec, dict) and wf_exec.get("kind") == kind and wf_exec.get("verdict") != "insufficient_evidence" and not wf_exec.get("error")
+    is_resume = bool(getattr(args, "resume", False))
     failed_reason = getattr(args, "agent_step_failed", None)
     if failed_reason is not None:
-        if witness_has_verdict:
-            return GateResult(ok=False, gate="review", summary="verdict-shopping-blocked:workflow-already-executed", next_cmd=f"python3 {ctx.cli_path} review --kind {kind} --resume")
-        if not isinstance(agent_step, dict) or agent_step.get("kind") != kind:
-            return GateResult(ok=False, gate="review", summary="no-pending-agent-step")
+        if witness_has_verdict: return GateResult(ok=False, gate="review", summary="verdict-shopping-blocked:workflow-already-executed", next_cmd=f"python3 {ctx.cli_path} review --kind {kind} --resume")
+        if not isinstance(agent_step, dict) or agent_step.get("kind") != kind: return GateResult(ok=False, gate="review", summary="no-pending-agent-step")
         _clear_step_files(state_dir)
         secrets = config_mod.load_secrets_env(ctx.main_project_root)
         clean_rsn = redact_secrets(str(failed_reason), secrets.values())[:200]
@@ -836,22 +930,23 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
             "status": "insufficient_evidence", "durationMs": 0.0, "reason": clean_rsn,
         })
         raw_cid = os.environ.get("HARNESS_CONVERSATION_ID", "").strip()
-        if raw_cid:
-            state_mod.update_conv_state(ctx.main_project_root, raw_cid, lambda d: d.__setitem__("lastAgentStep", {"status": "failed", "reason": clean_rsn}))
+        if raw_cid: state_mod.update_conv_state(ctx.main_project_root, raw_cid, lambda d: d.__setitem__("lastAgentStep", {"status": "failed", "reason": clean_rsn}))
         failed_list = list(rounds_state.get("failedProviders") or [])
         if "agy_opus" not in failed_list: failed_list.append("agy_opus")
         rounds_state["failedProviders"], rounds_state["pendingFallbackResume"] = failed_list, True
         rounds_state["pendingStepScope"] = {k: agent_step.get(k) for k in ("targets", "allowedFiles", "plan", "autoStamp")}
         _save_rounds_state(state_dir, kind, rounds_state)
         return GateResult(ok=True, gate="review", summary=f"kind={kind} agent-step-failed recorded=insufficient_evidence round={rounds_state.get('currentRound', 0)}", next_cmd=f"python3 {ctx.cli_path} review --kind {kind} --resume")
-    lock_err = _check_mid_cycle_lock(args, ctx, kind, rounds_state, has_pending)
+    lock_err = _check_mid_cycle_lock(args, ctx, kind, rounds_state, has_pending, cur_scope, is_resume)
     if lock_err is not None: return lock_err
-    is_resume, rec_file = bool(getattr(args, "resume", False)), getattr(args, "record_file", None)
-    rec_stdin, is_prepare = bool(getattr(args, "record_stdin", False)), bool(getattr(args, "prepare", False))
+    rec_file, rec_stdin, is_prepare = getattr(args, "record_file", None), bool(getattr(args, "record_stdin", False)), bool(getattr(args, "prepare", False))
     if (rec_file or rec_stdin) and witness_has_verdict:
         return GateResult(ok=False, gate="review", summary="verdict-shopping-blocked:workflow-already-executed", next_cmd=f"python3 {ctx.cli_path} review --kind {kind} --resume")
     if has_pending and not (is_resume or rec_file or rec_stdin):
         return GateResult(ok=False, gate="review", summary="pending-agent-step-use-resume", next_cmd=f"python3 {ctx.cli_path} review --kind {kind} --resume")
+    if not is_resume:
+        rounds_state.pop("pendingFallbackResume", None)
+        rounds_state.pop("pendingStepScope", None)
     if rounds_state.get("circuitBreakerTripped") is True:
         cur_r, max_r = int(rounds_state.get("currentRound") or 0), int(rounds_state.get("maxRoundsLocked") or ctx.config["review"]["maxReviewRounds"])
         return GateResult(ok=False, gate="review", exit_code=EXIT_CIRCUIT_BREAKER, status="CIRCUIT_BREAKER", summary=f"kind={kind} round={cur_r}/{max_r} circuit-breaker-tripped", next_cmd=f"python3 {ctx.cli_path} review --kind {kind} --reset-rounds")
@@ -859,8 +954,10 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
     if not locked_provs:
         max_rounds = int(ctx.config["review"]["maxReviewRounds"])
         locked_provs = [{"provider": p, "model": _resolve_provider_model(p, kind, ctx.config)} for p in ctx.config["review"]["providers"]]
-        rounds_state["maxRoundsLocked"], rounds_state["maxRoundsSource"] = max_rounds, source
-    else: max_rounds = int(rounds_state.get("maxRoundsLocked") or ctx.config["review"]["maxReviewRounds"])
+        rounds_state["maxRoundsLocked"], rounds_state["maxRoundsSource"], rounds_state["scopeLocked"] = max_rounds, source, cur_scope
+    else:
+        max_rounds = int(rounds_state.get("maxRoundsLocked") or ctx.config["review"]["maxReviewRounds"])
+        if rounds_state.get("scopeLocked") is None: rounds_state["scopeLocked"] = cur_scope
     next_round, mode = cur_round + 1, ("full" if cur_round == 0 else "regression")
     if rec_file or rec_stdin:
         if rec_file:
@@ -868,13 +965,14 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
             if rp is None: return GateResult(ok=False, gate="review", summary=f"invalid-or-outside-project-record-file:{rec_file}")
             raw_rec = rp.read_text(encoding="utf-8", errors="replace")
         else: raw_rec = sys.stdin.read()
-        v_obj, v_err = extract_verdict_from_text(raw_rec)
+        v_obj, v_err = extract_verdict_from_text(raw_rec, coerce_fail=False)
         if v_obj is None: return GateResult(ok=False, gate="review", summary=f"invalid-recorded-verdict:{v_err}")
         _clear_step_files(state_dir)
         rounds_state["providersLocked"] = locked_provs
         secrets = config_mod.load_secrets_env(ctx.main_project_root)
         rec_p, rec_m = str(getattr(args, "provider", None) or "manual"), str(getattr(args, "model", None) or "manual-record")
-        return _finalize_round_verdict(ctx, kind, next_round, max_rounds, mode, rec_p, rec_m, _scrub_verdict_secrets(v_obj, secrets.values()), rounds_state, auto_stamp, targets, record_source="manual")
+        rev_head, rev_sha = state_mod.get_head_oid(ctx.workspace), state_mod.compute_code_tree_sha(ctx.workspace)
+        return _finalize_round_verdict(ctx, kind, next_round, max_rounds, mode, rec_p, rec_m, _scrub_verdict_secrets(v_obj, secrets.values()), rounds_state, auto_stamp, targets, rev_head, rev_sha, record_source="manual")
     failed_providers = set(rounds_state.get("failedProviders") or [])
     if is_resume:
         if wf_exec is not None:
@@ -913,6 +1011,7 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
                 if computed_sha != wf_exec.get("resultSha256"):
                     return GateResult(ok=False, gate="review", summary="invalid-or-tampered-workflow-executed:resultSha256-mismatch")
                 v_obj, _ = validate_verdict_dict(raw_v, strict_schema=True)
+                if v_obj is None: v_obj = _coerce_fail_verdict(raw_v)
                 if v_obj is None:
                     _clear_step_files(state_dir)
                     failed_providers.add("agy_opus")
@@ -924,7 +1023,7 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
                     rounds_state["providersLocked"] = locked_provs
                     rounds_state.pop("pendingFallbackResume", None)
                     rounds_state.pop("pendingStepScope", None)
-                    return _finalize_round_verdict(ctx, kind, next_round, max_rounds, mode, "agy_opus", agy_model, _scrub_verdict_secrets(v_obj, secrets.values()), rounds_state, auto_stamp, targets)
+                    return _finalize_round_verdict(ctx, kind, next_round, max_rounds, mode, "agy_opus", agy_model, _scrub_verdict_secrets(v_obj, secrets.values()), rounds_state, auto_stamp, targets, str(agent_step.get("headOid") or cur_head), str(agent_step.get("codeTreeSha") or cur_sha))
         elif rounds_state.get("pendingFallbackResume"):
             saved_sc = rounds_state.pop("pendingStepScope", None)
             if isinstance(saved_sc, dict):
@@ -937,6 +1036,7 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
         else: return GateResult(ok=False, gate="review", summary="missing-witnessed-workflow-executed")
     if kind in ("pre-pr", "tdd") and not is_prepare and has_dirty_code_tree(ctx.workspace):
         return GateResult(ok=False, gate="review", summary="dirty-working-tree:commit-or-stash-changes-first")
+    rev_head, rev_sha = state_mod.get_head_oid(ctx.workspace), state_mod.compute_code_tree_sha(ctx.workspace)
     pack_path = build_review_context_pack(
         ctx, kind=kind, round_num=next_round, max_rounds=max_rounds, mode=mode,
         open_findings=rounds_state.get("openFindings") or [], prev_head_oid=str(rounds_state.get("lastRoundHeadOid") or ""),
@@ -962,8 +1062,9 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
             script_path, step_meta = _generate_agy_opus_workflow(ctx, kind, next_round, max_rounds, mode, pack_path, model, targets, allowed_files, plan_rel, auto_stamp)
             return GateResult(
                 ok=False, gate="review", exit_code=EXIT_AGENT_STEP_REQUIRED, status="AGENT_STEP_REQUIRED",
-                summary=f"kind={kind} round={next_round}/{max_rounds} provider=agy_opus script={script_path}",
-                next_cmd=f"python3 {ctx.cli_path} review --kind {kind} --resume", data={"agentStep": step_meta, "packPath": str(pack_path)},
+                summary=f"kind={kind} round={next_round}/{max_rounds} provider=agy_opus run_workflow={script_path}",
+                next_cmd=f"run_workflow(ScriptPath='{script_path}') then python3 {ctx.cli_path} review --kind {kind} --resume",
+                data={"agentStep": step_meta, "packPath": str(pack_path)},
             )
         if prov == "claude_cli":
             if not p_ready.get("ready") or not p_ready.get("binary"):
@@ -973,7 +1074,7 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
             attempts.append(att)
             if v_obj is not None:
                 rounds_state["providersLocked"] = locked_provs
-                return _finalize_round_verdict(ctx, kind, next_round, max_rounds, mode, "claude_cli", model, v_obj, rounds_state, auto_stamp, targets)
+                return _finalize_round_verdict(ctx, kind, next_round, max_rounds, mode, "claude_cli", model, v_obj, rounds_state, auto_stamp, targets, rev_head, rev_sha)
         elif prov == "openrouter":
             if not p_ready.get("ready"):
                 attempts.append({"provider": "openrouter", "model": model, "status": "unavailable", "reason": str(p_ready.get("reason") or "not_ready")})
@@ -982,8 +1083,8 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
             attempts.append(att)
             if v_obj is not None:
                 rounds_state["providersLocked"] = locked_provs
-                return _finalize_round_verdict(ctx, kind, next_round, max_rounds, mode, "openrouter", model, v_obj, rounds_state, auto_stamp, targets)
-    if cur_round == 0: rounds_state["providersLocked"] = []
+                return _finalize_round_verdict(ctx, kind, next_round, max_rounds, mode, "openrouter", model, v_obj, rounds_state, auto_stamp, targets, rev_head, rev_sha)
+    if cur_round == 0: rounds_state["providersLocked"], rounds_state["scopeLocked"] = [], None
     rounds_state["failedProviders"] = []
     _save_rounds_state(state_dir, kind, rounds_state)
     reasons = "; ".join(f"{a['provider']}:{a.get('reason', a['status'])}" for a in attempts) or "no_providers"
@@ -993,25 +1094,20 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
         data={"kind": kind, "currentRound": cur_round, "maxRounds": max_rounds, "attempts": attempts},
     )
 def cmd_pr_review(args: Any, ctx: HarnessContext) -> GateResult:
-    """Record or override Pre-PR review stamp using locked review-rounds-pre-pr.json (no --round flag)."""
+    """Record or override Pre-PR review stamp (guarded at runtime by PreToolUse force_ask user approval; no --round flag)."""
     state_dir = ctx.branch_state_dir
     state_dir.mkdir(parents=True, exist_ok=True)
-    with state_mod.locked_state_file(state_dir, "review-cycle"):
-        return _cmd_pr_review_locked(args, ctx, state_dir)
+    with state_mod.locked_state_file(state_dir, "review-cycle"): return _cmd_pr_review_locked(args, ctx, state_dir)
 def _cmd_pr_review_locked(args: Any, ctx: HarnessContext, state_dir: Path) -> GateResult:
     verdict = str(getattr(args, "verdict", "") or "").strip()
     crit, imp = getattr(args, "critical", None), getattr(args, "important", None)
     provider, model = str(getattr(args, "provider", "") or "").strip(), str(getattr(args, "model", "") or "").strip()
     override, reason = bool(getattr(args, "circuit_breaker_override", False)), str(getattr(args, "reason", "") or "").strip()
     if verdict not in ("PASS", "FAIL"): return GateResult(ok=False, gate="pr-review", summary=f"invalid-verdict:{verdict}")
-    if any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in (crit, imp)):
-        return GateResult(ok=False, gate="pr-review", summary="invalid-finding-counts")
-    if provider not in REVIEW_PROVIDERS or not model or model.startswith("-"):
-        return GateResult(ok=False, gate="pr-review", summary="invalid-provider-or-model")
-    if override and (verdict != "PASS" or not reason):
-        return GateResult(ok=False, gate="pr-review", summary="circuit-breaker-override-requires-pass-and-reason")
-    if verdict == "PASS" and not override and (crit != 0 or imp != 0):
-        return GateResult(ok=False, gate="pr-review", summary="pass-requires-zero-findings")
+    if any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in (crit, imp)): return GateResult(ok=False, gate="pr-review", summary="invalid-finding-counts")
+    if provider not in REVIEW_PROVIDERS or not model or model.startswith("-"): return GateResult(ok=False, gate="pr-review", summary="invalid-provider-or-model")
+    if override and (verdict != "PASS" or not reason): return GateResult(ok=False, gate="pr-review", summary="circuit-breaker-override-requires-pass-and-reason")
+    if verdict == "PASS" and not override and (crit != 0 or imp != 0): return GateResult(ok=False, gate="pr-review", summary="pass-requires-zero-findings")
     if isinstance(state_mod.read_json_file(state_dir / "agent-step.json"), dict) or isinstance(state_mod.read_json_file(state_dir / "workflow-executed.json"), dict):
         return GateResult(ok=False, gate="pr-review", summary="pending-agent-step-use-resume", next_cmd=f"python3 {ctx.cli_path} review --kind pre-pr --resume")
     head_oid, code_sha = state_mod.get_head_oid(ctx.workspace), state_mod.compute_code_tree_sha(ctx.workspace)
@@ -1028,6 +1124,7 @@ def _cmd_pr_review_locked(args: Any, ctx: HarnessContext, state_dir: Path) -> Ga
         if verdict == "FAIL":
             return GateResult(ok=False, gate="pr-review", exit_code=EXIT_CIRCUIT_BREAKER, status="CIRCUIT_BREAKER", summary="circuit-breaker-already-tripped")
     locked_provs, cur_round = list(rounds_state.get("providersLocked") or []), int(rounds_state.get("currentRound") or 0)
+    eff_source = str(rounds_state.get("maxRoundsSource") or source) if locked_provs else source
     if locked_provs and cur_round >= 1:
         if not any(p.get("provider") == provider and p.get("model") == model for p in locked_provs if isinstance(p, dict)):
             return GateResult(ok=False, gate="pr-review", summary="providers-locked-mid-cycle")
@@ -1038,25 +1135,26 @@ def _cmd_pr_review_locked(args: Any, ctx: HarnessContext, state_dir: Path) -> Ga
         req_max = getattr(args, "max_rounds", None)
         max_rounds = int(req_max) if req_max is not None else int(ctx.config["review"]["maxReviewRounds"])
         if max_rounds < 1 or max_rounds > 5: return GateResult(ok=False, gate="pr-review", summary=f"invalid-max-rounds:{max_rounds}")
-        locked_provs = [{"provider": provider, "model": model}]
+        # Lock the full configured provider chain so a manual pr-review FAIL never downgrades later review rounds.
+        locked_provs = [{"provider": p, "model": _resolve_provider_model(p, "pre-pr", ctx.config)} for p in ctx.config["review"]["providers"]]
     else: max_rounds = int(rounds_state.get("maxRoundsLocked") or ctx.config["review"]["maxReviewRounds"])
     round_num = cur_round if (override and is_tripped) else (cur_round + 1)
     if verdict == "PASS":
-        stamp = _write_pr_review_stamp(ctx, "PASS", int(crit), int(imp), provider, model, override=override, reason=reason, record_source="manual")
+        stamp = _write_pr_review_stamp(ctx, "PASS", int(crit), int(imp), provider, model, head_oid=head_oid, code_sha=code_sha, override=override, reason=reason, record_source="manual")
         cycle_idx = int(rounds_state.get("archivedCycles") or 0) + 1
         state_mod.append_metric(ctx.main_project_root, "pre_pr_catch", {"branch": ctx.branch, "round": max(1, round_num), "criticalCount": int(crit), "importantCount": int(imp)})
         state_mod.append_metric(ctx.main_project_root, "provider_attempt", {
             "kind": "pre-pr", "provider": provider, "model": model, "status": "cycle_passed",
             "durationMs": 0.0, "completedRounds": max(1, round_num), "cycleIndex": cycle_idx, "recordSource": "manual",
         })
-        reset_st = _fresh_rounds_state("pre-pr", ctx.config, source=source, archived_cycles=cycle_idx)
+        reset_st = _fresh_rounds_state("pre-pr", ctx.config, source=eff_source, archived_cycles=cycle_idx)
         reset_st["lastRoundHeadOid"], reset_st["lastRoundCodeTreeSha"] = head_oid, code_sha
         _save_rounds_state(state_dir, "pre-pr", reset_st)
         return GateResult(ok=True, gate="pr-review", summary=f"verdict=PASS provider={provider} override={override}", data=stamp)
     _revoke_pr_review_stamp_if_present(state_dir)
     tripped = round_num >= max_rounds
     _save_rounds_state(state_dir, "pre-pr", {
-        **rounds_state, "currentRound": round_num, "maxRoundsLocked": max_rounds, "maxRoundsSource": source,
+        **rounds_state, "currentRound": round_num, "maxRoundsLocked": max_rounds, "maxRoundsSource": eff_source,
         "providersLocked": locked_provs, "circuitBreakerTripped": tripped, "lastRoundHeadOid": head_oid, "lastRoundCodeTreeSha": code_sha,
     })
     return GateResult(ok=False, gate="pr-review", exit_code=EXIT_CIRCUIT_BREAKER if tripped else EXIT_FAIL, status="CIRCUIT_BREAKER" if tripped else "FAIL", summary=f"verdict=FAIL round={round_num}/{max_rounds} critical={crit} important={imp}")

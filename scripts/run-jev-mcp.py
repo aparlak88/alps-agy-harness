@@ -33,9 +33,9 @@ ACTIVE_JEV_TOOL_DESCRIPTIONS: dict[str, str] = {
     "jev_check": "Evaluate a yes/no grounding or invariant check with calibrated probability threshold.",
     "jev_score": "Calibrate a finding or option onto an ordered severity or quality levels scale.",
 }
-_SCRUBBED_PARENT_SECRETS: frozenset[str] = frozenset({
-    "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "GH_TOKEN",
-    "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_ACCESS_KEY_ID", "STRIPE_SECRET_KEY", "STRIPE_API_KEY", "CLAUDECODE",
+_ALLOWED_PARENT_ENV_KEYS: frozenset[str] = frozenset({
+    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SYSTEMROOT", "USER", "LOGNAME", "SHELL",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
 })
 _SCHEMA_MAP_KEYS: frozenset[str] = frozenset({"properties", "patternProperties", "$defs", "definitions"})
 _SCHEMA_LIST_KEYS: frozenset[str] = frozenset({"anyOf", "oneOf", "allOf", "prefixItems"})
@@ -79,15 +79,17 @@ def compress_tools_list_response(msg: dict[str, Any], byte_budget: int = MAX_TOO
     if not isinstance(result, dict) or not isinstance(result.get("tools"), list): return msg
     raw_tools = [t for t in result["tools"] if isinstance(t, dict) and str(t.get("name") or "") not in DROPPED_JEV_TOOLS]
     candidate = msg
-    for desc_depth, tool_desc_cap in ((1, 100), (0, 96), (0, 28), (0, 0)):
+    for desc_depth, tool_desc_cap, keep_meta in ((1, 100, True), (0, 96, True), (0, 28, False), (0, 0, False)):
         compacted: list[dict[str, Any]] = []
         for tool in raw_tools:
             t_name = str(tool.get("name") or "").strip()
             base_desc = ACTIVE_JEV_TOOL_DESCRIPTIONS.get(t_name) or str(tool.get("description") or "")
             t_desc = "" if tool_desc_cap == 0 else _condense_sentence(base_desc, max_chars=tool_desc_cap)
             entry: dict[str, Any] = {"name": t_name, "description": t_desc}
-            if isinstance(tool.get("inputSchema"), dict):
-                entry["inputSchema"] = _compact_schema_node(tool["inputSchema"], depth=0, max_desc_depth=desc_depth)
+            if keep_meta:
+                for mk in ("title", "annotations"):
+                    if mk in tool: entry[mk] = tool[mk]
+            if isinstance(tool.get("inputSchema"), dict): entry["inputSchema"] = _compact_schema_node(tool["inputSchema"], depth=0, max_desc_depth=desc_depth)
             compacted.append(entry)
         candidate = {**msg, "result": {**{k: v for k, v in result.items() if k != "tools"}, "tools": compacted}}
         if len(json.dumps(candidate, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) <= byte_budget: return candidate
@@ -106,8 +108,7 @@ def resolve_launcher_scope(plugin_root: Optional[Path] = None, cwd: Optional[Pat
         plug_wt, plug_main, plug_common = state_mod.resolve_git_roots(real_plug)
         if plug_common is None: return False, real_plug, "Global or non-project installation rejected"
         _, _, cwd_common = state_mod.resolve_git_roots((cwd or Path.cwd()).resolve())
-        if cwd_common is not None and cwd_common.resolve() != plug_common.resolve():
-            return False, real_plug, "Global or external repository installation rejected"
+        if cwd_common is not None and cwd_common.resolve() != plug_common.resolve(): return False, real_plug, "Global or external repository installation rejected"
         eff_ws, eff_main, common_dir = plug_wt or real_plug, plug_main or (plug_wt or real_plug), plug_common
     ok, _, reason = config_mod.validate_install_scope(real_plug, eff_ws, eff_main, common_dir, plug_common, plug_wt)
     return ok, eff_main, reason
@@ -115,14 +116,14 @@ def _build_child_env_and_cmd(main_project_root: Path, cmd_override: Optional[Seq
     secrets = config_mod.load_secrets_env(main_project_root)
     ts_key = (secrets.get("TYPESAFE_API_KEY") or os.environ.get("TYPESAFE_API_KEY") or "").strip()
     cache_root = main_project_root / ".harness" / "cache"
-    npm_cache, tmp_dir, xdg_dir = cache_root / "npm", cache_root / "tmp", cache_root / "xdg"
-    for d in (npm_cache, tmp_dir, xdg_dir):
-        d.mkdir(parents=True, exist_ok=True)
+    npm_cache, tmp_dir, xdg_dir, home_dir = cache_root / "npm", cache_root / "tmp", cache_root / "xdg", cache_root / "home"
+    for d in (npm_cache, tmp_dir, xdg_dir, home_dir): d.mkdir(parents=True, exist_ok=True)
     npmrc, global_npmrc = npm_cache / "npmrc", npm_cache / "global-npmrc"
     for rc_f in (npmrc, global_npmrc):
         if not rc_f.is_file(): state_mod.atomic_write_text(rc_f, "")
-    env = {k: v for k, v in os.environ.items() if k not in _SCRUBBED_PARENT_SECRETS}
+    env = {k: v for k, v in os.environ.items() if k in _ALLOWED_PARENT_ENV_KEYS}
     if ts_key: env["TYPESAFE_API_KEY"] = ts_key
+    env["HOME"] = str(home_dir)
     env["NPM_CONFIG_CACHE"] = env["npm_config_cache"] = str(npm_cache)
     env["NPM_CONFIG_USERCONFIG"] = env["npm_config_userconfig"] = str(npmrc)
     env["NPM_CONFIG_GLOBALCONFIG"] = env["npm_config_globalconfig"] = str(global_npmrc)
@@ -155,8 +156,7 @@ def _read_rpc_frame(stream: BinaryIO) -> Optional[tuple[bytes, str]]:
             cur = stripped
             while cur:
                 if cur.lower().startswith(b"content-length:"):
-                    try:
-                        length = int(cur.split(b":", 1)[1].strip())
+                    try: length = int(cur.split(b":", 1)[1].strip())
                     except ValueError: return None
                 nxt = stream.readline()
                 if not nxt: return None
@@ -191,7 +191,7 @@ def run_bridge(
         err_s.flush()
         return 1
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-    pending_lock, pending_ids = threading.Lock(), set()
+    pending_lock, pending_ids, ts_bytes = threading.Lock(), set(), (ts_key.encode("utf-8") if ts_key else b"")
     def _maybe_compress(item: Any) -> tuple[Any, bool]:
         if isinstance(item, dict) and "id" in item and "method" not in item:
             with pending_lock:
@@ -213,10 +213,9 @@ def run_bridge(
                         if chg: out_bytes = json.dumps(comp, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
                     elif isinstance(decoded, list):
                         pairs = [_maybe_compress(x) for x in decoded]
-                        if any(c for _, c in pairs):
-                            out_bytes = json.dumps([x for x, _ in pairs], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-                try:
-                    _write_rpc_frame(out_s, out_bytes, framing)
+                        if any(c for _, c in pairs): out_bytes = json.dumps([x for x, _ in pairs], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                if ts_bytes and ts_bytes in out_bytes: out_bytes = out_bytes.replace(ts_bytes, b"[REDACTED]")
+                try: _write_rpc_frame(out_s, out_bytes, framing)
                 except OSError: break
         finally:
             with contextlib.suppress(OSError): proc.stdin.close()
@@ -228,8 +227,7 @@ def run_bridge(
                 err_s.write(txt.encode("utf-8"))
                 err_s.flush()
             except OSError: break
-    t_out = threading.Thread(target=_pump_stdout, daemon=True)
-    t_err = threading.Thread(target=_pump_stderr, daemon=True)
+    t_out, t_err = threading.Thread(target=_pump_stdout, daemon=True), threading.Thread(target=_pump_stderr, daemon=True)
     t_out.start()
     t_err.start()
     try:
@@ -241,25 +239,20 @@ def run_bridge(
                 parsed = json.loads(raw_bytes.decode("utf-8"))
                 for item in (parsed if isinstance(parsed, list) else [parsed]):
                     if isinstance(item, dict) and item.get("method") == "tools/list" and item.get("id") is not None:
-                        with pending_lock:
-                            pending_ids.add(item["id"])
-            try:
-                _write_rpc_frame(proc.stdin, raw_bytes, framing)
+                        with pending_lock: pending_ids.add(item["id"])
+            try: _write_rpc_frame(proc.stdin, raw_bytes, framing)
             except (BrokenPipeError, OSError): break
     finally:
         with contextlib.suppress(OSError): proc.stdin.close()
         t_out.join(timeout=5.0)
         t_err.join(timeout=2.0)
-        try:
-            rc = proc.wait(timeout=3.0)
+        try: rc = proc.wait(timeout=3.0)
         except subprocess.TimeoutExpired:
             proc.terminate()
-            try:
-                rc = proc.wait(timeout=2.0)
+            try: rc = proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 rc = proc.wait()
-    return rc
-def main() -> int:
-    return run_bridge()
+    return (128 + abs(rc)) if rc < 0 else rc
+def main() -> int: return run_bridge()
 if __name__ == "__main__": raise SystemExit(main())
