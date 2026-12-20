@@ -453,5 +453,198 @@ class ReviewEngineAndContextPackTests(unittest.TestCase):
                 self.assertTrue(with_ovr.ok, msg=with_ovr.summary)
 
 
+class OpsShieldsAndPrePrRunTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._created_dirs: list[Path] = []
+        self._env_patch = mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        for d in self._created_dirs:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def _new_ctx(self, prefix: str = "ops", cfg: dict | None = None):
+        from harness_lib import state as state_mod
+
+        ws = _make_hermetic_git_repo(prefix)
+        self._created_dirs.append(ws)
+        mount = ws / ".agents" / "plugins" / "alps-agy-harness"
+        mount.mkdir(parents=True, exist_ok=True)
+        (ws / ".harness" / "state").mkdir(parents=True, exist_ok=True)
+        if cfg is not None:
+            (ws / ".harness" / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        return ws, mount, state_mod.build_context(plugin_root=mount, cwd=ws)
+
+    def test_quiet_80_line_error_slice_and_fitness_rule_hit(self) -> None:
+        from harness_lib import format_gate_result, ops as ops_mod, state as state_mod
+
+        ws, _, ctx = self._new_ctx("quiet")
+        ok_res = ops_mod.cmd_quiet(type("Q", (), {"label": "unit", "cmd": ["--", sys.executable, "-c", "print('WARNING: minor note\\nall good')"], "json": False})(), ctx)
+        self.assertTrue(ok_res.ok)
+        self.assertIn("warnings=1", ok_res.summary)
+        self.assertIn("all good", (ctx.logs_dir / "last.log").read_text(encoding="utf-8"))
+
+        noisy_script = (
+            "for i in range(140):\n"
+            "    if i == 25: print('ERROR: [AGR-012] REMEDIATION: Domain layer must not import Infrastructure')\n"
+            "    elif i == 90: print('AssertionError: expected pure domain entity')\n"
+            "    else: print(f'info line {i}')\n"
+            "raise SystemExit(3)\n"
+        )
+        fail_res = ops_mod.cmd_quiet(type("Q", (), {"label": "arch-fitness", "cmd": [sys.executable, "-c", noisy_script], "json": False})(), ctx)
+        self.assertFalse(fail_res.ok)
+        self.assertEqual(fail_res.exit_code, 3)
+        rendered = format_gate_result(fail_res, as_json=False).strip().splitlines()
+        self.assertLessEqual(len(rendered), 82)
+        self.assertGreaterEqual(len(rendered), 70)
+        joined = "\n".join(rendered)
+        self.assertIn("AGR-012", joined)
+        self.assertIn("AssertionError", joined)
+        hits = [m for m in state_mod.read_metrics(ws) if m.get("kind") == "rule_hit" and m.get("source") == "fitness_test"]
+        self.assertEqual([h["ruleId"] for h in hits], ["AGR-012"])
+
+    def test_mobile_logs_zero_external_reads_ios_android_and_retro_lessons(self) -> None:
+        from harness_lib import ops as ops_mod, state as state_mod
+
+        ws, mount, ctx = self._new_ctx("mobile")
+        bin_dir = ws / ".harness" / "cache" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        fake_xcrun = bin_dir / "xcrun"
+        fake_xcrun.write_text(
+            f"#!{sys.executable}\nimport sys\n"
+            "print('runningboardd chatter ignored')\n"
+            "print('SpringBoard com.acme.billing token refresh failed')\n"
+            "print('AppCore fatal error in BillingCoordinator')\n",
+            encoding="utf-8",
+        )
+        fake_xcrun.chmod(0o755)
+        fake_adb = bin_dir / "adb"
+        fake_adb.write_text(
+            f"#!{sys.executable}\nimport sys\n"
+            "if 'pidof' in sys.argv: print('4242')\n"
+            "elif 'crash' in sys.argv: print('F/AndroidRuntime: FATAL EXCEPTION: main')\n"
+            "else:\n"
+            "    print('I/WindowManager: noisy system event')\n"
+            "    print('E/com.acme.billing: BillingGateway timeout')\n",
+            encoding="utf-8",
+        )
+        fake_adb.chmod(0o755)
+
+        with mock.patch.dict(os.environ, {"HARNESS_XCRUN_BIN": str(fake_xcrun), "HARNESS_ADB_BIN": str(fake_adb)}):
+            ios_res = ops_mod.cmd_mobile_logs(type("M", (), {"platform": "ios", "bundle_id": "com.acme.billing", "package": "", "last": "2m", "screenshot": "", "json": False})(), ctx)
+            self.assertTrue(ios_res.ok, msg=ios_res.summary)
+            self.assertNotIn("runningboardd chatter", "\n".join(ios_res.data["lines"]))
+            self.assertIn("SpringBoard com.acme.billing", "\n".join(ios_res.data["lines"]))
+            self.assertTrue((ctx.logs_dir / "mobile-ios-last.log").is_file())
+
+            and_res = ops_mod.cmd_mobile_logs(type("M", (), {"platform": "android", "bundle_id": "", "package": "com.acme.billing", "last": "2m", "screenshot": "", "json": False})(), ctx)
+            self.assertTrue(and_res.ok, msg=and_res.summary)
+            self.assertNotIn("WindowManager", "\n".join(and_res.data["lines"]))
+            self.assertIn("FATAL EXCEPTION", "\n".join(and_res.data["lines"]))
+
+            bad_shot = ops_mod.cmd_mobile_logs(type("M", (), {"platform": "ios", "bundle_id": "", "package": "", "last": "1m", "screenshot": "/tmp/outside.png", "json": False})(), ctx)
+            self.assertFalse(bad_shot.ok)
+
+        # Retro & lessons-suggest read-only telemetry reporting
+        state_mod.append_metric(ws, "escapeCount", {"branch": "feat-a", "postPrCritical": 0, "postPrImportant": 1, "escapedDimensions": ["d4"], "postPrFixCommits": 1})
+        state_mod.append_metric(ws, "mutation_efficiency", {"mode": "incremental", "totalUnits": 4, "executedUnits": 1, "score": 62.5, "survived": [{"file": "src/a.py", "mutator": "boundary", "line": 10}]})
+        state_mod.append_metric(ws, "mutation_efficiency", {"mode": "incremental", "totalUnits": 4, "executedUnits": 1, "score": 65.0, "survived": [{"file": "src/a.py", "mutator": "boundary", "line": 12}]})
+        bad_retro = ops_mod.cmd_retro(type("R", (), {"last": 10, "out": "/tmp/escape.md", "json": False})(), ctx)
+        self.assertFalse(bad_retro.ok)
+        ok_retro = ops_mod.cmd_retro(type("R", (), {"last": 10, "out": ".harness/state/retro-report.md", "json": False})(), ctx)
+        self.assertTrue(ok_retro.ok, msg=ok_retro.summary)
+        self.assertTrue((ws / ".harness" / "state" / "retro-report.md").is_file())
+        ls_res = ops_mod.cmd_lessons_suggest(type("L", (), {"json": False})(), ctx)
+        self.assertTrue(ls_res.ok)
+        self.assertTrue(any("boundary" in s or "d4" in s for s in ls_res.data["suggestions"]))
+
+        # Provable zero outside-project read/write under sys.addaudithook across review + ops commands
+        shutil.copytree(SCRIPTS_DIR, mount / "scripts", dirs_exist_ok=True)
+        shome, stmp = ws / ".harness" / "cache" / "home", ws / ".harness" / "cache" / "tmp"
+        shome.mkdir(parents=True, exist_ok=True)
+        stmp.mkdir(parents=True, exist_ok=True)
+        runner = (
+            "import os, sys\n"
+            f"ALLOWED = ({str(ws.resolve())!r}, os.path.realpath(sys.base_prefix), os.path.realpath(sys.exec_prefix), '/dev/null')\n"
+            "VIOLATIONS, EVENTS = [], {'open', 'os.listdir', 'os.scandir', 'os.mkdir', 'os.unlink', 'os.rename'}\n"
+            "def _h(ev, a):\n"
+            "    if ev in EVENTS and a and not isinstance(a[0], int):\n"
+            "        s = os.fsdecode(a[0]); r = os.path.realpath(s if os.path.isabs(s) else os.path.join(os.getcwd(), s))\n"
+            "        if not any(r == x or r.startswith(x.rstrip('/') + '/') for x in ALLOWED): VIOLATIONS.append((ev, r))\n"
+            "sys.addaudithook(_h)\n"
+            f"sys.path.insert(0, {str((mount / 'scripts').resolve())!r})\n"
+            "import harness\n"
+            "assert harness.main(['review', '--kind', 'pre-pr', '--prepare']) == 0 and not VIOLATIONS, VIOLATIONS\n"
+            "assert harness.main(['mobile-logs', '--platform', 'ios', '--bundle-id', 'com.acme.billing']) == 0 and not VIOLATIONS, VIOLATIONS\n"
+            "assert harness.main(['retro', '--last', '5']) == 0 and not VIOLATIONS, VIOLATIONS\n"
+            "assert harness.main(['lessons-suggest']) == 0 and not VIOLATIONS, VIOLATIONS\n"
+        )
+        ap = subprocess.run([sys.executable, "-c", runner], cwd=ws, env=dict(_git_env(), HOME=str(shome), TMPDIR=str(stmp), HARNESS_XCRUN_BIN=str(fake_xcrun)), capture_output=True, text=True, timeout=10)
+        self.assertEqual(ap.returncode, 0, msg=f"{ap.stdout}\n{ap.stderr}")
+
+    def test_pre_pr_run_quick_fix_exemption_and_agy_opus_resume_pipeline(self) -> None:
+        import types
+        from harness_lib import EXIT_AGENT_STEP_REQUIRED, GateResult, ops as ops_mod, review as rev_mod, stamps as stamps_mod, state as state_mod
+
+        # 1. quick_fix branch modifies existing tracked file within <= 80 LOC -> exempt from review & mutation
+        ws_qf, mount_qf, _ = self._new_ctx("prepr-qf")
+        env = _git_env()
+        (ws_qf / "svc.py").write_text("def calc() -> int:\n    return 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "svc.py"], cwd=ws_qf, env=env, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: init svc"], cwd=ws_qf, env=env, check=True, capture_output=True)
+        subprocess.run(["git", "switch", "-c", "fix-typo"], cwd=ws_qf, env=env, check=True, capture_output=True)
+        (ws_qf / "svc.py").write_text("def calc() -> int:\n    return 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "svc.py"], cwd=ws_qf, env=env, check=True)
+        subprocess.run(["git", "commit", "-m", "fix: value"], cwd=ws_qf, env=env, check=True, capture_output=True)
+
+        ctx_qf = state_mod.build_context(plugin_root=mount_qf, cwd=ws_qf)
+        stamps_mod.cmd_quick_fix(type("QF", (), {"confidence": 0.95})(), ctx_qf)
+        qf_run = ops_mod.cmd_pre_pr_run(type("P", (), {"plan": None, "target": [], "resume": False, "json": False})(), ctx_qf)
+        self.assertTrue(qf_run.ok, msg=qf_run.summary)
+        self.assertTrue(qf_run.data.get("exempt"))
+
+        # 2. Reviewed branch pauses at exit 44 for agy_opus, then --resume reads workflow-executed.json -> mutation -> verify-pr-stamps
+        ws, mount, _ = self._new_ctx("prepr-full", cfg={"review": {"providers": ["agy_opus", "openrouter"]}})
+        subprocess.run(["git", "switch", "-c", "feat-orders"], cwd=ws, env=env, check=True, capture_output=True)
+        (ws / "orders.py").write_text("def create_order() -> str:\n    return 'ok'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "orders.py"], cwd=ws, env=env, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: orders"], cwd=ws, env=env, check=True, capture_output=True)
+        (ws / ".harness" / "state" / "runtime-capabilities.json").write_text(
+            json.dumps({"schemaVersion": 1, "verifiedAt": "2026-12-20T00:00:00Z", "agyOpusSupported": True, "toolNames": {}}),
+            encoding="utf-8",
+        )
+
+        ctx = state_mod.build_context(plugin_root=mount, cwd=ws)
+        stamps_mod.cmd_track(type("T", (), {"track_class": "small_change", "confidence": 0.9})(), ctx)
+        p1 = ops_mod.cmd_pre_pr_run(type("P", (), {"plan": None, "target": [], "resume": False, "json": False})(), ctx)
+        self.assertEqual(p1.exit_code, EXIT_AGENT_STEP_REQUIRED)
+
+        # Fresh pre-pr-run without --resume while step pending MUST fail
+        p_blocked = ops_mod.cmd_pre_pr_run(type("P", (), {"plan": None, "target": [], "resume": False, "json": False})(), ctx)
+        self.assertFalse(p_blocked.ok)
+
+        step = state_mod.read_json_file(ctx.branch_state_dir / "agent-step.json")
+        v_pass = {"verdict": "PASS", "criticalCount": 0, "importantCount": 0, "summary": "All clean.", "findings": []}
+        state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-executed.json", {
+            "kind": "pre-pr", "nonce": step["nonce"], "stepIdx": 5, "scriptSha256": step["scriptSha256"],
+            "verdict": v_pass, "resultSha256": rev_mod.canonical_verdict_sha256(v_pass), "verifiedAt": state_mod.utc_now_iso(),
+        })
+
+        fake_mut = types.ModuleType("harness_lib.mutation")
+
+        def _cmd_mut(m_args, m_ctx):
+            payload = {"schemaVersion": 2, "verdict": "PASS", "codeTreeSha": state_mod.compute_code_tree_sha(m_ctx.workspace), "score": 92.0, "threshold": 70, "timestamp": state_mod.utc_now_iso()}
+            state_mod.atomic_write_json(m_ctx.branch_state_dir, "mutation.json", payload)
+            return GateResult(ok=True, gate="mutation", summary="score=92.0%", data=payload)
+
+        fake_mut.cmd_mutation = _cmd_mut
+        with mock.patch.dict(sys.modules, {"harness_lib.mutation": fake_mut}):
+            p2 = ops_mod.cmd_pre_pr_run(type("P", (), {"plan": None, "target": [], "resume": True, "json": False})(), ctx)
+        self.assertTrue(p2.ok, msg=p2.summary)
+        self.assertTrue((ctx.branch_state_dir / "pr-review-pass.json").is_file())
+        self.assertTrue((ctx.branch_state_dir / "mutation.json").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
