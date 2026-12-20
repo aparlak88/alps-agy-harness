@@ -660,12 +660,14 @@ def _invoke_claude_cli(ctx: HarnessContext, kind: str, mode: str, round_num: int
     is_reg = mode == "regression" or kind == "spec-plan"
     effort = str(rev_cfg["claudeCliEffortRegression"] if is_reg else rev_cfg["claudeCliEffort"])
     max_turns = int(rev_cfg["claudeCliMaxTurnsRegression"] if is_reg else rev_cfg["claudeCliMaxTurnsFull"])
+    inline_ok = pack_path.is_file() and pack_path.stat().st_size <= 120_000
+    extra_dirs = ["--add-dir", str(ctx.main_project_root)] if ctx.main_project_root.resolve() != ctx.workspace.resolve() else []
     cmd = [
         claude_bin, "-p", "--model", model, "--effort", effort, "--max-turns", str(max_turns),
-        "--output-format", "json", "--safe-mode", "--no-session-persistence", "--add-dir", str(ctx.branch_state_dir), "--tools", "Read,Grep,Glob",
+        "--output-format", "json", "--safe-mode", "--no-session-persistence", "--add-dir", str(ctx.branch_state_dir), *extra_dirs, "--tools", "Read,Grep,Glob",
         "--disallowed-tools", "Read(**/.harness/secrets.env),Read(.harness/secrets.env),Read(**/.env),Read(**/.env.*),Read(**/*.pem),Read(**/*.key),Grep(**/.harness/**)",
         "--permission-mode", "plan", "--permission-prompts", "none", "--",
-        _build_reviewer_prompt(kind, mode, round_num, max_rounds, pack_path, inline_pack=False)]
+        _build_reviewer_prompt(kind, mode, round_num, max_rounds, pack_path, inline_pack=inline_ok)]
     clean_env = {k: v for k, v in os.environ.items() if k not in REVIEW_SCRUB_ENV_KEYS}
     if not clean_env.get("ANTHROPIC_API_KEY") and secrets.get("ANTHROPIC_API_KEY"): clean_env["ANTHROPIC_API_KEY"] = secrets["ANTHROPIC_API_KEY"]
     t0 = time.monotonic()
