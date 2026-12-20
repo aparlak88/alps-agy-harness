@@ -104,6 +104,25 @@ def is_source_file(rel_path: str) -> bool:
     if base_orig.lower().startswith("test_") or any(m in base_orig.lower() for m in TEST_NAME_MARKERS):
         return False
     return not base_orig.rsplit(".", 1)[0].endswith(("Test", "Tests", "Spec"))
+INLINE_SCRIPT_RE = re.compile(r"<script\b([^>]*)>([\s\S]*?)</script\s*>", re.IGNORECASE)
+SCRIPT_SRC_ATTR_RE = re.compile(r"(?:^|\s)src\s*=", re.IGNORECASE)
+def _has_inline_script(file_path: Path) -> bool:
+    """Return True when an .html/.htm file contains an inline <script> block with at least 5 non-empty lines."""
+    try:
+        text = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for m in INLINE_SCRIPT_RE.finditer(text):
+        if SCRIPT_SRC_ATTR_RE.search(m.group(1)):
+            continue
+        if sum(1 for ln in m.group(2).splitlines() if ln.strip()) >= 5:
+            return True
+    return False
+def _is_eligible_html_file(workspace: Path, norm: str) -> bool:
+    low = "/" + norm.lower()
+    if not low.endswith((".html", ".htm")) or "/node_modules/" in low or any(d in low for d in TEST_DIRS):
+        return False
+    return _has_inline_script(workspace / norm)
 def changed_source_files(workspace: Path, base_ref: str) -> tuple[Optional[list[str]], str]:
     """List existing changed production source files in base_ref...HEAD."""
     if not base_ref:
@@ -111,7 +130,11 @@ def changed_source_files(workspace: Path, base_ref: str) -> tuple[Optional[list[
     res = state_mod.run_git(workspace, ["-c", "core.quotePath=false", "diff", "--name-only", f"{base_ref}...HEAD"])
     if res.returncode != 0:
         return None, (res.stderr or "git diff failed").strip()
-    return [normalize_rel_path(f) for f in res.stdout.splitlines() if normalize_rel_path(f) and is_source_file(f) and (workspace / normalize_rel_path(f)).is_file()], ""
+    return [
+        norm for raw in res.stdout.splitlines()
+        if (norm := normalize_rel_path(raw)) and (workspace / norm).is_file()
+        and (is_source_file(norm) or _is_eligible_html_file(workspace, norm))
+    ], ""
 def filter_profile_files(workspace: Path, files: Sequence[str], prof: dict[str, Any]) -> list[str]:
     """Filter workspace-relative files to those under prof['_root'] matching prof['extensions']."""
     root_path, ws_path = Path(str(prof["_root"])).resolve(), workspace.resolve()

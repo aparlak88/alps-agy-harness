@@ -216,7 +216,7 @@ class ReviewEngineAndContextPackTests(unittest.TestCase):
         subprocess.run(["git", "mv", "src/Auth/LegacyGuard.cs", "src/Auth/ModernGuard.cs"], cwd=ws, env=env, check=True)
         (ws / "src" / "Auth" / "ModernGuard.cs").write_text("public class ModernGuard {\n}\n", encoding="utf-8")
         (ws / "src" / "Auth" / "CredentialsService.cs").write_text("public class CredentialsService {\n    // PackageType alias check\n}\n", encoding="utf-8")
-        (ws / "src" / "BulkConstants.py").write_text("\n".join(f"CONST_{i} = {i}" for i in range(380)) + "\n", encoding="utf-8")
+        (ws / "src" / "BulkConstants.py").write_text("\n".join(f"CONST_{i} = {i}" for i in range(1050)) + "\n", encoding="utf-8")
         (ws / ".env.production").write_text("DB_PASSWORD=hunter2_prod_secret\n", encoding="utf-8")
         (ws / "package-lock.json").write_text(json.dumps({"packages": {
             "": {"version": "1.0.0"}, "node_modules/lodash": {"version": "4.17.21", "integrity": "sha512-new"},
@@ -469,6 +469,41 @@ class ReviewEngineAndContextPackTests(unittest.TestCase):
             if kind == "pre-pr":
                 self.assertFalse(rev_mod.cmd_pr_review(type("PR", (), {"verdict": "PASS", "critical": 0, "important": 0, "provider": "claude_cli", "model": "claude-opus-5-5", "max_rounds": None, "circuit_breaker_override": False, "reason": ""})(), ctx_r).ok)
                 self.assertTrue(rev_mod.cmd_pr_review(type("PR", (), {"verdict": "PASS", "critical": 0, "important": 0, "provider": "claude_cli", "model": "claude-opus-5-5", "max_rounds": None, "circuit_breaker_override": True, "reason": "Approved false positive"})(), ctx_r).ok)
+    def test_review_false_positive_filters_and_prod_hunk_elision_cap(self) -> None:
+        from harness_lib import review as rev_mod
+        alias_rules = [("SubscriptionTier", ["PackageType"])]
+        alias_hits = rev_mod._scan_forbidden_alias_hits([
+            ("tests/test_billing.py", 12, "x = 'PackageType'"),
+            ("src/BillingTests.cs", 8, "var a = PackageType;"),
+            ("src/billing.py", 4, "kind = PackageType"),
+        ], alias_rules)
+        self.assertEqual(len(alias_hits), 1)
+        self.assertIn("src/billing.py:4", alias_hits[0])
+        rt_hits = rev_mod._scan_runtime_semantics_signals([
+            ("web/styles.css", 3, ".feedback-msg.ok { color: green; }"),
+            ("web/theme.scss", 5, ".badge.ok { display: block; }"),
+            ("web/index.html", 10, ".feedback-msg.ok { color: green; }"),
+            ("web/app.js", 22, "if (!resp.ok) throw new Error('boom');"),
+            ("web/app.js", 25, "const okFlag = res.ok;"),
+        ])
+        self.assertEqual(len(rt_hits), 2)
+        self.assertTrue(all("[HTTP-2xx]" in h and "web/app.js" in h for h in rt_hits))
+        diff_850 = "\n".join([
+            "diff --git a/src/gen850.py b/src/gen850.py", "--- a/src/gen850.py", "+++ b/src/gen850.py",
+            "@@ -0,0 +1,850 @@", *[f"+LINE_{i} = {i}" for i in range(850)],
+        ])
+        out_850, _, _ = rev_mod._scan_added_lines_and_preserve_deletions(diff_850)
+        self.assertNotIn("lines elided", out_850)
+        self.assertIn("+LINE_450 = 450", out_850)
+        diff_1050 = "\n".join([
+            "diff --git a/src/gen1050.py b/src/gen1050.py", "--- a/src/gen1050.py", "+++ b/src/gen1050.py",
+            "@@ -0,0 +1,1050 @@", *[f"+LINE_{i} = {i}" for i in range(1050)],
+        ])
+        out_1050, _, _ = rev_mod._scan_added_lines_and_preserve_deletions(diff_1050)
+        self.assertIn("(+401 lines elided; Read src/gen1050.py if needed)", out_1050)
+        self.assertIn("+LINE_498 = 498", out_1050)
+        self.assertNotIn("+LINE_600 = 600", out_1050)
+        self.assertIn("+LINE_1049 = 1049", out_1050)
 
 class OpsShieldsAndPrePrRunTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -506,6 +541,22 @@ class OpsShieldsAndPrePrRunTests(unittest.TestCase):
         rendered = format_gate_result(fail_res, as_json=False).strip().splitlines()
         self.assertTrue(70 <= len(rendered) <= 82 and "AGR_012" in "\n".join(rendered))
         self.assertEqual([m["ruleId"] for m in state_mod.read_metrics(ws) if m.get("kind") == "rule_hit" and m.get("source") == "fitness_test"], ["AGR-012"])
+    def test_quiet_truncates_long_lines_and_total_bytes_while_keeping_full_log(self) -> None:
+        from harness_lib import format_gate_result, ops as ops_mod
+        ws, _, ctx = self._new_ctx("quiet-cap")
+        huge = "A" * 35_000
+        one = ops_mod._extract_smart_error_slice([huge], max_line_chars=500, max_total_bytes=12_000)
+        self.assertEqual(one, [f"{'A' * 500}... [truncated 34500 chars]"])
+        many = [f"ERR line {i:02d} " + ("B" * 420) for i in range(50)]
+        capped = ops_mod._extract_smart_error_slice(many, max_line_chars=500, max_total_bytes=12_000)
+        self.assertEqual(capped[-1], "... [output truncated; inspect .harness/logs/last.log]")
+        self.assertLessEqual(len("\n".join(capped).encode("utf-8")), 12_000)
+        q_res = ops_mod.cmd_quiet(type("Q", (), {"label": "huge-line", "cmd": [sys.executable, "-c", "print('E' * 35000); raise SystemExit(1)"], "json": False})(), ctx)
+        self.assertFalse(q_res.ok)
+        rendered = format_gate_result(q_res, as_json=False)
+        self.assertIn("... [truncated 34500 chars]", rendered)
+        self.assertLess(len(rendered.encode("utf-8")), 1_000)
+        self.assertIn("E" * 35_000, (ws / ".harness" / "logs" / "last.log").read_text(encoding="utf-8"))
     def test_mobile_logs_screenshot_confinement_zero_external_reads_and_retro(self) -> None:
         from harness_lib import ops as ops_mod, state as state_mod
         ws, mount, ctx = self._new_ctx("mobile")

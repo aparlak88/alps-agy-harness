@@ -326,7 +326,9 @@ def _scan_added_lines_and_preserve_deletions(diff_text: str) -> tuple[str, list[
     def _flush() -> None:
         nonlocal hunk_buf, hunk_has_del
         if not hunk_buf: return
-        if (cur_file and not _is_non_prod_file(cur_file) and hunk_has_del) or len(hunk_buf) <= 350: out_lines.extend(hunk_buf)
+        is_prod = bool(cur_file and not _is_non_prod_file(cur_file))
+        if (is_prod and hunk_has_del) or len(hunk_buf) <= (1000 if is_prod else 350): out_lines.extend(hunk_buf)
+        elif is_prod: out_lines.extend([*hunk_buf[:500], f"... (+{len(hunk_buf) - 650} lines elided; Read {cur_file} if needed)", *hunk_buf[-150:]])
         else: out_lines.extend([*hunk_buf[:200], f"... (+{len(hunk_buf) - 280} lines elided; Read {cur_file} if needed)", *hunk_buf[-80:]])
         hunk_buf, hunk_has_del = [], False
     for line in (diff_text or "").splitlines():
@@ -364,7 +366,7 @@ def _scan_forbidden_alias_hits(added_lines: Sequence[tuple[str, int, str]], alia
     compiled = [(c, a, re.compile(rf"(?<![A-Za-z0-9]){re.escape(a)}(?![a-z0-9])")) for c, als in alias_rules for a in als]
     hits: list[str] = []
     for rel_f, ln_no, code in added_lines:
-        if rel_f.startswith("docs/canon/"): continue
+        if rel_f.startswith("docs/canon/") or stamps_mod.is_test_file(rel_f): continue
         for canon, alias, pat in compiled:
             if pat.search(code):
                 hits.append(f"- `{rel_f}:{ln_no}`: forbidden alias `{alias}` -> use canonical `{canon}` (`{code.strip()[:100]}`)")
@@ -373,10 +375,10 @@ def _scan_forbidden_alias_hits(added_lines: Sequence[tuple[str, int, str]], alia
 def _scan_runtime_semantics_signals(added_lines: Sequence[tuple[str, int, str]]) -> list[str]:
     signals: list[str] = []
     err_re = re.compile(r"\b(?:status(?:_code|Code)?\s*[=:]\s*(?:4\d\d|5\d\d)|JSONResponse\([^)]*(?:4\d\d|5\d\d)|res\.status\(\s*(?:4\d\d|5\d\d))")
-    ok_re = re.compile(r"\b(?:status_code\s*==\s*200|IsSuccessStatusCode|\.ok\b)")
+    ok_re = re.compile(r"(?<![.\w-])(?:[A-Za-z_][A-Za-z0-9_]*\.ok\b|status_code\s*==\s*200|IsSuccessStatusCode)")
     pool_re = re.compile(r"\b(?:SqlConnection|NpgsqlConnection|HttpClient\s*\(|sqlite3\.connect|psycopg2\.connect)\b")
     for rel_f, ln_no, code in added_lines:
-        if _is_non_prod_file(rel_f): continue
+        if _is_non_prod_file(rel_f) or rel_f.lower().endswith((".css", ".scss", ".sass", ".less")): continue
         s = code.strip()
         if err_re.search(s) and "ProblemDetails" not in s and "problem+json" not in s:
             signals.append(f"- [RFC-7807] `{rel_f}:{ln_no}`: HTTP 4xx/5xx surface — verify RFC 7807 ProblemDetails envelope (`{s[:90]}`)")

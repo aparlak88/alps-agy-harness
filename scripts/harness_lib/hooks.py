@@ -156,7 +156,7 @@ def _handle_pre_tool(payload: dict[str, Any], ctx: HarnessContext, conv_id: str)
                 if d.get("lastToolDenied"): d["denyRetryTurns"] = int(d.get("denyRetryTurns", 0)) + 1
                 d["denyCount"], d["lastToolDenied"] = int(d.get("denyCount", 0)) + 1, True
             else: d["lastToolDenied"] = False
-            if detected_plat and detected_plat not in (d.get("pendingPlatforms") or []): d["pendingPlatforms"] = [*(d.get("pendingPlatforms") or []), detected_plat]
+            if decision != "deny" and detected_plat and detected_plat not in (d.get("pendingPlatforms") or []): d["pendingPlatforms"] = [*(d.get("pendingPlatforms") or []), detected_plat]
         updated = state_mod.update_conv_state(ctx.main_project_root, cid, _upd); _emit_ledger(ctx, updated, {"event": "pre-tool", "tool": tool_name or "unknown", "decision": decision}); return tool_name, out
     def _deny_t(reason: str, run_cmd: str, rule_id: str, emit_r: bool = True) -> tuple[str, dict[str, Any]]:
         msg = reason.strip()
@@ -172,7 +172,7 @@ def _handle_pre_tool(payload: dict[str, Any], ctx: HarnessContext, conv_id: str)
     if tool_name in ("read_file", "write_file", "edit_file"):
         raw_p = str(tool_args.get("Path") or "").strip()
         if not raw_p: return _deny_t(f"{tool_name} missing Path.", f"{cli} doctor", "HOOK-FILE-PATH")
-        logical_p, real_p = _resolve_file_target(raw_p, ctx.workspace); rels_low = [normalize_rel_path(r).lower() for p in (logical_p, real_p) for root in (ctx.main_project_root, ctx.workspace) for r in (_rel_under(p, root),) if r]; git_rels = [normalize_rel_path(r).lower() for p in (logical_p, real_p) for r in (_rel_under(p, ctx.git_common_dir),) if r]; ws_rel = _rel_under(real_p, ctx.workspace) or _rel_under(logical_p, ctx.workspace) or normalize_rel_path(raw_p); main_rel = _rel_under(real_p, ctx.main_project_root) or _rel_under(logical_p, ctx.main_project_root) or ""; detected_plat = detect_platform_for_path(ws_rel)
+        logical_p, real_p = _resolve_file_target(raw_p, ctx.workspace); rels_low = [normalize_rel_path(r).lower() for p in (logical_p, real_p) for root in (ctx.main_project_root, ctx.workspace) for r in (_rel_under(p, root),) if r]; git_rels = [normalize_rel_path(r).lower() for p in (logical_p, real_p) for r in (_rel_under(p, ctx.git_common_dir),) if r]; ws_rel = _rel_under(real_p, ctx.workspace) or _rel_under(logical_p, ctx.workspace) or normalize_rel_path(raw_p); main_rel = _rel_under(real_p, ctx.main_project_root) or _rel_under(logical_p, ctx.main_project_root) or ""; detected_plat = detect_platform_for_path(ws_rel, project_root=ctx.workspace) or (detect_platform_for_path(ws_rel, project_root=ctx.main_project_root) if ctx.workspace != ctx.main_project_root else None)
         if any(r == ".harness/secrets.env" or r.endswith("/.harness/secrets.env") for r in rels_low) or logical_p.name.lower() == "secrets.env" and ".harness" in [x.lower() for x in logical_p.parts]: return _deny_t("Agent access to .harness/secrets.env is strictly forbidden.", f"{cli} doctor", "HOOK-SECRETS-ENV")
         if tool_name == "read_file": return _finalize("allow", {})
         if conv.get("subagentTier") == "auditor" or str(conv.get("activeSubagentRole") or "").endswith(("auditor", "reviewer")): return _deny_t(f"Read-only auditor cannot invoke '{tool_name}'.", "git status", "HOOK-AUDITOR-READONLY")

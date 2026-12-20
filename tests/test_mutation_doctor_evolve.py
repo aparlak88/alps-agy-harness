@@ -348,6 +348,29 @@ class MutationEngineTests(_Faz3TestCase):
         (ws / "src" / "index.ts").write_text("export const dirty = true;\n", encoding="utf-8")
         self.assertIn("dirty-working-tree", cmd_mutation(_mut_args(auto_stamp=True, threshold=70, full=True), self._ctx(ws)).summary)
 
+    def test_changed_source_files_detects_single_file_html_with_inline_script(self) -> None:
+        from harness_lib.mutation import discover
+
+        ws, env = self._repo("html-mut"), _git_env()
+        subprocess.run(["git", "switch", "-c", "feat-html"], cwd=ws, env=env, check=True, capture_output=True)
+        (ws / "app.html").write_text(
+            "<html><body><script>\nconst a = 1;\nconst b = 2;\n\nconst c = a + b;\nconst d = c * 2;\nconsole.log(d);\n</script></body></html>\n",
+            encoding="utf-8",
+        )
+        (ws / "pure.html").write_text("<html><body><h1>Static</h1></body></html>\n", encoding="utf-8")
+        (ws / "short.html").write_text("<html><body><script>\nconst a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n</script></body></html>\n", encoding="utf-8")
+        (ws / "ext.htm").write_text("<html><body><script src='app.js'>\n1\n2\n3\n4\n5\n6\n</script></body></html>\n", encoding="utf-8")
+        (ws / "tests").mkdir(exist_ok=True)
+        (ws / "tests" / "fixture.html").write_text("<script>\n1\n2\n3\n4\n5\n</script>\n", encoding="utf-8")
+        (ws / "node_modules" / "pkg").mkdir(parents=True, exist_ok=True)
+        (ws / "node_modules" / "pkg" / "index.html").write_text("<script>\n1\n2\n3\n4\n5\n</script>\n", encoding="utf-8")
+        (ws / "util.js").write_text("export const x = 1;\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: html samples"], cwd=ws, env=env, check=True, capture_output=True)
+        files, err = discover.changed_source_files(ws, "main")
+        self.assertEqual(err, "")
+        self.assertEqual(sorted(files or []), ["app.html", "util.js"])
+
 
 class DoctorTests(_Faz3TestCase):
     def _doc_args(self, fix: bool = False, dry_run: bool = False, yes: bool = False, only: str | None = None):

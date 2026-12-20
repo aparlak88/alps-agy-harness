@@ -44,17 +44,35 @@ def _prune_old_logs(logs_dir: Path, keep: int = 25) -> None:
     candidates = sorted((p for p in logs_dir.glob("*.log") if p.name not in PINNED_LOG_NAMES and not p.is_symlink()), key=lambda p: p.name)
     for old_p in candidates[:-keep] if len(candidates) > keep else ():
         with contextlib.suppress(OSError): old_p.unlink()
-def _extract_smart_error_slice(lines: Sequence[str], cap: int = 80) -> list[str]:
-    if len(lines) <= cap: return list(lines)
-    err_idx = [i for i, ln in enumerate(lines) if ERR_SLICE_RE.search(ln)]
-    picked = [*err_idx[:16], *err_idx[-10:]] if len(err_idx) > 26 else err_idx
-    selected: set[int] = set()
-    for idx in picked:
-        for i in (idx - 1, idx, idx + 1):
-            if 0 <= i < len(lines) and len(selected) < cap: selected.add(i)
-    rem = cap - len(selected)
-    if rem > 0: selected.update(range(max(0, len(lines) - rem), len(lines)))
-    return [lines[i] for i in sorted(selected)[:cap]]
+def _extract_smart_error_slice(lines: Sequence[str], cap: int = 80, max_line_chars: int = 500, max_total_bytes: int = 12_000) -> list[str]:
+    if len(lines) <= cap:
+        candidates = list(lines)
+    else:
+        err_idx = [i for i, ln in enumerate(lines) if ERR_SLICE_RE.search(ln)]
+        picked = [*err_idx[:16], *err_idx[-10:]] if len(err_idx) > 26 else err_idx
+        selected: set[int] = set()
+        for idx in picked:
+            for i in (idx - 1, idx, idx + 1):
+                if 0 <= i < len(lines) and len(selected) < cap: selected.add(i)
+        rem = cap - len(selected)
+        if rem > 0: selected.update(range(max(0, len(lines) - rem), len(lines)))
+        candidates = [lines[i] for i in sorted(selected)[:cap]]
+    notice = "... [output truncated; inspect .harness/logs/last.log]"
+    notice_bytes = len(notice.encode("utf-8"))
+    out: list[str] = []
+    used_bytes = 0
+    for ln in candidates:
+        trunc = f"{ln[:max_line_chars]}... [truncated {len(ln) - max_line_chars} chars]" if len(ln) > max_line_chars else ln
+        line_bytes = len(trunc.encode("utf-8")) + (1 if out else 0)
+        if used_bytes + line_bytes > max_total_bytes:
+            while out and used_bytes + 1 + notice_bytes > max_total_bytes:
+                removed = out.pop()
+                used_bytes -= len(removed.encode("utf-8")) + (1 if out else 0)
+            out.append(notice)
+            break
+        out.append(trunc)
+        used_bytes += line_bytes
+    return out
 def _normalize_child_rc(raw_rc: int) -> int:
     return 0 if raw_rc == 0 else ((128 + abs(raw_rc)) if raw_rc < 0 else (EXIT_FAIL if raw_rc in RESERVED_EXIT_CODES else raw_rc))
 def cmd_quiet(args: Any, ctx: HarnessContext) -> GateResult:

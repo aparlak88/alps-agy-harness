@@ -163,14 +163,31 @@ class GateResult:
             self.exit_code = EXIT_FAIL
         if not self.status:
             self.status = "OK" if self.ok else "FAIL"
-def detect_platform_for_path(rel_path: str) -> Optional[str]:
+def _has_angular_marker(project_root: Path) -> bool:
+    """Return True when project_root contains angular.json or package.json mentioning '@angular/'."""
+    try:
+        root = Path(project_root)
+        ang_json, pkg_json = root / "angular.json", root / "package.json"
+        if ang_json.is_file() and not ang_json.is_symlink():
+            return True
+        if pkg_json.is_file() and not pkg_json.is_symlink():
+            return "@angular/" in pkg_json.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return False
+def detect_platform_for_path(rel_path: str, project_root: Optional[Path] = None) -> Optional[str]:
     """Map a workspace-relative path to one of PLATFORM_IDS when applicable."""
     lower = normalize_rel_path(rel_path).lower()
     if lower.endswith("androidmanifest.xml") or re.search(r"(?:^|/)res/layout/[^/]+\.xml$", lower):
         return "android"
     if lower.endswith(".xcodeproj") or "/.xcodeproj/" in lower:
         return "ios"
-    return next((pid for pid in ("angular", "dotnet", "android", "ios") if any(lower.endswith(ext) for ext in PLATFORM_EXTENSIONS[pid])), None)
+    if lower.endswith((".component.ts", ".component.html")) or lower == "angular.json" or lower.endswith("/angular.json"):
+        return "angular"
+    matched = next((pid for pid in ("angular", "dotnet", "android", "ios") if any(lower.endswith(ext) for ext in PLATFORM_EXTENSIONS[pid])), None)
+    if matched == "angular" and project_root is not None:
+        return "angular" if _has_angular_marker(project_root) else None
+    return matched
 def extract_jit_block(markdown_text: str, platform_id: str) -> str:
     """Extract the concise JIT contract slice for platform_id from platform-contracts.md."""
     if platform_id not in PLATFORM_IDS:
