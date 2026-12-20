@@ -46,13 +46,7 @@ GOLDEN_RUNTIME_FIXTURES = {
     },
 }
 def _git_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env.update({
-        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
-        "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
-    })
-    return env
+    return {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com"}
 def _make_hermetic_git_repo(prefix: str = "proj") -> Path:
     base = REPO_ROOT / ".harness" / "cache" / "test-workspaces"
     base.mkdir(parents=True, exist_ok=True)
@@ -438,11 +432,15 @@ class PlanGuardAndWorktreesTests(unittest.TestCase):
         (ws / "PLAN.md").write_text(plan_md + "\n<!-- main updated -->\n", encoding="utf-8")
         self.assertTrue(pg.refresh_phase_brief_if_stale(wt_ctx))
 
-        # Verify conv-<id>.json workspaceCwd persistence resolves linked worktree branch even when PreToolUse omits cwd
+        # Verify conv-<id>.json workspaceCwd persistence AND fallback lookup when PreToolUse omits cwd
+        import harness
         shutil.copytree(SCRIPTS_DIR, mount / "scripts")
-        subprocess.run([sys.executable, str(mount / "scripts" / "harness.py"), "hook", "session-start"], cwd=mount, env=env, input=json.dumps({"conversationId": "c-wt1", "cwd": str(wt1)}), capture_output=True, text=True, check=True)
-        saved_conv = state_mod.load_conv_state(ws, "c-wt1")
-        self.assertEqual(Path(saved_conv["workspaceCwd"]).resolve(), wt1.resolve())
+        subprocess.run([sys.executable, str(mount / "scripts" / "harness.py"), "hook", "session-start"], cwd=mount, env=env, input=json.dumps({"conversationId": "c-wt1", "cwd": str(wt1.resolve())}), capture_output=True, text=True, check=True)
+        resolved_wt, _ = harness._resolve_hook_cwd({"conversationId": "c-wt1"}, anchor_root=ws.resolve())
+        self.assertEqual(resolved_wt, wt1.resolve())
+        self.assertEqual(state_mod.build_context(plugin_root=mount, cwd=resolved_wt).branch, "faz-1-slice-a")
+        with mock.patch.object(state_mod, "resolve_base_branch", return_value=""):
+            self.assertIs(pg.refresh_phase_brief_if_stale(wt_ctx), False)
 
         subprocess.run(["git", "worktree", "remove", "--force", str(wt1)], cwd=ws, env=env, check=True)
         subprocess.run(["git", "worktree", "remove", "--force", str(ws / ".worktrees" / "faz-2-slice-b")], cwd=ws, env=env, check=True)

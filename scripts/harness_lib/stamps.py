@@ -12,16 +12,9 @@ from harness_lib import (
 )
 
 GLOSSARY_H2_RE = re.compile(r"^##\s+(?:\d+\.\s+)?(?:Teknik Terimler Sözlüğü|Technical Glossary)\s*$", re.IGNORECASE)
-WALKTHROUGH_H2_FILE_RE = re.compile(
-    r"^##\s+(?:\d+\.\s+)?(?:Dosya Bazlı(?: Tam)? Değişiklik Analizi|File-by-File Change Analysis)\s*$", re.IGNORECASE
-)
-UI_TEST_FILE_RE = re.compile(
-    r"(?:^tests?/|/tests?/|\.(?:spec|test)\.[A-Za-z0-9]+$|(?:^|/)test_[^/]+\.py$|_test\.(?:py|go)$|(?:Tests?|Specs?)\.(?:cs|kt|swift)$)",
-    re.IGNORECASE,
-)
-WEB_UI_SUFFIXES: tuple[str, ...] = (
-    ".html", ".htm", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".css", ".scss", ".sass", ".less", ".component.ts"
-)
+WALKTHROUGH_H2_FILE_RE = re.compile(r"^##\s+(?:\d+\.\s+)?(?:Dosya Bazlı(?: Tam)? Değişiklik Analizi|File-by-File Change Analysis)\s*$", re.IGNORECASE)
+UI_TEST_FILE_RE = re.compile(r"(?:^tests?/|/tests?/|\.(?:spec|test)\.[A-Za-z0-9]+$|(?:^|/)test_[^/]+\.py$|_test\.(?:py|go)$|(?:Tests?|Specs?)\.(?:cs|kt|swift)$)", re.IGNORECASE)
+WEB_UI_SUFFIXES: tuple[str, ...] = (".html", ".htm", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".css", ".scss", ".sass", ".less", ".component.ts")
 ANDROID_LAYOUT_RE = re.compile(r"(?:^|/)res/layout/[^/]+\.xml$", re.IGNORECASE)
 def is_test_file(rel_path: str) -> bool: return bool(UI_TEST_FILE_RE.search(normalize_rel_path(rel_path)))
 def is_ui_file(rel_path: str) -> bool:
@@ -379,8 +372,11 @@ def verify_pr_stamps(ctx: HarnessContext, target_branch: Optional[str] = None) -
     raw_new, raw_loc = int(track.get("maxNewFiles", def_new)), int(track.get("maxNetLoc", def_loc))
     max_new = min(raw_new, def_new) if t_class != "full_project" else raw_new
     max_loc = min(raw_loc, def_loc) if t_class != "full_project" else raw_loc
-    raw_touched = track.get("maxTouchedFiles", def_touched)
-    max_touched = (min(int(raw_touched), def_touched) if (def_touched is not None and raw_touched is not None and t_class != "full_project") else raw_touched)
+    raw_touched = track.get("maxTouchedFiles")
+    if t_class != "full_project" and def_touched is not None:
+        max_touched: Optional[int] = def_touched if raw_touched is None else min(int(raw_touched), def_touched)
+    else:
+        max_touched = int(raw_touched) if raw_touched is not None else def_touched
     breaches = [
         *([f"newFiles={len(c_added)}>{max_new}"] if len(c_added) > max_new else []),
         *([f"netLoc={net_loc}>{max_loc}"] if net_loc > max_loc else []),

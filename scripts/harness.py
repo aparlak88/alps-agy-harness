@@ -130,29 +130,38 @@ def _normalize_hook_output(hook_event: str, result: GateResult) -> str:
     return fail_closed_hook_envelope(hook_event, f"Harness guard rejected ({result.summary})") if not result.ok else "{}"
 
 
-def _resolve_hook_cwd(payload: dict[str, Any]) -> tuple[Optional[Path], str]:
-    if _MAIN_ROOT is None:
+def _resolve_hook_cwd(payload: dict[str, Any], anchor_root: Optional[Path] = None) -> tuple[Optional[Path], str]:
+    base_root = anchor_root or _MAIN_ROOT
+    if base_root is None:
         return None, ""
-    _, anchor_main, anchor_common = state_mod.resolve_git_roots(_MAIN_ROOT)
-    eff_anchor = anchor_main or _MAIN_ROOT
+    _, anchor_main, _ = state_mod.resolve_git_roots(base_root)
+    eff_anchor = (anchor_main or base_root).resolve()
+    wt_res = state_mod.run_git(eff_anchor, ["worktree", "list", "--porcelain"])
+    allowed_roots = [str(eff_anchor)]
+    if wt_res.returncode == 0:
+        allowed_roots.extend(str(Path(ln[9:].strip()).resolve()) for ln in wt_res.stdout.splitlines() if ln.startswith("worktree "))
 
-    def _in_project(cand: Path) -> bool:
-        if not cand.is_dir():
-            return False
-        if state_mod.is_path_within(eff_anchor, cand):
-            return True
-        return bool(anchor_common is not None and state_mod.resolve_git_roots(cand)[2] == anchor_common)
+    def _in_project(raw_p: str) -> Optional[Path]:
+        norm = os.path.normpath(raw_p)
+        if not os.path.isabs(norm):
+            return None
+        if not any(norm == r or norm.startswith(r.rstrip(os.sep) + os.sep) for r in allowed_roots):
+            return None
+        p = Path(norm)
+        return p.resolve() if p.is_dir() else None
 
     conv_id = str(payload.get("conversationId") or "").strip()
     raw_cwd = payload.get("cwd") or ((payload.get("workspacePaths") or [None])[0] if isinstance(payload.get("workspacePaths"), list) else None)
     if isinstance(raw_cwd, str) and raw_cwd.strip():
-        cand = Path(raw_cwd).resolve()
-        if _in_project(cand):
-            return cand, conv_id
+        hit = _in_project(raw_cwd.strip())
+        if hit is not None:
+            return hit, conv_id
     if conv_id and (eff_anchor / ".harness" / "state").is_dir():
         saved = state_mod.load_conv_state(eff_anchor, conv_id).get("workspaceCwd")
-        if isinstance(saved, str) and saved.strip() and _in_project(Path(saved)):
-            return Path(saved).resolve(), conv_id
+        if isinstance(saved, str) and saved.strip():
+            hit = _in_project(saved.strip())
+            if hit is not None:
+                return hit, conv_id
     return None, conv_id
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)

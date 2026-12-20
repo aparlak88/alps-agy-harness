@@ -13,10 +13,7 @@ from harness_lib import (
 
 PHASE_BRIEF_MAX_BYTES, RULES_AGENTS_MAX_BYTES, SKILL_DESC_MAX_CHARS = 6144, 3072, 140
 
-SUBPHASE_HEADING_RE = re.compile(
-    r"^#{1,6}\s+.*(?:\b(?:Faz|Phase)\s+\d+\s*[A-Za-z]\b|\b(?:Faz|Phase)\s+\d+[.-]\d+\b|\b(?:Faz|Phase)\s+\d+-[A-Za-z]\b|\bAlt[- ]Faz\b|\bSub[- ]?Phase\b)",
-    re.IGNORECASE,
-)
+SUBPHASE_HEADING_RE = re.compile(r"^#{1,6}\s+.*(?:\b(?:Faz|Phase)\s+\d+\s*[A-Za-z]\b|\b(?:Faz|Phase)\s+\d+[.-]\d+\b|\b(?:Faz|Phase)\s+\d+-[A-Za-z]\b|\bAlt[- ]Faz\b|\bSub[- ]?Phase\b)", re.IGNORECASE)
 PHASE_H2_RE = re.compile(r"^##\s+Faz\s+(\d+)\s*:\s*(.+?)\s*$")
 TASK_H3_RE = re.compile(r"^###\s+Görev\s+(\d+)\s*:\s*(.+?)\s*$")
 DEEP_TASK_RE = re.compile(r"^#{4,6}\s+(?:Görev|Alt\s+Görev|Task|Subtask)\b", re.IGNORECASE)
@@ -311,19 +308,13 @@ def render_phase_brief(phase: PhaseSpec, main_project_root: Path, plan_rel_name:
             runtime_lines.append(f"- Frozen protected-ref bypass surfaces: `{','.join(PROTECTED_REF_BYPASS_SURFACES)}`.")
 
     sections = [
-        f"# Phase Brief — Faz {phase.phase}: {phase.title}", "",
-        "## Capsule Metadata",
-        f"- `phase`: `{phase.phase}`", f"- `branch`: `{phase.branch_name}`",
-        f"- `worktree`: `.worktrees/{phase.branch_name}`",
-        f"- `codeTreeSha`: `{code_tree_sha}`", f"- `planSha256`: `{plan_sha256}`",
-        f"- `budget`: `maxNewFiles={phase.max_new_files}`, `maxNetLoc={phase.max_net_loc}`", "",
-        "## Spec Intent & Global Constraints", *spec_lines, "",
-        "## Owned Files & Task Pointers",
+        f"# Phase Brief — Faz {phase.phase}: {phase.title}", "", "## Capsule Metadata",
+        f"- `phase`: `{phase.phase}`", f"- `branch`: `{phase.branch_name}`", f"- `worktree`: `.worktrees/{phase.branch_name}`",
+        f"- `codeTreeSha`: `{code_tree_sha}`", f"- `planSha256`: `{plan_sha256}`", f"- `budget`: `maxNewFiles={phase.max_new_files}`, `maxNetLoc={phase.max_net_loc}`", "",
+        "## Spec Intent & Global Constraints", *spec_lines, "", "## Owned Files & Task Pointers",
         f"- `modifyFiles`: {mod_str}", "- `createFiles`:", *create_lines, *task_lines, "",
-        "## Shared Contract Index & Runtime Capabilities", *runtime_lines, "",
-        "## Verified Commands",
-        f"- Unit tests: `{test_cmd}`",
-        f"- Plan & asset check: `python3 {cli_rel} validate-plan --plan {plan_rel_name} --check-assets`",
+        "## Shared Contract Index & Runtime Capabilities", *runtime_lines, "", "## Verified Commands",
+        f"- Unit tests: `{test_cmd}`", f"- Plan & asset check: `python3 {cli_rel} validate-plan --plan {plan_rel_name} --check-assets`",
     ]
     canon_dir = main_project_root / "docs" / "canon"
     if canon_dir.is_dir():
@@ -497,11 +488,11 @@ def refresh_phase_brief_if_stale(ctx: HarnessContext, plan_path: Optional[Path] 
     resolved_plan = plan_path if (plan_path is not None and state_mod.is_path_within(ctx.main_project_root, plan_path) and plan_path.is_file()) else resolve_plan_path(ctx, "PLAN.md")
     if not brief_file.is_file() or not track_file.is_file() or resolved_plan is None:
         return False
-    plan_text = resolved_plan.read_text(encoding="utf-8", errors="replace")
-    plan_sha = state_mod.sha256_text(plan_text)
     base_ref = state_mod.resolve_base_branch(ctx.main_project_root)
     if not base_ref:
-        return GateResult(ok=False, gate="init-worktrees", summary="missing-base-branch")
+        return False
+    plan_text = resolved_plan.read_text(encoding="utf-8", errors="replace")
+    plan_sha = state_mod.sha256_text(plan_text)
     code_sha = state_mod.compute_code_tree_sha(ctx.main_project_root, base_ref)
     meta = dict(BRIEF_META_RE.findall(brief_file.read_text(encoding="utf-8", errors="replace")))
     if meta.get("codeTreeSha") == code_sha and meta.get("planSha256") == plan_sha:
