@@ -554,18 +554,11 @@ def _invoke_claude_cli(ctx: HarnessContext, kind: str, mode: str, round_num: int
     is_reg = mode == "regression" or kind == "spec-plan"
     effort = str(rev_cfg["claudeCliEffortRegression"] if is_reg else rev_cfg["claudeCliEffort"])
     max_turns = int(rev_cfg["claudeCliMaxTurnsRegression"] if is_reg else rev_cfg["claudeCliMaxTurnsFull"])
-    try:
-        help_p = subprocess.run([claude_bin, "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
-        if "--max-turns" not in f"{help_p.stdout}\n{help_p.stderr}":
-            return None, {"provider": "claude_cli", "model": model, "status": "unavailable", "reason": "missing_flag:--max-turns"}
-    except OSError as exc:
-        return None, {"provider": "claude_cli", "model": model, "status": "unavailable", "reason": str(exc)}
-
     prompt = _build_reviewer_prompt(kind, mode, round_num, max_rounds, pack_path, inline_pack=False)
     cmd = [
         claude_bin, "-p", "--model", model, "--effort", effort, "--max-turns", str(max_turns),
         "--output-format", "json", "--safe-mode", "--no-session-persistence",
-        "--tools", "Read,Grep,Glob", "--permission-mode", "plan", "--permission-prompts", "none", prompt,
+        "--tools", "Read,Grep,Glob", "--permission-mode", "plan", "--permission-prompts", "none", "--", prompt,
     ]
     clean_env = {k: v for k, v in os.environ.items() if k not in REVIEW_SCRUB_ENV_KEYS}
     timeout_sec = max(5, int(os.environ.get("HARNESS_REVIEW_TIMEOUT_SEC", str(DEFAULT_REVIEW_TIMEOUT_SEC))))
