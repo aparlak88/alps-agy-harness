@@ -11,10 +11,9 @@ from harness_lib import (
 ); FORBIDDEN_STAGE_PREFIXES: tuple[str, ...] = ("docs/superpowers/", "docs/walkthroughs/", "docs/canon/", ".harness/", ".worktrees/")
 FORBIDDEN_STAGE_EXACT: frozenset[str] = frozenset(("docs/parking-lot.md", ".harness", ".worktrees", "docs/superpowers", "docs/walkthroughs", "docs/canon"))
 AUDITOR_MUTATING_BINS: frozenset[str] = frozenset(("rm", "mv", "cp", "tee", "chmod", "chown", "chgrp", "touch", "truncate", "dd", "mkdir", "rmdir", "unlink", "ln", "install", "patch", "tar", "zip", "unzip", "rsync", "scp"))
-GIT_MUTATING_SUBS: frozenset[str] = frozenset(("commit", "push", "merge", "pull", "reset", "rebase", "checkout", "switch", "add", "rm", "mv", "clean", "stash", "tag", "cherry-pick", "revert", "am", "apply", "update-ref", "symbolic-ref", "remote", "worktree"))
+GIT_MUTATING_SUBS: frozenset[str] = frozenset(("commit", "push", "merge", "pull", "fetch", "clone", "reset", "rebase", "checkout", "switch", "add", "rm", "mv", "clean", "stash", "tag", "notes", "replace", "filter-branch", "fast-import", "cherry-pick", "revert", "am", "apply", "update-ref", "symbolic-ref", "remote", "worktree"))
 NOISY_NPM_BINS: frozenset[str] = frozenset(("npm", "pnpm", "yarn", "bun"))
-GLOBAL_CFG_NAMES: frozenset[str] = frozenset((".gitconfig", ".git-credentials", ".bashrc", ".bash_profile", ".zshrc", ".zshenv", ".zprofile", ".profile", ".curlrc", ".wgetrc"))
-_SUB_RAW: dict[str, tuple[str, str]] = {
+GLOBAL_CFG_NAMES: frozenset[str] = frozenset((".gitconfig", ".git-credentials", ".bashrc", ".bash_profile", ".zshrc", ".zshenv", ".zprofile", ".profile", ".curlrc", ".wgetrc")); _SUB_RAW: dict[str, tuple[str, str]] = {
     "hook": ("", ""), "track": ("class confidence", ""), "quick-fix": ("confidence", ""), "context7": ("package version source", ""),
     "validate-plan": ("plan", "check-assets"), "init-worktrees": ("plan phase", "refresh"), "pre-pr-run": ("plan target", "resume"),
     "ui": ("verdict p0 p1 target", ""), "pr-review-reset": ("", ""), "security-scope": ("", ""), "quiet": ("", ""), "lessons-suggest": ("", ""),
@@ -31,15 +30,15 @@ HARNESS_SUB_OPTS: dict[str, tuple[tuple[str, bool], ...]] = {k: (("--json", Fals
 class CommandDecision:
     """Normalized PreToolUse evaluation result for a run_command invocation."""
     decision: str; reason: str = ""; overwrite_command: Optional[str] = None; rule_id: str = ""  # noqa: E702
-    pr_intent_mode: str = ""; pr_intent_branch: str = ""; pr_intent_workspace: Optional[Path] = None  # noqa: E702
+    pr_intent_mode: str = ""; pr_intent_branch: str = ""; pr_intent_workspace: Optional[Path] = None; pr_intent_head_oid: str = ""  # noqa: E702
 def _emit_hit(ctx: HarnessContext, rule_id: str, emit: bool) -> None:
     if emit and rule_id and ctx.is_valid_scope:
         with contextlib.suppress(Exception): state_mod.append_metric(ctx.main_project_root, "rule_hit", {"ruleId": rule_id, "source": "hook"})
 def _deny(ctx: HarnessContext, reason: str, run_cmd: str, rule_id: str, emit: bool = True) -> CommandDecision:
     _emit_hit(ctx, rule_id, emit); msg = reason.strip(); return CommandDecision(decision="deny", reason=(msg if "Run: " in msg else f"{msg} Run: {run_cmd}"), rule_id=rule_id)
-def _ask(ctx: HarnessContext, reason: str, rule_id: str, emit: bool = True, pr_mode: str = "", pr_branch: str = "", pr_ws: Optional[Path] = None) -> CommandDecision:
+def _ask(ctx: HarnessContext, reason: str, rule_id: str, emit: bool = True, pr_mode: str = "", pr_branch: str = "", pr_ws: Optional[Path] = None, pr_oid: str = "") -> CommandDecision:
     _emit_hit(ctx, rule_id, emit)
-    return CommandDecision(decision="force_ask", reason=reason.strip(), rule_id=rule_id, pr_intent_mode=pr_mode, pr_intent_branch=pr_branch, pr_intent_workspace=pr_ws)
+    return CommandDecision(decision="force_ask", reason=reason.strip(), rule_id=rule_id, pr_intent_mode=pr_mode, pr_intent_branch=pr_branch, pr_intent_workspace=pr_ws, pr_intent_head_oid=pr_oid)
 def resolve_allowed_project_roots(ctx: HarnessContext) -> tuple[Path, ...]:
     """Return resolved main project root, current workspace, and all linked git worktree roots."""
     roots: list[Path] = []
@@ -72,10 +71,12 @@ def resolve_git_hooks_dirs(ctx: HarnessContext) -> tuple[Path, ...]:
     return tuple(dirs)
 def is_global_git_or_shell_config(path: Path, raw_str: str = "") -> bool:
     """Return True if path targets user/system git or shell startup config outside the repository."""
-    low_raw = raw_str.replace("\\", "/").strip().lower()
-    if low_raw in ("/etc/gitconfig", "~/.gitconfig", "~/.git-credentials") or low_raw.startswith(("~/.config/git/", "$home/.gitconfig", "$xdg_config_home/git/")): return True
+    low_raw = re.sub(r"\$\{([a-z0-9_]+)\}", r"$\1", raw_str.replace("\\", "/").strip().lower())
+    if low_raw in ("/etc/gitconfig", "~/.gitconfig", "~/.git-credentials") or low_raw.startswith(("~/.config/git/", "$home/.gitconfig", "$home/.git-credentials", "$home/.config/git/", "$xdg_config_home/git/")):
+        return True
+    if any(low_raw == f"~/{n}" or low_raw == f"$home/{n}" or low_raw.endswith(f"/{n}") and low_raw.startswith(("$", "~")) for n in GLOBAL_CFG_NAMES): return True
     s_norm = os.path.normpath(str(path)).replace("\\", "/").lower()
-    if s_norm == "/etc/gitconfig" or s_norm.endswith(("/git/config", "/git/attributes", "/git/ignore")) and ("/.config/" in s_norm or (os.environ.get("XDG_CONFIG_HOME") and s_norm.startswith(os.path.normpath(os.environ["XDG_CONFIG_HOME"]).replace("\\", "/").lower()))):
+    if s_norm == "/etc/gitconfig" or (s_norm.endswith(("/git/config", "/git/attributes", "/git/ignore")) and ("/.config/" in s_norm or "$xdg_config_home" in low_raw or (os.environ.get("XDG_CONFIG_HOME") and s_norm.startswith(os.path.normpath(os.environ["XDG_CONFIG_HOME"]).replace("\\", "/").lower())))):
         return True
     with contextlib.suppress(Exception):
         home_s = os.path.normpath(str(Path.home())).replace("\\", "/").lower()
@@ -90,8 +91,7 @@ def _target_ctx_for(ctx: HarnessContext, target_dir: Path) -> HarnessContext:
             if cand.is_valid_scope or cand.git_common_dir is not None: return cand
     return ctx
 def _run_git_target(target_dir: Path, git_dir: Optional[str], args: list[str]) -> Any:
-    if git_dir:
-        gp = Path(git_dir) if os.path.isabs(git_dir) else (target_dir / git_dir); return state_mod.run_git(target_dir, [f"--git-dir={gp}", *args])
+    if git_dir: gp = Path(git_dir) if os.path.isabs(git_dir) else (target_dir / git_dir); return state_mod.run_git(target_dir, [f"--git-dir={gp}", *args])
     return state_mod.run_git(target_dir, args)
 def _clean_ref_short(ref: str) -> str:
     r = ref.lstrip("+").strip(); rl = r.lower()
@@ -103,18 +103,15 @@ def _is_protected_ref(ref: str, remote_names: frozenset[str] = frozenset(("origi
     if not rl: return False
     if rl in (*PROTECTED_BRANCHES, "head"): return True
     for pfx in ("refs/heads/", "heads/"):
-        if rl.startswith(pfx):
-            tail = rl[len(pfx) :]; return tail in PROTECTED_BRANCHES or "*" in tail or any(tail == f"{rn}/{pb}" for rn in remote_names for pb in PROTECTED_BRANCHES)
+        if rl.startswith(pfx): tail = rl[len(pfx) :]; return tail in PROTECTED_BRANCHES or "*" in tail or any(tail == f"{rn}/{pb}" for rn in remote_names for pb in PROTECTED_BRANCHES)
     for rpfx in ("refs/remotes/", "remotes/"):
-        if rl.startswith(rpfx):
-            tail = rl[len(rpfx) :]; return tail.rsplit("/", 1)[-1] in (*PROTECTED_BRANCHES, "*") or "*" in tail
+        if rl.startswith(rpfx): tail = rl[len(rpfx) :]; return tail.rsplit("/", 1)[-1] in (*PROTECTED_BRANCHES, "*") or "*" in tail
     if "/" in rl and not rl.startswith("refs/"):
         r0, _, r1 = rl.partition("/")
         if r0 in remote_names and (r1 in PROTECTED_BRANCHES or "*" in r1): return True
     return False
 def _is_bad_local_branch_name(name: str, remote_names: frozenset[str]) -> bool:
-    s = _clean_ref_short(name).strip(); sl = s.lower()
-    return _is_protected_ref(name, remote_names) or sl.startswith(("refs/", "remotes/")) or bool(re.match(r"^[^/]+/(?:main|master|trunk)$", sl))
+    s = _clean_ref_short(name).strip(); sl = s.lower(); return _is_protected_ref(name, remote_names) or sl.startswith(("refs/", "remotes/")) or bool(re.match(r"^[^/]+/(?:main|master|trunk)$", sl))
 def _is_local_host(host: str) -> bool:
     h = host.strip("[]").rstrip(".").lower()
     if not h or h in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or h.startswith("127.") or h.endswith((".local", ".localhost")): return True
@@ -137,8 +134,7 @@ def _is_local_or_same_repo_url(raw_url: str, target_dir: Path, common_dir: Optio
         try: sp_u = urllib.parse.urlsplit(u)
         except ValueError: return True
         return sp_u.scheme.lower() in ("", "file") or _is_local_host(sp_u.hostname or "")
-    if ":" in u:
-        hp, _ = u.split(":", 1); return (len(hp) == 1 and hp.isalpha()) or _is_local_host(hp.rsplit("@", 1)[-1])
+    if ":" in u: hp, _ = u.split(":", 1); return (len(hp) == 1 and hp.isalpha()) or _is_local_host(hp.rsplit("@", 1)[-1])
     if is_remote_url or "/" in u or "\\" in u: return True
     cand = (target_dir / u) if not os.path.isabs(u) else Path(u); return cand.exists() or _same_common_dir(u, target_dir, common_dir)
 def _rel_to_any(path: Path, roots: tuple[Optional[Path], ...]) -> list[str]:
@@ -150,14 +146,35 @@ def _rel_to_any(path: Path, roots: tuple[Optional[Path], ...]) -> list[str]:
                 rel = cand_p.resolve().relative_to(cand_r.resolve()).as_posix() if cand_p.exists() else os.path.relpath(str(cand_p), str(cand_r)).replace("\\", "/")
                 if not rel.startswith("..") and rel not in out: out.append(rel)
     return out
+def _glob_hits(pat: str, target: str, prefix_ok: bool = False) -> bool:
+    pl = normalize_rel_path(pat).lower().rstrip("/"); tl = normalize_rel_path(target).lower().rstrip("/")
+    if not pl: return False
+    if fnmatch.fnmatchcase(tl, pl): return True
+    pp, tp = [x for x in pl.split("/") if x and x != "."], [x for x in tl.split("/") if x and x != "."]
+    if not pp or (not prefix_ok and len(pp) != len(tp)): return False
+    k = min(len(pp), len(tp)) if prefix_ok else len(tp); return all(fnmatch.fnmatchcase(t_seg, p_seg) or "**" in p_seg for p_seg, t_seg in zip(pp[:k], tp[:k]))
+def _is_in_shell_write_scope(path: Path, allowed_roots: tuple[Path, ...]) -> bool:
+    pn = os.path.normpath(str(path))
+    if pn in ("/tmp", "/private/tmp") or pn.startswith(("/tmp/", "/private/tmp/")): return True
+    td = os.environ.get("TMPDIR", "").strip()
+    if td:
+        tn = os.path.normpath(td)
+        if pn == tn or pn.startswith(tn.rstrip(os.sep) + os.sep): return True
+    return any(pn == str(r) or pn.startswith(str(r).rstrip(os.sep) + os.sep) for r in allowed_roots)
 def _check_file_touches(seg: sp.ParsedSegment, ctx: HarnessContext, emit: bool) -> Optional[CommandDecision]:
     cli, roots = f"python3 {ctx.cli_path}", (ctx.main_project_root, ctx.workspace); cb = os.path.basename(seg.argv[0]) if seg.argv else ""
-    hook_dirs = resolve_git_hooks_dirs(ctx); is_copy_or_arch = cb in ("cp", "tar", "zip", "rsync", "scp", "mv", "ln")
+    hook_dirs, allowed_roots = resolve_git_hooks_dirs(ctx), resolve_allowed_project_roots(ctx); is_copy_or_arch = cb in ("cp", "tar", "zip", "rsync", "scp", "mv", "ln")
     for t in seg.file_touches:
         raw_clean = normalize_rel_path(re.sub(r"\[([^\]])\]", r"\1", t.raw_target)).lower()
         rels = [normalize_rel_path(r).lower() for p in t.resolved_paths for r in _rel_to_any(p, roots)]; cands = list(dict.fromkeys([*rels, raw_clean]))
-        git_rels = [normalize_rel_path(r).lower() for p in t.resolved_paths for r in _rel_to_any(p, (ctx.git_common_dir,))]; is_anc_of_harness = any(
-            c == ".harness" or (t.has_glob and fnmatch.fnmatchcase(".harness", c))
+        git_rels = [normalize_rel_path(r).lower() for p in t.resolved_paths for r in _rel_to_any(p, (ctx.git_common_dir,))]
+        if t.op in ("write", "delete") and t.has_dynamic:
+            if any(is_global_git_or_shell_config(p, t.raw_target) for p in t.resolved_paths):
+                return _deny(ctx, "Direct modification of git refs, active hooks directory, or git config is forbidden.", "git status", "direct_write_dot_git_refs_or_packed_refs", emit)
+            return _deny(ctx, f"Dynamic shell expansion in write/delete target '{t.raw_target}' is forbidden.", "git status", "GUARD-DYNAMIC-WRITE", emit)
+        is_anc_of_harness = any(
+            c == ".harness" or (t.has_glob and _glob_hits(c, ".harness") and t.op in ("delete", "write"))
+            or (t.has_glob and is_copy_or_arch and _glob_hits(c, ".harness"))
             or (c in ("", ".") and (t.op == "delete" or (t.op == "read" and cb in ("cp", "tar", "zip", "rsync", "scp"))))
             for c in cands
         ) or any(
@@ -166,27 +183,28 @@ def _check_file_touches(seg: sp.ParsedSegment, ctx: HarnessContext, emit: bool) 
         )
         if is_anc_of_harness and (t.op in ("delete", "write") or is_copy_or_arch):
             return _deny(ctx, f"Deleting, moving, or archiving protected '.harness' directory ('{t.raw_target}') is forbidden.", f"{cli} doctor", "GUARD-HARNESS-DELETE", emit)
-        if any(c == ".harness/secrets.env" or c.endswith("/.harness/secrets.env") or (t.has_glob and fnmatch.fnmatchcase(".harness/secrets.env", c)) for c in cands):
+        if any(c == ".harness/secrets.env" or c.endswith("/.harness/secrets.env") or (t.has_glob and _glob_hits(c, ".harness/secrets.env")) for c in cands):
             return _deny(ctx, "Direct shell access to .harness/secrets.env is forbidden.", f"{cli} doctor", "GUARD-SECRETS-ENV", emit)
         if t.op in ("write", "delete"):
             hits_hook_dir = any(
                 (p.exists() and state_mod.is_path_within(hd, p)) or (not p.exists() and (Path(os.path.normpath(str(p))) == hd or str(os.path.normpath(str(p))).startswith(str(hd).rstrip(os.sep) + os.sep)))
                 for p in t.resolved_paths for hd in hook_dirs
             ); hits_global_cfg = any(is_global_git_or_shell_config(p, t.raw_target) for p in t.resolved_paths)
-            hits_dot_git = any(c in (".git", ".git/packed-refs", ".git/head", ".git/config") or c.startswith((".git/refs/", ".git/hooks/", ".git/worktrees/")) or fnmatch.fnmatchcase(".git/refs/heads/main", c) or fnmatch.fnmatchcase(".git/packed-refs", c) for c in cands) or any(g in ("", ".", "packed-refs", "head", "config") or g.startswith(("refs/", "hooks/", "worktrees/")) for g in git_rels)
+            hits_dot_git = any(c in (".git", ".git/packed-refs", ".git/head", ".git/config") or c.startswith((".git/refs/", ".git/hooks/", ".git/worktrees/")) or (t.has_glob and any(_glob_hits(c, gt, prefix_ok=True) for gt in (".git/refs/heads/main", ".git/hooks/reference-transaction", ".git/packed-refs", ".git/config"))) for c in cands) or any(g in ("", ".", "packed-refs", "head", "config") or g.startswith(("refs/", "hooks/", "worktrees/")) for g in git_rels)
             if hits_hook_dir or hits_global_cfg or hits_dot_git:
                 return _deny(ctx, "Direct modification of git refs, active hooks directory, or git config is forbidden.", "git status", "direct_write_dot_git_refs_or_packed_refs", emit)
+            if t.resolved_paths and not all(_is_in_shell_write_scope(p, allowed_roots) for p in t.resolved_paths):
+                return _deny(ctx, f"Shell write/delete target '{t.raw_target}' outside project/worktree roots is forbidden.", "git status", "GUARD-WRITE-OUTSIDE-PROJECT", emit)
         if not t.has_glob and rels and all(r in (".harness/logs", ".harness/cache") or r.startswith((".harness/logs/", ".harness/cache/")) for r in rels): continue
         prot_exact = (".harness/config.json", ".harness/evolution.jsonl", ".harness/mutation.json", ".harness/metrics.jsonl")
-        hits_prot = any(c in prot_exact or (t.has_glob and any(fnmatch.fnmatchcase(pe, c) for pe in prot_exact)) for c in cands)
-        hits_state = any(c == ".harness/state" or c.startswith(".harness/state/") or (t.has_glob and (fnmatch.fnmatchcase(".harness/state", c) or fnmatch.fnmatchcase(".harness/state/x", c))) for c in cands)
-        if t.op == "write" and (hits_prot or hits_state):
-            return _deny(ctx, f"Direct shell write to protected harness file '{t.raw_target}' is forbidden.", f"{cli} doctor", "GUARD-HARNESS-WRITE", emit)
+        hits_prot = any(c in prot_exact or (t.has_glob and any(_glob_hits(c, pe) for pe in prot_exact)) for c in cands)
+        hits_state = any(c == ".harness/state" or c.startswith(".harness/state/") or (t.has_glob and (_glob_hits(c, ".harness/state", prefix_ok=True) or _glob_hits(c, ".harness/state/x/y", prefix_ok=True))) for c in cands)
+        if t.op == "write" and (hits_prot or hits_state): return _deny(ctx, f"Direct shell write to protected harness file '{t.raw_target}' is forbidden.", f"{cli} doctor", "GUARD-HARNESS-WRITE", emit)
         if t.op == "delete":
             if hits_prot: return _deny(ctx, f"Deleting protected harness file '{t.raw_target}' is forbidden.", f"{cli} doctor", "GUARD-HARNESS-DELETE", emit)
             if hits_state: return _ask(ctx, f"Deleting harness state '{t.raw_target}' requires explicit user approval.", "GUARD-STATE-DELETE", emit)
         main_rels = [normalize_rel_path(r).lower() for p in t.resolved_paths for r in _rel_to_any(p, (ctx.main_project_root,))]
-        if t.op in ("write", "delete") and any(mr == "agents.md" for mr in main_rels):
+        if t.op in ("write", "delete") and (any(mr == "agents.md" for mr in main_rels) or (t.has_glob and any(_glob_hits(c, "agents.md") for c in cands))):
             return _ask(ctx, "Modifying root AGENTS.md from shell requires explicit user approval.", "GUARD-ROOT-AGENTS-SHELL", emit)
     return None
 def _is_dirty_tree(workspace: Path) -> bool:
@@ -219,8 +237,7 @@ def _evaluate_pr_or_merge_gate(ctx: HarnessContext, target_ctx: HarnessContext, 
             if isinstance(cc, bool) or not isinstance(cc, int) or isinstance(ic, bool) or not isinstance(ic, int):
                 return _deny(ctx, "Tampered pr-review-pass.json finding counts.", f"{cli} pre-pr-run", "GUARD-PR-TAMPER", emit)
             if isinstance(pr_data.get("allowedFiles"), list):
-                allow_set = {normalize_rel_path(str(x)) for x in pr_data["allowedFiles"]}
-                outside = [f for f in diff_files if not f.startswith("docs/walkthroughs/") and f != "docs/parking-lot.md" and f not in allow_set]
+                allow_set = {normalize_rel_path(str(x)) for x in pr_data["allowedFiles"]}; outside = [f for f in diff_files if not f.startswith("docs/walkthroughs/") and f != "docs/parking-lot.md" and f not in allow_set]
                 if outside: return _deny(ctx, f"Changed file(s) outside pr-review-pass.json allowedFiles: {', '.join(outside)}.", f"{cli} pre-pr-run", "GUARD-ALLOWED-FILES", emit)
         ui_data = state_mod.read_json_file(sdir / "ui-pass.json")
         if isinstance(ui_data, dict) and isinstance(ui_data.get("scannedWebFiles"), list):
@@ -231,12 +248,11 @@ def _evaluate_pr_or_merge_gate(ctx: HarnessContext, target_ctx: HarnessContext, 
                 show = state_mod.run_git(target_ctx.workspace, ["show", f"{target_ref}:{wrel}"])
                 if show.returncode == 0 and re.search(r"\[(?:Özellik|ÜRETİLDİ\s*\|)", show.stdout):
                     return _deny(ctx, f"Walkthrough '{wrel}' contains unedited template placeholders.", f"{cli} verify-pr-stamps", "GUARD-WALKTHROUGH-PLACEHOLDER", emit)
-    vres = stamps_mod.verify_pr_stamps(target_ctx, target_branch=(branch if mode == "local" else None))
-    if vres.status == VERIFY_STATUS_STAMP_MISSING:
-        return _deny(ctx, f"PR/merge stamps incomplete ({vres.summary}).", vres.next_cmd or f"{cli} pre-pr-run", "GUARD-PR-STAMPS", emit)
+    vres = stamps_mod.verify_pr_stamps(target_ctx, target_branch=(branch if mode == "local" else None)); eval_oid = state_mod.get_head_oid(target_ctx.workspace, target_ref)
+    if vres.status == VERIFY_STATUS_STAMP_MISSING: return _deny(ctx, f"PR/merge stamps incomplete ({vres.summary}).", vres.next_cmd or f"{cli} pre-pr-run", "GUARD-PR-STAMPS", emit)
     if vres.status == VERIFY_STATUS_BUDGET_EXCEEDED:
-        return _ask(ctx, f"Track file/LOC budget exceeded ({vres.summary}); explicit user approval required.", "GUARD-BUDGET-EXCEEDED", emit, pr_mode=mode, pr_branch=branch, pr_ws=target_ctx.workspace)
-    return CommandDecision(decision="allow", pr_intent_mode=mode, pr_intent_branch=branch, pr_intent_workspace=target_ctx.workspace)
+        return _ask(ctx, f"Track file/LOC budget exceeded ({vres.summary}); explicit user approval required.", "GUARD-BUDGET-EXCEEDED", emit, pr_mode=mode, pr_branch=branch, pr_ws=target_ctx.workspace, pr_oid=eval_oid)
+    return CommandDecision(decision="allow", pr_intent_mode=mode, pr_intent_branch=branch, pr_intent_workspace=target_ctx.workspace, pr_intent_head_oid=eval_oid)
 def _check_git_staging(git_inv: sp.GitInvocation, target_dir: Path, ctx: HarnessContext, emit: bool) -> Optional[CommandDecision]:
     sub, args = git_inv.subcommand, git_inv.subcommand_args
     if sub not in ("add", "commit"): return None
@@ -270,11 +286,9 @@ def _check_git_staging(git_inv: sp.GitInvocation, target_dir: Path, ctx: Harness
             if force_add: return _deny(ctx, stage_msg, "git status", "GUARD-STAGE-OUTPUTS", emit)
             continue
         cand = Path(p) if os.path.isabs(p) else (target_dir / p)
-        if any(_is_forbidden_rel(r) for r in (_rel_to_any(cand, (wt_top, t_ctx.main_project_root)) or [normalize_rel_path(p)])):
-            return _deny(ctx, stage_msg, "git status", "GUARD-STAGE-OUTPUTS", emit)
+        if any(_is_forbidden_rel(r) for r in (_rel_to_any(cand, (wt_top, t_ctx.main_project_root)) or [normalize_rel_path(p)])): return _deny(ctx, stage_msg, "git status", "GUARD-STAGE-OUTPUTS", emit)
     if sub == "commit" and not pos:
-        staged = state_mod.run_git(wt_top, ["diff", "--cached", "--name-only"])
-        bad_s = [ln.strip() for ln in staged.stdout.splitlines() if ln.strip() and _is_forbidden_rel(ln.strip())] if staged.returncode == 0 else []
+        staged = state_mod.run_git(wt_top, ["diff", "--cached", "--name-only"]); bad_s = [ln.strip() for ln in staged.stdout.splitlines() if ln.strip() and _is_forbidden_rel(ln.strip())] if staged.returncode == 0 else []
         if bad_s: return _deny(ctx, f"Staged harness output '{bad_s[0]}' cannot be committed.", f"git rm --cached {bad_s[0]}", "GUARD-STAGE-OUTPUTS", emit)
     if broad:
         def _is_excl(probe: str) -> bool:
@@ -305,17 +319,14 @@ def _check_git_protected_refs(git_inv: sp.GitInvocation, ctx: HarnessContext, em
         gd_res = _run_git_target(tdir, git_inv.git_dir, ["rev-parse", "--git-common-dir"]); rem_res = _run_git_target(tdir, git_inv.git_dir, ["remote"])
         inspect_ok, branch = (gd_res.returncode == 0), (b_res.stdout.strip() if b_res.returncode == 0 else ""); on_prot = branch.lower() in PROTECTED_BRANCHES
         raw_cd = gd_res.stdout.strip() if inspect_ok else ""; common_dir = (Path(raw_cd) if os.path.isabs(raw_cd) else (tdir / raw_cd)).resolve() if raw_cd else None
-        rnames = frozenset(("origin", "upstream", *(ln.strip().lower() for ln in (rem_res.stdout.splitlines() if rem_res.returncode == 0 else ()) if ln.strip())))
-        st_dec = _check_git_staging(git_inv, tdir, ctx, emit)
+        rnames = frozenset(("origin", "upstream", *(ln.strip().lower() for ln in (rem_res.stdout.splitlines() if rem_res.returncode == 0 else ()) if ln.strip()))); st_dec = _check_git_staging(git_inv, tdir, ctx, emit)
         if st_dec is not None: return st_dec
-        if sub == "commit" and on_prot:
-            return _deny(ctx, f"Direct commit on protected branch '{branch}' is forbidden.", "git switch -c feat/topic", "git_commit_on_protected", emit)
+        if sub == "commit" and on_prot: return _deny(ctx, f"Direct commit on protected branch '{branch}' is forbidden.", "git switch -c feat/topic", "git_commit_on_protected", emit)
         if sub == "push":
             if any(a in ("--all", "--branches", "--mirror") for a in args if a != "--"):
                 return _deny(ctx, "Broad 'git push --all/--branches/--mirror' is forbidden (Direct push to main/master blocked).", "git push -u origin HEAD", "git_push_to_protected", emit)
             pos = _git_pos(args, ("-o",), ("--repo", "--push-option", "--receive-pack", "--exec")); refspecs = pos[1:] if pos else []
-            if not refspecs and (on_prot or not inspect_ok):
-                return _deny(ctx, "Direct push to main/master while on protected branch is blocked.", "git switch -c feat/topic", "git_push_to_protected", emit)
+            if not refspecs and (on_prot or not inspect_ok): return _deny(ctx, "Direct push to main/master while on protected branch is blocked.", "git switch -c feat/topic", "git_push_to_protected", emit)
             for rs in refspecs:
                 clean = rs.lstrip("+")
                 if clean == ":" and (on_prot or not inspect_ok):
@@ -339,12 +350,13 @@ def _check_git_protected_refs(git_inv: sp.GitInvocation, ctx: HarnessContext, em
                     if a.startswith("-"): idx += 1; continue
                 pos.append(a); idx += 1
             if on_prot or not inspect_ok:
-                if ff_mode != "ff-only" or len(pos) != 1:
-                    return _deny(ctx, "Non-ff-only git merge into main/master/trunk is forbidden.", "git merge --ff-only <branch>", "git_merge_non_ff", emit)
+                if ff_mode != "ff-only" or len(pos) != 1: return _deny(ctx, "Non-ff-only git merge into main/master/trunk is forbidden.", "git merge --ff-only <branch>", "git_merge_non_ff", emit)
                 mref = pos[0]; m_rem = re.match(r"^(?:refs/remotes/)?([^/]+)/(main|master|trunk)$", mref, re.IGNORECASE)
                 if m_rem:
                     rem_n, prot_n = m_rem.group(1), m_rem.group(2)
                     if prot_n not in PROTECTED_BRANCHES: return _deny(ctx, f"Case-variant protected ref '{mref}' is forbidden.", "git status", "git_merge_non_ff", emit)
+                    if rem_n != "origin":
+                        return _deny(ctx, f"Remote-tracking fast-forward merge into '{branch}' is restricted to pinned 'origin' remote (got '{rem_n}').", "git remote -v", "git_pull_local_or_fake_remote", emit)
                     if _run_git_target(tdir, git_inv.git_dir, ["show-ref", "--verify", "--quiet", f"refs/heads/{rem_n}/{prot_n}"]).returncode == 0:
                         return _deny(ctx, f"Local branch 'refs/heads/{rem_n}/{prot_n}' shadows remote-tracking ref.", f"git branch -D {rem_n}/{prot_n}", "git_pull_local_or_fake_remote", emit)
                     sym = _run_git_target(tdir, git_inv.git_dir, ["rev-parse", "--symbolic-full-name", mref])
@@ -363,6 +375,14 @@ def _check_git_protected_refs(git_inv: sp.GitInvocation, ctx: HarnessContext, em
             pos = _git_pos(args, ("-t", "-m"), ("--mirror",))
             if len(pos) >= 3 and pos[0] in ("add", "set-url") and any(_is_local_or_same_repo_url(u, tdir, common_dir, is_remote_url=True) for u in pos[2:]):
                 return _deny(ctx, f"Adding or pointing git remote '{pos[1]}' to local/fake repository is forbidden.", "git remote -v", "git_pull_local_or_fake_remote", emit)
+            if pos and pos[0] in ("add", "set-url", "rename", "remove", "rm"):
+                return _ask(ctx, f"Mutating git remote configuration ('git remote {pos[0]}') requires explicit user approval.", "GUARD-GIT-REMOTE-MUTATE", emit)
+        elif sub == "clean":
+            is_dry = any(a in ("-n", "--dry-run") or (a.startswith("-") and not a.startswith("--") and "n" in a[1:]) for a in args if a != "--")
+            has_x = any(a == "--ignored" or a.startswith("--ignored=") or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "xX")) for a in args if a != "--")
+            excl_h = any(a in ("--exclude=.harness", "--exclude=.harness/", "-e.harness") or (a in ("-e", "--exclude") and i_c + 1 < len(args) and args[i_c + 1].rstrip("/") == ".harness") for i_c, a in enumerate(args))
+            if has_x and not is_dry and not excl_h:
+                return _deny(ctx, "git clean with -x/-X would delete gitignored '.harness/' directory; exclude .harness explicitly.", "git clean -fd -e .harness", "GUARD-HARNESS-DELETE", emit)
         elif sub in ("pull", "fetch"):
             pos = _git_pos(args, ("-s", "-X", "-j", "-o"), ("--strategy", "--strategy-option", "--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--jobs", "--server-option", "--negotiation-tip", "--upload-pack"))
             for i_a, a in enumerate(args):
@@ -370,13 +390,11 @@ def _check_git_protected_refs(git_inv: sp.GitInvocation, ctx: HarnessContext, em
                     rm_v = a.split("=", 1)[1] if "=" in a else args[i_a + 1]
                     if ":" in rm_v and _is_protected_ref(rm_v.split(":", 1)[1], rnames):
                         return _deny(ctx, f"git {sub} --refmap targeting protected ref is forbidden.", "git fetch origin", "git_fetch_refspec_to_protected", emit)
-            if "--update-head-ok" in args and (on_prot or not inspect_ok):
-                return _deny(ctx, f"git {sub} --update-head-ok on protected branch is forbidden.", "git fetch origin", "git_fetch_refspec_to_protected", emit)
+            if "--update-head-ok" in args and (on_prot or not inspect_ok): return _deny(ctx, f"git {sub} --update-head-ok on protected branch is forbidden.", "git fetch origin", "git_fetch_refspec_to_protected", emit)
             for rs in pos[1:]:
                 if ":" in rs:
                     dst = rs.split(":", 1)[1]
-                    if _is_protected_ref(dst, rnames) or "*" in dst:
-                        return _deny(ctx, f"git {sub} writing directly to protected ref ('{rs}') is forbidden.", "git fetch origin", "git_fetch_refspec_to_protected", emit)
+                    if _is_protected_ref(dst, rnames) or "*" in dst: return _deny(ctx, f"git {sub} writing directly to protected ref ('{rs}') is forbidden.", "git fetch origin", "git_fetch_refspec_to_protected", emit)
             if sub == "pull" and (on_prot or not inspect_ok):
                 ff_mode, has_rebase = "default", False
                 for a in args:
@@ -384,19 +402,18 @@ def _check_git_protected_refs(git_inv: sp.GitInvocation, ctx: HarnessContext, em
                     if a == "--ff-only": ff_mode = "ff-only"
                     elif a in ("--no-ff", "--ff", "--squash"): ff_mode = a
                     elif a in ("-r", "--rebase") or a.startswith("--rebase="): has_rebase = True
-                if ff_mode != "ff-only" or has_rebase:
-                    return _deny(ctx, "git pull on protected branch requires --ff-only without --rebase.", "git pull --ff-only origin main", "git_pull_local_or_fake_remote", emit)
+                if ff_mode != "ff-only" or has_rebase: return _deny(ctx, "git pull on protected branch requires --ff-only without --rebase.", "git pull --ff-only origin main", "git_pull_local_or_fake_remote", emit)
                 rem = pos[0] if pos else "origin"
                 if _is_local_or_same_repo_url(rem, tdir, common_dir):
                     return _deny(ctx, f"git pull from local path '{rem}' into protected branch is forbidden.", "git pull --ff-only origin main", "git_pull_local_or_fake_remote", emit)
+                if rem != "origin": return _deny(ctx, f"git pull on protected branch is restricted to pinned 'origin' remote (got '{rem}').", "git pull --ff-only origin main", "git_pull_local_or_fake_remote", emit)
                 u_res = _run_git_target(tdir, git_inv.git_dir, ["remote", "get-url", rem])
                 if u_res.returncode != 0 or _is_local_or_same_repo_url(u_res.stdout.strip(), tdir, common_dir, is_remote_url=True):
                     return _deny(ctx, f"git pull from unverified or local-backed remote '{rem}' is forbidden.", "git remote -v", "git_pull_local_or_fake_remote", emit)
                 for rs in pos[1:]:
                     if any(_clean_ref_short(p) not in PROTECTED_BRANCHES for p in rs.lstrip("+").split(":", 1) if p):
                         return _deny(ctx, f"git pull of non-protected ref '{rs}' into '{branch}' is forbidden.", "git pull --ff-only origin main", "git_pull_local_or_fake_remote", emit)
-        elif sub == "reset" and on_prot:
-            return _deny(ctx, f"git reset on protected branch '{branch}' is forbidden.", "git restore --staged .", "git_reset_rebase_update_ref", emit)
+        elif sub == "reset" and on_prot: return _deny(ctx, f"git reset on protected branch '{branch}' is forbidden.", "git restore --staged .", "git_reset_rebase_update_ref", emit)
         elif sub == "rebase":
             pos = _git_pos(args, ("-s", "-X", "-x", "-S", "-C"), ("--onto", "--strategy", "--strategy-option", "--exec", "--gpg-sign", "--empty"))
             t_br = (pos[0] if ("--root" in args and pos) else (pos[1] if len(pos) >= 2 else ""))
@@ -404,8 +421,7 @@ def _check_git_protected_refs(git_inv: sp.GitInvocation, ctx: HarnessContext, em
                 return _deny(ctx, "git rebase targeting protected branch main/master/trunk is forbidden.", "git switch feat/topic", "git_reset_rebase_update_ref", emit)
         elif sub == "update-ref":
             pos = _git_pos(args, ("-m",), ())
-            if "--stdin" in args or (pos and _is_protected_ref(pos[0], rnames)):
-                return _deny(ctx, "git update-ref on protected ref or HEAD is forbidden.", "git status", "git_reset_rebase_update_ref", emit)
+            if "--stdin" in args or (pos and _is_protected_ref(pos[0], rnames)): return _deny(ctx, "git update-ref on protected ref or HEAD is forbidden.", "git status", "git_reset_rebase_update_ref", emit)
         elif sub == "branch":
             pos = _git_pos(args, ("-u",), ("--set-upstream-to", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format", "--color", "--abbrev"))
             mut = any(a in ("-f", "--force", "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy") or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "fdDmMcC")) for a in args if a != "--")
@@ -415,8 +431,7 @@ def _check_git_protected_refs(git_inv: sp.GitInvocation, ctx: HarnessContext, em
             if not mut and not ro and pos and _is_bad_local_branch_name(pos[0], rnames):
                 return _deny(ctx, f"Creating protected or remote-shadowing local branch '{pos[0]}' is forbidden.", "git switch -c feat/topic", "git_branch_force_or_checkout_B_switch_C", emit)
         elif sub in ("checkout", "switch"):
-            shorts = ("-b", "-B") if sub == "checkout" else ("-c", "-C"); longs = ("--orphan",) if sub == "checkout" else ("--create", "--force-create", "--orphan")
-            c_chars = "bB" if sub == "checkout" else "cC"; idx = 0
+            shorts = ("-b", "-B") if sub == "checkout" else ("-c", "-C"); longs = ("--orphan",) if sub == "checkout" else ("--create", "--force-create", "--orphan"); c_chars = "bB" if sub == "checkout" else "cC"; idx = 0
             while idx < len(args):
                 a = args[idx]
                 if a == "--": break
@@ -471,8 +486,7 @@ def _extract_harness_cli_args(argv: list[str]) -> Optional[list[str]]:
             if a == "-m" or (a.startswith("-") and not a.startswith("--") and a.endswith("m")):
                 if idx + 1 < len(argv) and any(argv[idx + 1] == m or argv[idx + 1].endswith("." + m) for m in ("harness", "harness_core")): return argv[idx + 2 :]
                 return None
-            if a.startswith("-") and not a.startswith("--") and "m" in a[1:]:
-                mod = a[1:].split("m", 1)[1]; return argv[idx + 1 :] if any(mod == m or mod.endswith("." + m) for m in ("harness", "harness_core")) else None
+            if a.startswith("-") and not a.startswith("--") and "m" in a[1:]: mod = a[1:].split("m", 1)[1]; return argv[idx + 1 :] if any(mod == m or mod.endswith("." + m) for m in ("harness", "harness_core")) else None
             if a.startswith("-"): idx += 1; continue
             return argv[idx + 1 :] if os.path.basename(a) in ("harness.py", "harness_core.py") else None
     return None
@@ -513,21 +527,19 @@ def _check_harness_cli(seg: sp.ParsedSegment, ctx: HarnessContext, conv_state: O
         if not inner: return None
         if any(ch in inner[0] for ch in (" ", "\t", "\n", ";", "|", "&", "`", "$", "(", ")", "<", ">", '"', "'")):
             return _deny(ctx, "Blocked shell command string passed as executable name to harness quiet.", "git status", "GUARD-QUIET-BYPASS", emit)
-        inner_dec = evaluate_command(" ".join(shlex.quote(x) for x in inner), t_ctx, conv_state=conv_state, is_second_pass=True, base_cwd=seg.cwd)
-        if inner_dec.decision != "allow":
-            return _deny(ctx, f"Blocked command wrapped inside harness quiet ({inner_dec.reason or inner_dec.decision}).", "git status", inner_dec.rule_id or "GUARD-QUIET-BYPASS", emit)
+        for cand_in in dict.fromkeys((" ".join(shlex.quote(x) for x in inner), " ".join(inner))):
+            inner_dec = evaluate_command(cand_in, t_ctx, conv_state=conv_state, is_second_pass=True, base_cwd=seg.cwd)
+            if inner_dec.decision != "allow": return _deny(ctx, f"Blocked command wrapped inside harness quiet ({inner_dec.reason or inner_dec.decision}).", "git status", inner_dec.rule_id or "GUARD-QUIET-BYPASS", emit)
         return None
     opts, bad_opt = _parse_harness_opts(sub, rest)
     if bad_opt: return _deny(ctx, f"Unrecognized or ambiguous option passed to 'harness.py {sub}'.", f"{cli} {sub} --help", "GUARD-HARNESS-CLI-OPT", emit)
     if "--help" in opts: return None
-    if sub == "evolve" and ("--apply" in opts or "--rollback" in opts):
-        return _ask(ctx, "Applying or rolling back harness self-evolution requires explicit user approval.", "GUARD-EVOLVE-APPLY", emit)
+    if sub == "evolve" and ("--apply" in opts or "--rollback" in opts): return _ask(ctx, "Applying or rolling back harness self-evolution requires explicit user approval.", "GUARD-EVOLVE-APPLY", emit)
     if sub in ("doctor", "harness-doctor.sh") and "--fix" in opts and "--dry-run" not in opts and opts.get("--only") in (None, "config"):
         return _ask(ctx, "doctor --fix modifying .harness/config.json requires explicit user approval.", "GUARD-DOCTOR-CONFIG", emit)
     if sub == "pr-review-reset" or "--reset-rounds" in opts or "--circuit-breaker-override" in opts:
         return _ask(ctx, "Resetting review rounds or overriding circuit breaker requires explicit user approval.", "GUARD-CIRCUIT-BREAKER", emit)
-    if "--record-stdin" in opts or "--record-file" in opts:
-        return _ask(ctx, "Manual review verdict injection (--record-stdin/--record-file) requires explicit user approval.", "GUARD-MANUAL-VERDICT", emit)
+    if "--record-stdin" in opts or "--record-file" in opts: return _ask(ctx, "Manual review verdict injection (--record-stdin/--record-file) requires explicit user approval.", "GUARD-MANUAL-VERDICT", emit)
     if sub in ("pr-review", "pr-review-stamp") and (opts.get("--verdict") or "").strip().upper() == "PASS":
         return _ask(ctx, "Manual 'pr-review --verdict PASS' stamping requires explicit user approval.", "GUARD-MANUAL-PR-PASS", emit)
     if sub == "mutation":
@@ -535,15 +547,12 @@ def _check_harness_cli(seg: sp.ParsedSegment, ctx: HarnessContext, conv_state: O
         thr_s = opts.get("--threshold")
         if thr_s is not None:
             min_thr = max(70, int(t_ctx.config.get("mutationThreshold", 70)))
-            if not thr_s.lstrip("-").isdigit() or int(thr_s) < min_thr:
-                return _ask(ctx, f"Lowering mutation threshold below {min_thr} requires explicit user approval.", "GUARD-MUTATION-THRESHOLD", emit)
+            if not thr_s.lstrip("-").isdigit() or int(thr_s) < min_thr: return _ask(ctx, f"Lowering mutation threshold below {min_thr} requires explicit user approval.", "GUARD-MUTATION-THRESHOLD", emit)
     if sub in ("review", "external-review", "pre-pr-run"):
-        kind, sdir = (opts.get("--kind") or "pre-pr").strip(), t_ctx.branch_state_dir
-        a_step, wf_exec = state_mod.read_json_file(sdir / "agent-step.json"), state_mod.read_json_file(sdir / "workflow-executed.json")
+        kind, sdir = (opts.get("--kind") or "pre-pr").strip(), t_ctx.branch_state_dir; a_step, wf_exec = state_mod.read_json_file(sdir / "agent-step.json"), state_mod.read_json_file(sdir / "workflow-executed.json")
         has_wf = isinstance(wf_exec, dict) and wf_exec.get("kind") in (kind, None); has_as = isinstance(a_step, dict) and a_step.get("kind") in (kind, None)
         resume_cmd = f"{cli} pre-pr-run --resume" if sub == "pre-pr-run" else f"{cli} review --kind {kind} --resume"
-        if "--agent-step-failed" in opts and has_wf:
-            return _deny(ctx, "Verdict-shopping blocked: workflow-executed.json already exists; cannot mark agent step failed.", resume_cmd, "GUARD-VERDICT-SHOPPING", emit)
+        if "--agent-step-failed" in opts and has_wf: return _deny(ctx, "Verdict-shopping blocked: workflow-executed.json already exists; cannot mark agent step failed.", resume_cmd, "GUARD-VERDICT-SHOPPING", emit)
         if (has_as or has_wf) and "--resume" not in opts and not ("--agent-step-failed" in opts and not has_wf):
             return _deny(ctx, f"Unconsumed agent-step/workflow verdict exists for '{kind}'; resume it instead of starting a new round.", resume_cmd, "GUARD-UNCONSUMED-AGENT-STEP", emit)
         mr_raw = opts.get("--max-rounds"); mr_val: Optional[int] = int(mr_raw) if (mr_raw is not None and mr_raw.isdigit()) else None
@@ -610,10 +619,8 @@ def _origin_repo_slug(workspace: Path) -> str:
 def _detect_auto_quiet_label(parsed: sp.ParsedCommand, ctx: HarnessContext) -> Optional[str]:
     if len(parsed.segments) != 1: return None
     seg = parsed.segments[0]
-    if not seg.argv or seg.redirects or seg.in_pipeline or seg.has_heredoc_stdin or _extract_harness_cli_args(seg.argv) is not None or any(a in ("--watch", "--interactive", "-i") for a in seg.argv[1:]):
-        return None
-    cb, args = os.path.basename(seg.argv[0]), seg.argv[1:]
-    extra_bins = {os.path.basename(str(b)) for b in (ctx.config.get("shield", {}).get("quietAutoWrapExtraBins") or []) if str(b).strip()}
+    if not seg.argv or seg.redirects or seg.in_pipeline or seg.has_heredoc_stdin or _extract_harness_cli_args(seg.argv) is not None or any(a in ("--watch", "--interactive", "-i") for a in seg.argv[1:]): return None
+    cb, args = os.path.basename(seg.argv[0]), seg.argv[1:]; extra_bins = {os.path.basename(str(b)) for b in (ctx.config.get("shield", {}).get("quietAutoWrapExtraBins") or []) if str(b).strip()}
     if cb in ("pytest", "py.test") or (cb in ("python", "python3") and len(args) >= 2 and args[0] == "-m" and args[1] in ("unittest", "pytest")): return "test"
     if cb in NOISY_NPM_BINS and args:
         s0 = args[0]
@@ -633,16 +640,13 @@ def evaluate_command(
     seed_env = {k: v for k, v in os.environ.items() if k == "IMPECCABLE_LIVE_COPY_AGENT" or k.startswith("HARNESS_")}
     try: parsed = sp.analyze_shell_command(command, eff_cwd, base_env=seed_env)
     except sp.ShellSecurityError as exc:
-        err_s = str(exc)
-        rid = "git_c_core_hooksPath_or_GIT_CONFIG_env" if any(x in err_s.lower() for x in ("git_config", "hookspath", "git -c", "git config")) else "GUARD-SHELL-PARSER"
+        err_s = str(exc); rid = "git_c_core_hooksPath_or_GIT_CONFIG_env" if any(x in err_s.lower() for x in ("git_config", "hookspath", "git -c", "git config")) else "GUARD-SHELL-PARSER"
         return _deny(eff_ctx, err_s, "git status", rid, emit)
-    first_ask: Optional[CommandDecision] = None; pr_intent: Optional[CommandDecision] = None; saw_branch_switch = saw_symlink = saw_repo_mutation = saw_gated_pr_merge = False
-    compound_toctou_reason = ""
+    first_ask: Optional[CommandDecision] = None; pr_intent: Optional[CommandDecision] = None; saw_branch_switch = saw_symlink = saw_repo_mutation = saw_gated_pr_merge = False; compound_toctou_reason = ""
     for seg in parsed.segments:
         cb = os.path.basename(seg.argv[0]) if seg.argv else ""; has_seg_writes = any(t.op in ("write", "delete") for t in seg.file_touches)
         if saw_symlink and has_seg_writes: compound_toctou_reason = compound_toctou_reason or "Chaining 'ln' before file writes in a compound command is forbidden."
-        if saw_gated_pr_merge and (has_seg_writes or cb in AUDITOR_MUTATING_BINS):
-            compound_toctou_reason = compound_toctou_reason or "Chaining file mutations after gated PR/merge is forbidden."
+        if saw_gated_pr_merge and (has_seg_writes or cb in AUDITOR_MUTATING_BINS): compound_toctou_reason = compound_toctou_reason or "Chaining file mutations after gated PR/merge is forbidden."
         for dec in (_check_file_touches(seg, eff_ctx, emit), (_check_harness_cli(seg, eff_ctx, conv_state, emit) if seg.argv else None), (_check_pkg_mobile_and_auditor(seg, eff_ctx, conv_state, emit) if seg.argv else None)):
             if dec is not None:
                 if dec.decision == "deny": return dec
@@ -658,8 +662,7 @@ def evaluate_command(
             if gsub == "merge" and not any(a in ("--abort", "--quit") for a in git_inv.subcommand_args):
                 if saw_repo_mutation: compound_toctou_reason = compound_toctou_reason or "Chaining state/ref mutations with 'git merge' is forbidden; run merge standalone."
                 saw_gated_pr_merge = True
-            elif saw_gated_pr_merge and (gsub in GIT_MUTATING_SUBS or gsub == "branch"):
-                compound_toctou_reason = compound_toctou_reason or "Chaining mutating git operations after gated PR/merge is forbidden."
+            elif saw_gated_pr_merge and (gsub in GIT_MUTATING_SUBS or gsub == "branch"): compound_toctou_reason = compound_toctou_reason or "Chaining mutating git operations after gated PR/merge is forbidden."
             g_dec = _check_git_protected_refs(git_inv, eff_ctx, emit)
             if g_dec is not None:
                 if g_dec.decision == "deny": return g_dec
@@ -667,21 +670,23 @@ def evaluate_command(
                 elif g_dec.pr_intent_mode: pr_intent = g_dec
             is_path_only_co = gsub == "checkout" and bool(git_inv.subcommand_args) and git_inv.subcommand_args[0] == "--"
             if gsub in ("switch", "checkout") and not is_path_only_co: saw_branch_switch = saw_repo_mutation = True
-            elif gsub in GIT_MUTATING_SUBS or (gsub == "branch" and not any(a in ("-l", "--list", "-a", "--all", "--show-current") for a in git_inv.subcommand_args)):
-                saw_repo_mutation = True
+            elif gsub in GIT_MUTATING_SUBS or (gsub == "branch" and not any(a in ("-l", "--list", "-a", "--all", "--show-current") for a in git_inv.subcommand_args)): saw_repo_mutation = True
         if cb == "gh":
             gh_info = sp.parse_gh_invocation(seg.argv, seg.arg_dynamic)
             if gh_info.get("kind") == "pr_create":
-                if saw_branch_switch or saw_repo_mutation:
-                    compound_toctou_reason = compound_toctou_reason or "Chaining commit/branch/file mutations with 'gh pr create' is forbidden; commit and verify stamps first."
+                if saw_branch_switch or saw_repo_mutation: compound_toctou_reason = compound_toctou_reason or "Chaining commit/branch/file mutations with 'gh pr create' is forbidden; commit and verify stamps first."
                 saw_gated_pr_merge = True
                 for c_dir in seg.candidate_cwds:
-                    t_ctx = _target_ctx_for(eff_ctx, c_dir); repo_ovr = str(gh_info.get("repo") or "").strip().lower().rstrip("/")
-                    if repo_ovr.endswith(".git"): repo_ovr = repo_ovr[:-4]
-                    if repo_ovr and repo_ovr != _origin_repo_slug(t_ctx.workspace):
-                        return _deny(eff_ctx, f"PR creation blocked: '--repo {gh_info.get('repo')}' does not match current repository origin.", "gh pr create --fill", "GUARD-PR-REPO-OVERRIDE", emit)
+                    t_ctx = _target_ctx_for(eff_ctx, c_dir); raw_repo_ovr = str(gh_info.get("repo") or seg.effective_env.get("GH_REPO") or os.environ.get("GH_REPO") or "").strip().lower().rstrip("/")
+                    if raw_repo_ovr.startswith("github.com/"): raw_repo_ovr = raw_repo_ovr[len("github.com/") :]
+                    if raw_repo_ovr.endswith(".git"): raw_repo_ovr = raw_repo_ovr[:-4]
+                    gh_host = str(seg.effective_env.get("GH_HOST") or os.environ.get("GH_HOST") or "").strip().lower()
+                    if (gh_host and gh_host != "github.com") or (raw_repo_ovr and raw_repo_ovr != _origin_repo_slug(t_ctx.workspace)):
+                        return _deny(eff_ctx, f"PR creation blocked: repo/host override '{raw_repo_ovr or gh_host}' does not match current repository origin.", "gh pr create --fill", "GUARD-PR-REPO-OVERRIDE", emit)
                     if t_ctx.branch.lower() in (*PROTECTED_BRANCHES, "head"):
                         return _deny(eff_ctx, f"PR creation blocked: cannot run 'gh pr create' from '{t_ctx.branch}'.", "git switch -c feat/topic", "GUARD-PR-FROM-MAIN", emit)
+                    base_ovr = str(gh_info.get("base") or "").strip()
+                    if base_ovr and base_ovr == t_ctx.branch: return _deny(eff_ctx, f"PR creation blocked: '--base {base_ovr}' cannot equal head branch.", "gh pr create --fill", "GUARD-PR-HEAD-MISMATCH", emit)
                     head_ovr = str(gh_info.get("head") or "").strip()
                     if head_ovr:
                         h_br = head_ovr.split(":", 1)[-1].strip()
@@ -693,6 +698,7 @@ def evaluate_command(
                     else: pr_intent = pr_dec
         if cb == "ln": saw_symlink = True
         if has_seg_writes: saw_repo_mutation = True
+    if saw_gated_pr_merge and len(parsed.segments) > 1: compound_toctou_reason = compound_toctou_reason or "Gated 'git merge' / 'gh pr create' must run as a standalone single-segment command."
     if compound_toctou_reason: return _deny(eff_ctx, compound_toctou_reason, "git status", "GUARD-COMPOUND-TOCTOU", emit)
     if first_ask is not None: return first_ask
     base_allow = pr_intent if pr_intent is not None else CommandDecision(decision="allow")
@@ -703,7 +709,6 @@ def evaluate_command(
             if (state_mod.read_json_file(eff_ctx.state_root / "runtime-capabilities.json") or {}).get("preToolUseOverwriteSupported") is False:
                 return _deny(eff_ctx, "Noisy build/test command must run via harness quiet.", wrapped, "GUARD-AUTO-QUIET-FALLBACK", emit)
             second = evaluate_command(wrapped, eff_ctx, conv_state=conv_state, is_second_pass=True, base_cwd=eff_cwd)
-            if second.decision != "allow":
-                return _deny(eff_ctx, f"Auto-quiet second-pass security validation failed ({second.reason or second.decision}).", cli, "GUARD-AUTO-QUIET-SECOND-PASS", emit)
+            if second.decision != "allow": return _deny(eff_ctx, f"Auto-quiet second-pass security validation failed ({second.reason or second.decision}).", cli, "GUARD-AUTO-QUIET-SECOND-PASS", emit)
             return CommandDecision(decision="allow", overwrite_command=wrapped)
     return base_allow

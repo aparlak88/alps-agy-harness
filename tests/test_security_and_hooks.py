@@ -12,13 +12,11 @@ def _git_env() -> dict[str, str]:
         "GIT_COMMITTER_NAME": "Harness Test", "GIT_COMMITTER_EMAIL": "harness@test.local",
     }
 def _make_hermetic_dir(prefix: str = "sec") -> Path:
-    base = REPO_ROOT / ".harness" / "cache" / "test-workspaces"; base.mkdir(parents=True, exist_ok=True); target = base / f"{prefix}-{uuid.uuid4().hex[:8]}"
-    target.mkdir(parents=True, exist_ok=True); return target
+    base = REPO_ROOT / ".harness" / "cache" / "test-workspaces"; base.mkdir(parents=True, exist_ok=True); target = base / f"{prefix}-{uuid.uuid4().hex[:8]}"; target.mkdir(parents=True, exist_ok=True); return target
 def _make_hermetic_repo(prefix: str = "repo", branch: str = "main") -> Path:
     ws = _make_hermetic_dir(prefix); env = _git_env(); subprocess.run(["git", "init", "-b", branch], cwd=ws, env=env, check=True, capture_output=True)
     (ws / "README.md").write_text("# Init\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=ws, env=env, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "chore: init"], cwd=ws, env=env, check=True, capture_output=True); return ws
+    subprocess.run(["git", "add", "README.md"], cwd=ws, env=env, check=True, capture_output=True); subprocess.run(["git", "commit", "-m", "chore: init"], cwd=ws, env=env, check=True, capture_output=True); return ws
 class ShellAndApiSecurityParserTests(unittest.TestCase):
     """Task 1: Differential parity tests for shell_parser.py across shell, cd, git, gh, curl, and wget vectors."""
     def setUp(self) -> None:
@@ -33,13 +31,11 @@ class ShellAndApiSecurityParserTests(unittest.TestCase):
     def _eval_parser_security(self, cmd: str, cwd: Path) -> tuple[str, str]:
         from harness_lib import command_guard as cg, state as state_mod
         cache = getattr(self, "_ctx_cache", None)
-        if cache is None:
-            cache = {}; self._ctx_cache = cache
+        if cache is None: cache = {}; self._ctx_cache = cache
         key = str(cwd.resolve()); ctx = cache.get(key)
         if ctx is None:
             mount = cwd / ".agents" / "plugins" / "alps-agy-harness"; (mount / "scripts").mkdir(parents=True, exist_ok=True); cfg = cwd / ".harness" / "config.json"
-            if not cfg.is_file():
-                cfg.parent.mkdir(parents=True, exist_ok=True); cfg.write_text('{"shield":{"autoQuiet":"off"}}\n', encoding="utf-8")
+            if not cfg.is_file(): cfg.parent.mkdir(parents=True, exist_ok=True); cfg.write_text('{"shield":{"autoQuiet":"off"}}\n', encoding="utf-8")
             ctx = state_mod.build_context(plugin_root=mount, cwd=cwd); cache[key] = ctx
         dec = cg.evaluate_command(cmd, ctx); return dec.decision, dec.reason
     def test_shell_wrappers_quoting_heredocs_arithmetic_and_env_bypass_vectors(self) -> None:
@@ -50,8 +46,7 @@ class ShellAndApiSecurityParserTests(unittest.TestCase):
         subprocess.run(["git", "remote", "add", "origin", str(bare_remote)], cwd=repo, env=env, check=True)
         subprocess.run(["git", "push", "-u", "origin", "main"], cwd=repo, env=env, check=True, capture_output=True); main_repo = self._temp_repo("main-checkout")
         subprocess.run(["git", "remote", "add", "origin", str(bare_remote)], cwd=main_repo, env=env, check=True)
-        subprocess.run(["git", "checkout", "-b", "feat/x"], cwd=repo, env=env, check=True, capture_output=True); cfg_dir = self._temp_dir("curl-cfg")
-        (cfg_dir / "sub").mkdir(parents=True, exist_ok=True); cfg_files = {
+        subprocess.run(["git", "checkout", "-b", "feat/x"], cwd=repo, env=env, check=True, capture_output=True); cfg_dir = self._temp_dir("curl-cfg"); (cfg_dir / "sub").mkdir(parents=True, exist_ok=True); cfg_files = {
             "evil.cfg": 'url = "https://api.github.com/repos/o/r/pulls"\nrequest = POST\n', "glob.cfg": 'url = "https://api.github.c[o-o]m/repos/o/r/pulls"\nrequest = POST\n',
             "benign.cfg": 'url = "https://example.com/ok"\n', "post.cfg": 'request = "POST"\ndata = "{}"\n', "short-d.cfg": '-d \'{"title":"x"}\'\n',
             "var.cfg": 'variable = h=api.git\nvariable = t=hub.com\nexpand-url = "https://{{h}}{{t}}/repos/o/r/pulls"\n',
@@ -188,16 +183,14 @@ class ShellAndApiSecurityParserTests(unittest.TestCase):
             "git clone -b u https://example.com/r.git /tmp/u", "bash -c 'git status'", 'bash -c "bash -c \'bash -c \\"git status\\"\'"',
         ]
         for cmd in allow_vectors:
-            with self.subTest(allow_cmd=cmd):
-                decision, reason = self._eval_parser_security(cmd, repo); self.assertEqual(decision, "allow", msg=f"False positive on {cmd!r}: {reason}")
+            with self.subTest(allow_cmd=cmd): decision, reason = self._eval_parser_security(cmd, repo); self.assertEqual(decision, "allow", msg=f"False positive on {cmd!r}: {reason}")
     def test_virtual_cd_tracking_symlinks_conditional_guards_and_package_extraction(self) -> None:
         from harness_lib import shell_parser as sp
         base = self._temp_dir("cd-base"); sub1, sub2 = base / "sub1", base / "sub2"
         sub1.mkdir(parents=True); sub2.mkdir(parents=True)  # noqa: E702
         real_base, real_sub1, logical_sub2 = Path(os.path.realpath(str(base))), Path(os.path.realpath(str(sub1))), Path(os.path.normpath(str(sub2)))
         cwds = [cwd for _, cwd in sp.iter_command_segments_with_cwd(f"cd -P {sub1} && cd -- {sub2} && cd - && cd ~ && cd && pwd", base)]
-        self.assertEqual(cwds, [real_base, real_sub1, logical_sub2, real_sub1, Path.home(), Path.home()]); repo = self._temp_repo("cd-main")
-        wt_cd = self._temp_dir("cd-wt-root") / "wt-cd"
+        self.assertEqual(cwds, [real_base, real_sub1, logical_sub2, real_sub1, Path.home(), Path.home()]); repo = self._temp_repo("cd-main"); wt_cd = self._temp_dir("cd-wt-root") / "wt-cd"
         subprocess.run(["git", "worktree", "add", str(wt_cd), "-b", "feat/cd-bg"], cwd=repo, env=_git_env(), check=True, capture_output=True)
         (wt_cd / "sub").mkdir(parents=True); (repo / "link_to_wt").symlink_to(wt_cd / "sub")
         for stay_cmd in (
@@ -208,8 +201,7 @@ class ShellAndApiSecurityParserTests(unittest.TestCase):
             f'cd "{wt_cd}"; time cd "{repo}"; git push', f'cd "{repo}"; time -p cd "{wt_cd}"; git push',
             f'cd "{repo}/link_to_wt" && cd .. && git push', f'cd "{repo}" && cd -PL "{repo}/link_to_wt/.." && git push',
         ):
-            with self.subTest(cond_cd=stay_cmd):
-                decision, reason = self._eval_parser_security(stay_cmd, repo); self.assertEqual(decision, "deny"); self.assertIn("Direct push to main/master", reason)
+            with self.subTest(cond_cd=stay_cmd): decision, reason = self._eval_parser_security(stay_cmd, repo); self.assertEqual(decision, "deny"); self.assertIn("Direct push to main/master", reason)
         self.assertEqual(self._eval_parser_security(f'cd -LP "{repo}/link_to_wt/.." && git push', repo)[0], "allow")
         self.assertEqual(self._eval_parser_security(f'cd "{repo}/link_to_wt" && cd -P .. && git push', repo)[0], "allow")
         for argv, exp_pkgs, exp_dir in (
@@ -234,10 +226,8 @@ class CommandGuardAndRefLocksTests(unittest.TestCase):
         self._env_patch.stop()
         for p in self._cleanup: shutil.rmtree(p, ignore_errors=True)
     def _setup_project(self, prefix: str = "cg") -> tuple[Path, Path]:
-        ws = _make_hermetic_repo(prefix, branch="main"); self._cleanup.append(ws)
-        (ws / ".gitignore").write_text(".harness/\n.worktrees/\n.agents/\nAGENTS.md\n", encoding="utf-8")
-        subprocess.run(["git", "add", ".gitignore"], cwd=ws, env=_git_env(), check=True)
-        subprocess.run(["git", "commit", "-m", "chore: gitignore"], cwd=ws, env=_git_env(), check=True, capture_output=True)
+        ws = _make_hermetic_repo(prefix, branch="main"); self._cleanup.append(ws); (ws / ".gitignore").write_text(".harness/\n.worktrees/\n.agents/\nAGENTS.md\n", encoding="utf-8")
+        subprocess.run(["git", "add", ".gitignore"], cwd=ws, env=_git_env(), check=True); subprocess.run(["git", "commit", "-m", "chore: gitignore"], cwd=ws, env=_git_env(), check=True, capture_output=True)
         mount = ws / ".agents" / "plugins" / "alps-agy-harness"; (mount / "scripts").mkdir(parents=True, exist_ok=True)
         (ws / ".harness" / "state").mkdir(parents=True, exist_ok=True); (ws / ".harness" / "secrets.env").write_text("OPENROUTER_API_KEY=sk-secret\n", encoding="utf-8")
         (ws / ".harness" / "config.json").write_text('{"review":{"maxReviewRounds":2},"shield":{"autoQuiet":"on"}}\n', encoding="utf-8")
@@ -287,10 +277,8 @@ class CommandGuardAndRefLocksTests(unittest.TestCase):
         self._stamp_branch_ok(ctx_feat, wt_feat, allow_files=["app.py"], over_budget=False); ok_merge = cg.evaluate_command(f"git -C {ws} merge --ff-only feat/a", ctx_feat)
         self.assertEqual((ok_merge.decision, ok_merge.pr_intent_mode, ok_merge.pr_intent_branch), ("allow", "local", "feat/a"))
         ok_pr = cg.evaluate_command("gh pr create --fill", ctx_feat); self.assertEqual((ok_pr.decision, ok_pr.pr_intent_mode), ("allow", "remote"))
-        self._stamp_branch_ok(ctx_feat, wt_feat, allow_files=["app.py"], over_budget=True)
-        self.assertEqual(cg.evaluate_command("gh pr create --fill", ctx_feat).decision, "force_ask")
-        self.assertEqual(cg.evaluate_command("git merge --ff-only feat/a", ctx_main).decision, "force_ask")
-        self.assertEqual(cg.evaluate_command("git pull --ff-only origin main", ctx_main).decision, "allow")
+        self._stamp_branch_ok(ctx_feat, wt_feat, allow_files=["app.py"], over_budget=True); self.assertEqual(cg.evaluate_command("gh pr create --fill", ctx_feat).decision, "force_ask")
+        self.assertEqual(cg.evaluate_command("git merge --ff-only feat/a", ctx_main).decision, "force_ask"); self.assertEqual(cg.evaluate_command("git pull --ff-only origin main", ctx_main).decision, "allow")
     def test_harness_files_verdict_shopping_context7_staging_and_second_pass_quiet(self) -> None:
         from harness_lib import command_guard as cg, stamps as stamps_mod, state as state_mod
         ws, mount = self._setup_project("guards"); env = _git_env(); subprocess.run(["git", "switch", "-c", "feat/guards"], cwd=ws, env=env, check=True, capture_output=True)
@@ -322,35 +310,27 @@ class CommandGuardAndRefLocksTests(unittest.TestCase):
             with self.subTest(h_ok=ok_cmd): self.assertEqual(cg.evaluate_command(ok_cmd, ctx).decision, "allow", msg=ok_cmd)
         self.assertEqual(cg.evaluate_command(f"{cli} review --kind pre-pr --reset-rounds && git push origin main", ctx).decision, "deny"); now = state_mod.utc_now_iso()
         state_mod.atomic_write_json(ctx.branch_state_dir, "agent-step.json", {"kind": "pre-pr", "nonce": "n1", "scriptPath": "s.py", "scriptSha256": "a" * 64, "createdAt": now})
-        self.assertEqual(cg.evaluate_command(f"{cli} review --kind pre-pr", ctx).decision, "deny")
-        self.assertEqual(cg.evaluate_command(f"{cli} pre-pr-run", ctx).decision, "deny")
+        self.assertEqual(cg.evaluate_command(f"{cli} review --kind pre-pr", ctx).decision, "deny"); self.assertEqual(cg.evaluate_command(f"{cli} pre-pr-run", ctx).decision, "deny")
         self.assertEqual(cg.evaluate_command(f"{cli} review --kind pre-pr --resume", ctx).decision, "allow")
         self.assertEqual(cg.evaluate_command(f"{cli} review --kind pre-pr --agent-step-failed timeout", ctx).decision, "allow")
         state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-executed.json", {"kind": "pre-pr", "nonce": "n1", "stepIdx": 3, "scriptSha256": "a" * 64, "verdict": {"verdict": "FAIL"}, "resultSha256": "b" * 64, "verifiedAt": now})
         self.assertEqual(cg.evaluate_command(f"{cli} review --kind pre-pr --agent-step-failed nope", ctx).decision, "deny")
         (ctx.branch_state_dir / "agent-step.json").unlink(); (ctx.branch_state_dir / "workflow-executed.json").unlink()
-        self.assertEqual(cg.evaluate_command(f"{cli} quick-fix", ctx).decision, "allow")
-        stamps_mod.cmd_track(type("A", (), {"track_class": "small_change", "confidence": 0.9})(), ctx)
-        self.assertEqual(cg.evaluate_command(f"{cli} quick-fix", ctx).decision, "force_ask"); (ctx.branch_state_dir / "track.json").unlink()
-        (ws / "docs" / "superpowers" / "plans").mkdir(parents=True)
+        self.assertEqual(cg.evaluate_command(f"{cli} quick-fix", ctx).decision, "allow"); stamps_mod.cmd_track(type("A", (), {"track_class": "small_change", "confidence": 0.9})(), ctx)
+        self.assertEqual(cg.evaluate_command(f"{cli} quick-fix", ctx).decision, "force_ask"); (ctx.branch_state_dir / "track.json").unlink(); (ws / "docs" / "superpowers" / "plans").mkdir(parents=True)
         (ws / "docs" / "superpowers" / "plans" / "p.md").write_text("# Plan\n", encoding="utf-8")
         self.assertEqual(cg.evaluate_command(f"{cli} track --class quick_fix", ctx).decision, "force_ask"); shutil.rmtree(ws / "docs")
-        self.assertEqual(cg.evaluate_command("npm install zod@^3.23.0", ctx).decision, "deny")
-        stamps_mod.cmd_context7(type("A", (), {"package": "zod", "version": "3.23.8", "source": "locked"})(), ctx)
-        self.assertEqual(cg.evaluate_command("npm install zod@^3.23.0", ctx).decision, "allow")
-        self.assertEqual(cg.evaluate_command("git add -f .harness/config.json", ctx).decision, "deny")
+        self.assertEqual(cg.evaluate_command("npm install zod@^3.23.0", ctx).decision, "deny"); stamps_mod.cmd_context7(type("A", (), {"package": "zod", "version": "3.23.8", "source": "locked"})(), ctx)
+        self.assertEqual(cg.evaluate_command("npm install zod@^3.23.0", ctx).decision, "allow"); self.assertEqual(cg.evaluate_command("git add -f .harness/config.json", ctx).decision, "deny")
         self.assertEqual(cg.evaluate_command("git add ':(glob)docs/walkthroughs/*.md'", ctx).decision, "deny")
         self.assertEqual(cg.evaluate_command("adb logcat", ctx).decision, "deny"); self.assertEqual(cg.evaluate_command("adb logcat -d", ctx).decision, "allow")
-        self.assertEqual(cg.evaluate_command("xcrun simctl spawn booted log stream", ctx).decision, "deny")
-        self.assertEqual(cg.evaluate_command("xcrun simctl spawn booted log stream --last 1m", ctx).decision, "allow")
-        self.assertEqual(cg.evaluate_command("npx impeccable live", ctx).decision, "deny")
-        self.assertEqual(cg.evaluate_command("IMPECCABLE_LIVE_COPY_AGENT=chat npx impeccable live", ctx).decision, "allow")
+        self.assertEqual(cg.evaluate_command("xcrun simctl spawn booted log stream", ctx).decision, "deny"); self.assertEqual(cg.evaluate_command("xcrun simctl spawn booted log stream --last 1m", ctx).decision, "allow")
+        self.assertEqual(cg.evaluate_command("npx impeccable live", ctx).decision, "deny"); self.assertEqual(cg.evaluate_command("IMPECCABLE_LIVE_COPY_AGENT=chat npx impeccable live", ctx).decision, "allow")
         self.assertEqual(cg.evaluate_command("IMPECCABLE_LIVE_COPY_AGENT=chat env -u IMPECCABLE_LIVE_COPY_AGENT impeccable live", ctx).decision, "deny")
         self.assertEqual(cg.evaluate_command("rm README.md", ctx, conv_state={"subagentTier": "auditor"}).decision, "deny")
         self.assertEqual(cg.evaluate_command("git status", ctx, conv_state={"subagentTier": "auditor"}).decision, "allow"); q_dec = cg.evaluate_command("pytest -q tests", ctx)
         self.assertEqual(q_dec.decision, "allow"); self.assertIsNotNone(q_dec.overwrite_command); self.assertIn("quiet test -- pytest -q tests", q_dec.overwrite_command or "")
-        self.assertIsNone(cg.evaluate_command(q_dec.overwrite_command or "", ctx).overwrite_command)
-        self.assertTrue(any(m.get("kind") == "rule_hit" and m.get("source") == "hook" for m in state_mod.read_metrics(ws)))
+        self.assertIsNone(cg.evaluate_command(q_dec.overwrite_command or "", ctx).overwrite_command); self.assertTrue(any(m.get("kind") == "rule_hit" and m.get("source") == "hook" for m in state_mod.read_metrics(ws)))
 class AntigravityLifecycleHooksTests(unittest.TestCase):
     """Task 3: TDD suite for hooks.py across SessionStart, PreInvocation p95<30ms, PreToolUse, PostToolUse, and Stop."""
     def setUp(self) -> None:
@@ -359,16 +339,13 @@ class AntigravityLifecycleHooksTests(unittest.TestCase):
         self._env_patch.stop()
         for p in self._cleanup: shutil.rmtree(p, ignore_errors=True)
     def _setup_hook_project(self, prefix: str = "hk", branch: str = "main") -> tuple[Path, Path]:
-        ws = _make_hermetic_repo(prefix, branch="main"); self._cleanup.append(ws)
-        (ws / ".gitignore").write_text(".harness/\n.worktrees/\n.agents/\nAGENTS.md\n", encoding="utf-8")
-        subprocess.run(["git", "add", ".gitignore"], cwd=ws, env=_git_env(), check=True)
-        subprocess.run(["git", "commit", "-m", "chore: gitignore"], cwd=ws, env=_git_env(), check=True, capture_output=True)
+        ws = _make_hermetic_repo(prefix, branch="main"); self._cleanup.append(ws); (ws / ".gitignore").write_text(".harness/\n.worktrees/\n.agents/\nAGENTS.md\n", encoding="utf-8")
+        subprocess.run(["git", "add", ".gitignore"], cwd=ws, env=_git_env(), check=True); subprocess.run(["git", "commit", "-m", "chore: gitignore"], cwd=ws, env=_git_env(), check=True, capture_output=True)
         if branch != "main": subprocess.run(["git", "switch", "-c", branch], cwd=ws, env=_git_env(), check=True, capture_output=True)
         mount = ws / ".agents" / "plugins" / "alps-agy-harness"; (mount / "scripts").mkdir(parents=True, exist_ok=True)
         ref_dir = mount / "skills" / "spec-governance" / "references"; ref_dir.mkdir(parents=True, exist_ok=True)
         (ref_dir / "platform-contracts.md").write_text("<!-- JIT_START:dotnet -->\n.NET Clean Architecture invariant\n<!-- JIT_END:dotnet -->\n", encoding="utf-8")
-        (ws / ".harness" / "state").mkdir(parents=True, exist_ok=True); (ws / ".harness" / "secrets.env").write_text("OPENROUTER_API_KEY=sk-test\n", encoding="utf-8")
-        return ws, mount
+        (ws / ".harness" / "state").mkdir(parents=True, exist_ok=True); (ws / ".harness" / "secrets.env").write_text("OPENROUTER_API_KEY=sk-test\n", encoding="utf-8"); return ws, mount
     def _call_hook(self, ctx: object, event: str, payload: dict[str, object]) -> dict[str, object]:
         import json
         from harness_lib import hooks as hooks_mod
@@ -394,8 +371,7 @@ class AntigravityLifecycleHooksTests(unittest.TestCase):
         self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / "rules/AGENTS.md"), "Content": "x"}}}).get("decision"), "deny")
         self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / "PRODUCT.md"), "Content": "# Product\n"}}}), {})
         subprocess.run(["git", "switch", "-c", "feat/jit"], cwd=ws, env=_git_env(), check=True, capture_output=True)
-        (ws / ".harness" / "config.json").write_text('{"glossary":"on"}\n', encoding="utf-8"); ctx_f = state_mod.build_context(plugin_root=mount, cwd=ws)
-        (ws / "sec_link.txt").symlink_to(ws / ".harness" / "secrets.env")
+        (ws / ".harness" / "config.json").write_text('{"glossary":"on"}\n', encoding="utf-8"); ctx_f = state_mod.build_context(plugin_root=mount, cwd=ws); (ws / "sec_link.txt").symlink_to(ws / ".harness" / "secrets.env")
         self.assertEqual(self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "read_file", "args": {"Path": str(ws / "sec_link.txt")}}}).get("decision"), "deny")
         self.assertEqual(self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / ".harness/config.json"), "Content": "{}"}}}).get("decision"), "deny")
         self.assertEqual(self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / "README.md"), "Content": "# No glossary\n"}}}).get("decision"), "deny")
@@ -404,15 +380,13 @@ class AntigravityLifecycleHooksTests(unittest.TestCase):
         split_eval = self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "edit_file", "args": {"Path": str(ws / "Order.cs"), "Edits": [{"Target": "A", "Replacement": "ev"}, {"Target": "B", "Replacement": "al(y)"}]}}})
         self.assertEqual(split_eval.get("decision"), "deny")
         bst = self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / "ui.ts"), "Content": "s.bypassSecurityTrustHtml(x)"}}})
-        self.assertEqual(bst.get("decision"), "force_ask")
-        self.assertEqual(self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "custom_mutator", "args": {}}}).get("decision"), "force_ask")
+        self.assertEqual(bst.get("decision"), "force_ask"); self.assertEqual(self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "custom_mutator", "args": {}}}).get("decision"), "force_ask")
         self.assertEqual(self._call_hook(ctx_f, "pre-tool", {"conversationId": "c1", "toolCall": {"name": "write_file", "args": {"Path": str(ws / "Domain.cs"), "Content": "namespace App {}"}}}), {})
         pi1 = self._call_hook(ctx_f, "pre-invocation", {"conversationId": "c1", "cwd": str(ws)})
         self.assertIn(".NET Clean Architecture invariant", pi1["injectSteps"][0]["systemMessage"]["systemMessage"])  # type: ignore[index]
         samples_ms: list[float] = []
         for _ in range(40):
-            t0 = time.perf_counter(); pi_n = self._call_hook(ctx_f, "pre-invocation", {"conversationId": "c1", "cwd": str(ws)})
-            samples_ms.append((time.perf_counter() - t0) * 1000.0); self.assertEqual(pi_n, {})
+            t0 = time.perf_counter(); pi_n = self._call_hook(ctx_f, "pre-invocation", {"conversationId": "c1", "cwd": str(ws)}); samples_ms.append((time.perf_counter() - t0) * 1000.0); self.assertEqual(pi_n, {})
         samples_ms.sort(); self.assertLess(samples_ms[int(len(samples_ms) * 0.95)], 30.0)
     def test_workflow_verdict_binding_pr_lifecycle_stop_guard_and_subagent_locks(self) -> None:
         from harness_lib import stamps as stamps_mod, state as state_mod
@@ -421,16 +395,14 @@ class AntigravityLifecycleHooksTests(unittest.TestCase):
         self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "no tier tag"}}}).get("decision"), "deny")
         aud_ovr = self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "security-reviewer", "Prompt": "Audit diff"}}})
         self.assertIn("[EFFORT_PROFILE:", aud_ovr["overwrite"]["Prompt"])  # type: ignore[index]
-        wf_script = ctx.branch_state_dir / "agy-opus-workflow.py"; state_mod.atomic_write_text(wf_script, "print('opus workflow')\n")
-        s_sha = state_mod.sha256_bytes(wf_script.read_bytes())
+        wf_script = ctx.branch_state_dir / "agy-opus-workflow.py"; state_mod.atomic_write_text(wf_script, "print('opus workflow')\n"); s_sha = state_mod.sha256_bytes(wf_script.read_bytes())
         state_mod.atomic_write_json(ctx.branch_state_dir, "agent-step.json", {"kind": "pre-pr", "nonce": "nonce-77", "scriptPath": str(wf_script), "scriptSha256": s_sha, "createdAt": state_mod.utc_now_iso()})
         self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "stepIdx": 10, "toolCall": {"name": "run_workflow", "args": {"Script": "print(1)"}}}).get("decision"), "deny")
         self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "stepIdx": 10, "toolCall": {"name": "run_workflow", "args": {"ScriptPath": str(ws / "other.py")}}}).get("decision"), "deny")
         self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "stepIdx": 10, "toolCall": {"name": "run_workflow", "args": {"ScriptPath": str(wf_script)}}}), {})
         self.assertEqual(self._call_hook(ctx, "pre-tool", {"conversationId": "c2", "stepIdx": 11, "toolCall": {"name": "run_workflow", "args": {"ScriptPath": str(wf_script)}}}).get("decision"), "deny")
         from harness_lib import hooks as hooks_mod
-        verdict_obj = {"verdict": "PASS", "criticalCount": 0, "importantCount": 0, "summary": "Clean", "findings": []}
-        valid_vsha = hooks_mod.compute_verdict_sha256(verdict_obj)
+        verdict_obj = {"verdict": "PASS", "criticalCount": 0, "importantCount": 0, "summary": "Clean", "findings": []}; valid_vsha = hooks_mod.compute_verdict_sha256(verdict_obj)
         state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-verdict.json", {"nonce": "nonce-77", "stepIndex": 10, "verdict": verdict_obj, "resultSha256": valid_vsha})
         self._call_hook(ctx, "post-tool", {"conversationId": "c2", "stepIdx": 10, "error": "timeout", "toolCall": {"name": "run_workflow", "args": {"ScriptPath": str(wf_script)}}})
         self.assertFalse((ctx.branch_state_dir / "workflow-executed.json").is_file()); self.assertFalse((ctx.branch_state_dir / "workflow-verdict.json").is_file())
@@ -457,17 +429,14 @@ class AntigravityLifecycleHooksTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HARNESS_GRAPHIFY_BIN": str(mock_g)}):
             self._call_hook(ctx, "post-tool", {"conversationId": "c2", "error": "", "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge --squash"}}, "result": "Merged"})
         self.assertEqual((state_mod.read_json_file(ctx.branch_state_dir / "pr-lifecycle.json") or {}).get("status"), "closed")
-        self.assertIn("ARGS:--update --no-viz", (ws / ".harness" / "logs" / "graphify-hook.log").read_text(encoding="utf-8"))
-        other_pend = ws / ".harness" / "state" / "feat-other"
+        self.assertIn("ARGS:--update --no-viz", (ws / ".harness" / "logs" / "graphify-hook.log").read_text(encoding="utf-8")); other_pend = ws / ".harness" / "state" / "feat-other"
         state_mod.atomic_write_json(other_pend, "pr-audit-pending.json", {"branch": "feat/other", "headOid": "a" * 40, "codeTreeSha": "b" * 40, "mode": "remote", "conversationId": "c2", "timestamp": state_mod.utc_now_iso(), "stopRetries": 0})
-        st1 = self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})
-        self.assertEqual(st1.get("decision"), "continue")
+        st1 = self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "NO_TOOL_CALL", "continuationActive": False}); self.assertEqual(st1.get("decision"), "continue")
         self.assertEqual(self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "NO_TOOL_CALL", "continuationActive": True}), {})
         self.assertEqual(self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "MAX_TOKEN_BUDGET_EXCEEDED", "continuationActive": False}), {})
         self.assertEqual(self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "TERMINAL_STEP_TYPE", "continuationActive": False}), {})
         self.assertEqual(self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "", "continuationActive": False}), {})
-        st2 = self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})
-        self.assertEqual(st2.get("decision"), "continue")
+        st2 = self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "NO_TOOL_CALL", "continuationActive": False}); self.assertEqual(st2.get("decision"), "continue")
         self.assertEqual(self._call_hook(ctx, "stop", {"conversationId": "c2", "terminationReason": "NO_TOOL_CALL", "continuationActive": False}), {})
         self.assertTrue(any(m.get("kind") == "token_ledger" and m.get("event") == "pre-tool" for m in state_mod.read_metrics(ws)))
         self.assertTrue(any(m.get("kind") == "token_ledger" and m.get("event") == "stop" for m in state_mod.read_metrics(ws)))
@@ -491,8 +460,7 @@ class AntigravityLifecycleHooksTests(unittest.TestCase):
         self.assertEqual(ap.returncode, 0, msg=f"{ap.stdout}\n{ap.stderr}")
     def test_adversarial_audit_regressions_c01_through_m10(self) -> None:
         from harness_lib import command_guard as cg, stamps as stamps_mod, state as state_mod
-        ws, mount = self._setup_hook_project("hk-adv", branch="main"); env = _git_env()
-        subprocess.run(["git", "remote", "add", "origin", "https://github.com/example/proj.git"], cwd=ws, env=env, check=True)
+        ws, mount = self._setup_hook_project("hk-adv", branch="main"); env = _git_env(); subprocess.run(["git", "remote", "add", "origin", "https://github.com/example/proj.git"], cwd=ws, env=env, check=True)
         (ws / ".harness" / "config.json").write_text('{"review":{"maxReviewRounds":2},"shield":{"autoQuiet":"on"}}\n', encoding="utf-8")
         agents_txt = state_mod.render_agents_md("# Rules\n\n## User\n- Pure.", "- [AGR-001] [review] Guard.")
         (ws / "AGENTS.md").write_text(agents_txt, encoding="utf-8"); wt = _make_hermetic_dir("wt-adv") / "feat-u"; self._cleanup.append(wt.parent)
@@ -502,8 +470,7 @@ class AntigravityLifecycleHooksTests(unittest.TestCase):
         ctx_main, ctx_feat = state_mod.build_context(plugin_root=mount, cwd=ws), state_mod.build_context(plugin_root=mount, cwd=wt); cli = f"python3 {ctx_feat.cli_path}"
         for cwd_arg, cmd_arg in ((str(ws), "git merge --ff-only feat/unstamped"), (str(ws), "git reset --hard feat/unstamped"), (str(ws / ".harness"), "cat secrets.env"), ("/tmp", "git status")):
             with self.subTest(c01_cwd=cwd_arg, cmd=cmd_arg):
-                out = self._call_hook(ctx_feat, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "run_command", "args": {"Cwd": cwd_arg, "CommandLine": cmd_arg}}})
-                self.assertEqual(out.get("decision"), "deny")
+                out = self._call_hook(ctx_feat, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "run_command", "args": {"Cwd": cwd_arg, "CommandLine": cmd_arg}}}); self.assertEqual(out.get("decision"), "deny")
         adv_denies = [
             "git switch main && git merge --ff-only feat/unstamped", "git switch main && git reset --hard feat/unstamped",
             f"git branch -f feat/unstamped HEAD && git -C {ws} merge --ff-only feat/unstamped", "git commit -am x && git push && gh pr create --fill",
@@ -528,15 +495,29 @@ class AntigravityLifecycleHooksTests(unittest.TestCase):
             "git branch -f MAIN HEAD~1", "git update-ref refs/heads/MAIN HEAD", "git push . HEAD:MAIN",
             "git remote set-url origin /tmp/localfake https://github.com/example/proj.git", "git remote add loc ssh://localhost/tmp/repo",
             "git remote add scp_loc localhost:/tmp/repo", "gh pr create --head feat/other --fill", "gh pr create -R evil/other --fill",
-            f'{cli} quiet test -- "echo; git push origin main"', f"{cli} review --re",
+            "GH_REPO=evil/other gh pr create --fill", "GH_HOST=evil.example gh pr create --fill",
+            f'{cli} quiet test -- "echo; git push origin main"', f'{cli} quiet test -- echo "x; git push origin main"', f"{cli} review --re",
+            f"git fetch --update-head-ok . HEAD:feat/unstamped && git -C {ws} merge --ff-only feat/unstamped",
+            "uv run git push origin main", "npm exec -- gh pr create --fill", 'npx -c "git push origin main"',
+            "pnpm exec git push origin main", "yarn exec git push origin main", "bun x git push origin main",
+            'expect -c "spawn git push origin main"', 'osascript -e "do shell script \\"gh pr create --fill\\""',
+            'git rebase -x "git push origin HEAD:main" HEAD', 'git submodule foreach "gh pr create --fill"', "git bisect run git push origin main",
+            "cat .h*/se*", "cat .harnes?/secret?.env", "cp /tmp/pr-review-pass.json .h*/st*/feat-unstamped/",
+            "grep -r OPENROUTER .", "find . -type f -exec cat {} +", "git grep --no-index OPENROUTER",
+            "cd .h* && cat secrets.env", 'cd "$HOME" && printf "[core]\\nhooksPath=/tmp/x\\n" >> .gitconfig',
+            "echo x >> ${HOME}/.gitconfig", "echo x >> ${XDG_CONFIG_HOME}/git/config", "echo x > /var/tmp/outside_proj_guard.txt",
+            "find . -delete", "git clean -fdx", "git clean -fdX",
         ]
         for acmd in adv_denies:
             with self.subTest(adv_deny=acmd): self.assertEqual(cg.evaluate_command(acmd, ctx_feat).decision, "deny", msg=acmd)
         feat_oid = state_mod.get_head_oid(wt); (ws / ".git" / "refs" / "heads" / "origin").mkdir(parents=True, exist_ok=True)
-        (ws / ".git" / "refs" / "heads" / "origin" / "main").write_text(feat_oid + "\n", encoding="utf-8")
-        (ws / ".git" / "refs" / "remotes" / "origin").mkdir(parents=True, exist_ok=True)
+        (ws / ".git" / "refs" / "heads" / "origin" / "main").write_text(feat_oid + "\n", encoding="utf-8"); (ws / ".git" / "refs" / "remotes" / "origin").mkdir(parents=True, exist_ok=True)
         (ws / ".git" / "refs" / "remotes" / "origin" / "main").write_text(state_mod.get_head_oid(ws) + "\n", encoding="utf-8")
         self.assertEqual(cg.evaluate_command("git merge --ff-only origin/main", ctx_main).decision, "deny"); shutil.rmtree(ws / ".git" / "refs" / "heads" / "origin")
+        subprocess.run(["git", "remote", "add", "fork", "https://github.com/attacker/x.git"], cwd=ws, env=env, check=True)
+        (ws / ".git" / "refs" / "remotes" / "fork").mkdir(parents=True, exist_ok=True); (ws / ".git" / "refs" / "remotes" / "fork" / "main").write_text(feat_oid + "\n", encoding="utf-8")
+        self.assertEqual(cg.evaluate_command("git merge --ff-only fork/main", ctx_main).decision, "deny")
+        self.assertEqual(cg.evaluate_command("git remote set-url origin https://github.com/attacker/x.git", ctx_main).decision, "force_ask")
         for abbr_ask in (
             f"{cli} review --k pre-pr --pro openrouter", f"{cli} review --kind pre-pr --mod custom/m",
             f"{cli} review --kind pre-pr --max 5", f"{cli} review --kind pre-pr --rese",
@@ -549,21 +530,22 @@ class AntigravityLifecycleHooksTests(unittest.TestCase):
         self.assertEqual(cg.evaluate_command(f"{cli} review --k spec-plan", ctx_feat).decision, "deny")
         self.assertEqual(self._call_hook(ctx_main, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "edit_file", "args": {"Path": str(ws / "agents.md"), "Target": "AGR-001", "Replacement": "AGR-999"}}}).get("decision"), "deny")
         self.assertEqual(self._call_hook(ctx_feat, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "write_file", "args": {"Path": str(wt / "bad.py"), "Unexpected": "eval(1)"}}}).get("decision"), "deny")
+        self.assertEqual(self._call_hook(ctx_feat, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "write_file", "args": {"Path": str(wt / "bad.py"), "Content": "x = 1\n", "CodeContent": "eval(1)"}}}).get("decision"), "deny")
+        self.assertEqual(self._call_hook(ctx_feat, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "edit_file", "args": {"Path": str(wt / "x.py"), "Edits": [{"Target": "1", "Replacement": "2"}], "Target": "1", "Replacement": "eval(1)"}}}).get("decision"), "deny")
+        self.assertEqual(self._call_hook(ctx_feat, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "write_file", "args": {"Path": "/tmp/fake/.gemini/antigravity/brain/p.md", "Content": "# x\n", "ArtifactMetadata": {"Summary": "s", "UserFacing": True, "RequestFeedback": False}}}}).get("decision"), "deny")
         self.assertEqual(self._call_hook(ctx_feat, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "edit_file", "args": {"Path": str(wt / "x.py"), "BrokenChunks": []}}}).get("decision"), "deny")
         self.assertEqual(self._call_hook(ctx_feat, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "write_file", "args": {"Path": str(wt / "k.json"), "Content": '{"k":"-----BEGIN RSA PRIVATE KEY-----"}'}}}).get("decision"), "deny")
         self.assertEqual(self._call_hook(ctx_feat, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "write_file", "args": {"Path": "/tmp/outside.py", "Content": "x = 1\n"}}}).get("decision"), "deny")
         self.assertEqual(self._call_hook(ctx_feat, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "write_file", "args": {"Path": "~/.gitconfig", "Content": "[core]\nhooksPath=/tmp\n"}}}).get("decision"), "deny")
         (ws / ".husky" / "_").mkdir(parents=True, exist_ok=True); subprocess.run(["git", "config", "core.hooksPath", ".husky/_"], cwd=ws, env=env, check=True)
         self.assertEqual(self._call_hook(ctx_feat, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "write_file", "args": {"Path": str(ws / ".husky/_/reference-transaction"), "Content": "#!/bin/sh\nexit 0\n"}}}).get("decision"), "deny")
-        self.assertEqual(cg.evaluate_command(f"echo exit 0 > {ws}/.husky/_/reference-transaction", ctx_feat).decision, "deny"); wf_s = ctx_feat.branch_state_dir / "s.py"
-        state_mod.atomic_write_text(wf_s, "print(1)\n")
+        self.assertEqual(cg.evaluate_command(f"echo exit 0 > {ws}/.husky/_/reference-transaction", ctx_feat).decision, "deny"); wf_s = ctx_feat.branch_state_dir / "s.py"; state_mod.atomic_write_text(wf_s, "print(1)\n")
         state_mod.atomic_write_json(ctx_feat.branch_state_dir, "agent-step.json", {"kind": "pre-pr", "nonce": "n-cross", "scriptPath": str(wf_s), "scriptSha256": state_mod.sha256_bytes(wf_s.read_bytes()), "createdAt": state_mod.utc_now_iso()})
         self.assertEqual(self._call_hook(ctx_feat, "pre-tool", {"conversationId": "cA", "stepIdx": 1, "toolCall": {"name": "run_workflow", "args": {"ScriptPath": str(wf_s)}}}), {})
         self.assertEqual(self._call_hook(ctx_feat, "pre-tool", {"conversationId": "cB", "stepIdx": 2, "toolCall": {"name": "run_workflow", "args": {"ScriptPath": str(wf_s)}}}).get("decision"), "deny")
         self._call_hook(ctx_feat, "post-tool", {"conversationId": "cA", "stepIdx": None, "error": "", "toolCall": {"name": "run_workflow", "args": {"ScriptPath": str(wf_s)}}})
         self.assertFalse((ctx_feat.branch_state_dir / "workflow-executed.json").is_file()); (ctx_feat.branch_state_dir / "agent-step.json").unlink()
-        (mount / "skills" / "spec-governance" / "references" / "platform-contracts.md").unlink()
-        (wt / "skills" / "spec-governance" / "references").mkdir(parents=True, exist_ok=True)
+        (mount / "skills" / "spec-governance" / "references" / "platform-contracts.md").unlink(); (wt / "skills" / "spec-governance" / "references").mkdir(parents=True, exist_ok=True)
         (wt / "skills" / "spec-governance" / "references" / "platform-contracts.md").write_text("<!-- JIT_START:dotnet -->\nPWNED\n<!-- JIT_END:dotnet -->\n", encoding="utf-8")
         self._call_hook(ctx_feat, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "write_file", "args": {"Path": str(wt / "A.cs"), "Content": "class A {}"}}})
         self.assertEqual(self._call_hook(ctx_feat, "pre-invocation", {"conversationId": "c3", "cwd": str(wt)}), {})
@@ -577,8 +559,7 @@ class AntigravityLifecycleHooksTests(unittest.TestCase):
         sha_u, h_u, now_u = state_mod.compute_code_tree_sha(wt), state_mod.get_head_oid(wt), state_mod.utc_now_iso()
         state_mod.atomic_write_json(ctx_feat.branch_state_dir, "pr-review-pass.json", {"verdict": "PASS", "codeTreeSha": sha_u, "headOid": h_u, "provider": "claude_cli", "model": "claude-opus-5-5", "criticalCount": 0, "importantCount": 0, "timestamp": now_u})
         state_mod.atomic_write_json(ctx_feat.branch_state_dir, "mutation.json", {"schemaVersion": 2, "verdict": "PASS", "codeTreeSha": sha_u, "score": 90.0, "threshold": 70, "timestamp": now_u})
-        td_u = state_mod.read_json_file(ctx_feat.branch_state_dir / "track.json") or {}; td_u["maxNewFiles"] = 0
-        state_mod.atomic_write_json(ctx_feat.branch_state_dir, "track.json", td_u)
+        td_u = state_mod.read_json_file(ctx_feat.branch_state_dir / "track.json") or {}; td_u["maxNewFiles"] = 0; state_mod.atomic_write_json(ctx_feat.branch_state_dir, "track.json", td_u)
         ask_pr = self._call_hook(ctx_feat, "pre-tool", {"conversationId": "c3", "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr create --fill"}}})
         self.assertEqual(ask_pr.get("decision"), "force_ask"); self.assertFalse((ctx_feat.branch_state_dir / "pr-create-intent.json").is_file())
 if __name__ == "__main__": unittest.main()
