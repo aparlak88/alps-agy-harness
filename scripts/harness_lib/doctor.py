@@ -1,0 +1,320 @@
+"""Project-scoped environment doctor, root AGENTS.md bootstrapper, tamper detector, and 4-part context budget gate."""
+from __future__ import annotations
+
+import contextlib, copy, json, os  # noqa: E401
+from pathlib import Path
+from typing import Any, Optional
+
+from harness_lib import GateResult, HarnessContext, config as config_mod, plan_guard, state as state_mod
+
+ANTIGRAVITY_RULES_HARD_CAP_TOKENS = 20000
+COMPRESSED_JEV_SCHEMA_EST_BYTES, GENERIC_MCP_SCHEMA_EST_BYTES = 2800, 3500
+INTEGRITY_FILE = "integrity.json"
+REQUIRED_GITIGNORE_BASE: tuple[str, ...] = (
+    ".harness/", ".worktrees/", "docs/canon/", "docs/superpowers/", "docs/walkthroughs/", "docs/parking-lot.md",
+)
+
+def read_recorded_integrity(main_project_root: Path) -> dict[str, str]:
+    """Load last harness-approved configSha256 and evolvedBlockSha256 from state/integrity.json and evolution.jsonl."""
+    base = state_mod.read_json_file(main_project_root / ".harness" / "state" / INTEGRITY_FILE) or {}
+    out = {k: str(base[k]) for k in ("configSha256", "evolvedBlockSha256") if isinstance(base.get(k), str) and base[k]}
+    evo_path = main_project_root / ".harness" / "evolution.jsonl"
+    if evo_path.is_file():
+        rolled_back: set[str] = set()
+        records: list[dict[str, Any]] = []
+        for raw in evo_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            with contextlib.suppress(Exception):
+                obj = json.loads(raw) if raw.strip() else None
+                if isinstance(obj, dict):
+                    records.append(obj)
+                    if obj.get("action") == "rollback" and obj.get("targetEvolutionId"):
+                        rolled_back.add(str(obj["targetEvolutionId"]))
+        for rec in records:
+            if rec.get("evolutionId") not in rolled_back:
+                for key in ("configSha256", "evolvedBlockSha256"):
+                    if isinstance(rec.get(key), str) and rec[key]:
+                        out[key] = str(rec[key])
+    return out
+
+def record_integrity(main_project_root: Path, config_sha256: Optional[str] = None, evolved_sha256: Optional[str] = None) -> None:
+    """Atomically update harness-approved integrity digests in .harness/state/integrity.json."""
+    sdir = main_project_root / ".harness" / "state"
+    with state_mod.locked_state_file(sdir, "integrity"):
+        cur = state_mod.read_json_file(sdir / INTEGRITY_FILE) or {}
+        if config_sha256 is not None:
+            cur["configSha256"] = config_sha256
+        if evolved_sha256 is not None:
+            cur["evolvedBlockSha256"] = evolved_sha256
+        cur["updatedAt"] = state_mod.utc_now_iso()
+        state_mod.atomic_write_json(sdir, INTEGRITY_FILE, cur)
+
+def _detect_project_profile(main_project_root: Path, cli_path: Path) -> tuple[list[str], list[str], list[str]]:
+    stacks, layers, commands = [], [], []
+    cli_rel = os.path.relpath(str(cli_path), str(main_project_root)).replace(os.sep, "/") if state_mod.is_path_within(main_project_root, cli_path) else str(cli_path)
+    qp = f"python3 {cli_rel} quiet"
+    if any((main_project_root / m).is_file() for m in ("pyproject.toml", "setup.py", "requirements.txt")) or (main_project_root / "tests").is_dir():
+        stacks.append("Python 3")
+        commands.append(f"{qp} test -- python3 -m unittest discover -s tests -v")
+    if list(main_project_root.glob("*.sln")) or list(main_project_root.glob("*.slnx")) or list(main_project_root.glob("*/*.csproj")):
+        stacks.append(".NET / C#")
+        commands.append(f"{qp} test -- dotnet test")
+    if (main_project_root / "package.json").is_file():
+        stacks.append("TypeScript / Node.js")
+        commands.append(f"{qp} test -- npm test")
+    if (main_project_root / "Cargo.toml").is_file():
+        stacks.append("Rust")
+        commands.append(f"{qp} test -- cargo test")
+    if (main_project_root / "go.mod").is_file():
+        stacks.append("Go")
+        commands.append(f"{qp} test -- go test ./...")
+    if (main_project_root / "Package.swift").is_file() or list(main_project_root.glob("*.xcodeproj")):
+        stacks.append("Swift / iOS")
+        commands.append(f"{qp} test -- swift test")
+    if (main_project_root / "build.gradle").is_file() or (main_project_root / "build.gradle.kts").is_file():
+        stacks.append("Kotlin / Gradle")
+        commands.append(f"{qp} test -- ./gradlew test")
+    for cand in ("src", "scripts", "domain", "application", "infrastructure", "tests"):
+        if (main_project_root / cand).is_dir():
+            subs = sorted(p.name for p in (main_project_root / "src").iterdir() if p.is_dir() and not p.name.startswith("."))[:6] if cand == "src" else []
+            layers.append(f"`src/` ({', '.join(subs)})" if subs else f"`{cand}/`")
+    return stacks or ["Polyglot / General"], layers or ["Kök çalışma alanı"], commands or [f"{qp} test -- <proje-test-komutu>"]
+
+def build_initial_agents_md(ctx: HarnessContext) -> str:
+    """Synthesize a <= 6 KB two-section root AGENTS.md tailored to the target project's stack and layers."""
+    stacks, layers, commands = _detect_project_profile(ctx.main_project_root, ctx.cli_path)
+    evo_max = int(ctx.config.get("budgets", {}).get("evolvedSectionMaxBytes", 3072))
+    user_sec = "\n".join([
+        "# AGENTS.md — Proje Mühendislik Kuralları", "", "## Proje Temel Kuralları",
+        f"- **Teknoloji Yığını:** {', '.join(stacks)}",
+        f"- **Mimari Katmanlar:** {', '.join(layers)}",
+        "- **Doğrulanmış Derleme ve Test Komutları:**",
+        *(f"  - `{c}`" for c in commands),
+        "- **Mimari Değişmezler:** Clean Architecture bağımlılık yönünü koru; aynı Use-Case bileşenlerini tek dikey dilim dosyasında ko-loke et (`< 35` satırlık nano-dosyalardan kaçın); korumalı `main` dalına doğrudan commit atma.",
+    ])
+    return state_mod.render_agents_md(user_sec, "", max_evolved_bytes=evo_max)
+
+def compute_fixed_context_budget(ctx: HarnessContext) -> dict[str, Any]:
+    """Estimate 4-component always-on context token tax strictly inside project roots."""
+    rules_md = ctx.plugin_root / "rules" / "AGENTS.md"
+    c1_bytes = len(rules_md.read_bytes()) if (ctx.is_valid_scope and rules_md.is_file() and not rules_md.is_symlink()) else 0
+    rules_real = rules_md.resolve() if (ctx.is_valid_scope and rules_md.is_file()) else None
+
+    seen_docs: set[Path] = set()
+    c2_bytes = 0
+    stop_root = ctx.main_project_root.resolve()
+    cur = ctx.workspace.resolve() if state_mod.is_path_within(stop_root, ctx.workspace) else stop_root
+    while state_mod.is_path_within(stop_root, cur):
+        for doc_name in ("AGENTS.md", "GEMINI.md"):
+            cand = cur / doc_name
+            if cand.is_file() and not cand.is_symlink():
+                real_c = cand.resolve()
+                if real_c != rules_real and real_c not in seen_docs:
+                    seen_docs.add(real_c)
+                    c2_bytes += len(cand.read_bytes())
+        if cur == stop_root or cur.parent == cur:
+            break
+        cur = cur.parent
+
+    c3_bytes = 0
+    cached_mcp = ctx.harness_dir / "cache" / "mcp-tools-list.json"
+    if ctx.is_valid_scope and cached_mcp.is_file():
+        c3_bytes = len(cached_mcp.read_bytes())
+    elif ctx.is_valid_scope and (ctx.plugin_root / "mcp_config.json").is_file():
+        servers = (state_mod.read_json_file(ctx.plugin_root / "mcp_config.json") or {}).get("mcpServers") or {}
+        if isinstance(servers, dict):
+            for sname, sdef in servers.items():
+                if isinstance(sdef, dict) and not sdef.get("disabled"):
+                    c3_bytes += COMPRESSED_JEV_SCHEMA_EST_BYTES if sname == "alps-jev" else GENERIC_MCP_SCHEMA_EST_BYTES
+
+    c4_bytes = 0
+    seen_skills: set[Path] = set()
+    skill_roots = ([ctx.plugin_root / "skills"] if ctx.is_valid_scope else []) + ([stop_root / ".agents" / "skills"] if (stop_root / ".agents" / "skills").is_dir() else [])
+    for sroot in skill_roots:
+        if sroot.is_dir() and not sroot.is_symlink():
+            for smd in sorted(sroot.glob("*/SKILL.md")):
+                if smd.is_file() and not smd.is_symlink() and smd.resolve() not in seen_skills:
+                    seen_skills.add(smd.resolve())
+                    fm, _ = plan_guard._parse_frontmatter(smd.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(fm, dict):
+                        c4_bytes += len(f"{fm.get('name') or smd.parent.name}: {fm.get('description') or ''}\n".encode("utf-8"))
+
+    total_bytes = c1_bytes + c2_bytes + c3_bytes + c4_bytes
+    est_tokens = (total_bytes + 3) // 4
+    warn_tokens = int(ctx.config.get("budgets", {}).get("fixedContextWarnTokens", 8000))
+    status = "FAIL" if est_tokens > ANTIGRAVITY_RULES_HARD_CAP_TOKENS else ("WARN" if est_tokens > warn_tokens else "OK")
+    return {
+        "status": status, "estimatedTokens": est_tokens, "totalBytes": total_bytes,
+        "warnTokens": warn_tokens, "failTokens": ANTIGRAVITY_RULES_HARD_CAP_TOKENS,
+        "components": {"rulesAgentsBytes": c1_bytes, "discoveredAgentsGeminiBytes": c2_bytes, "mcpSchemaBytes": c3_bytes, "skillDescriptionsBytes": c4_bytes},
+    }
+
+def _missing_gitignore_entries(ctx: HarnessContext) -> list[str]:
+    req = ([".agents/plugins/"] if ctx.scope_mode == "target_project" else []) + list(REQUIRED_GITIGNORE_BASE)
+    if ctx.git_common_dir is None:
+        return req
+    return [p for p in req if state_mod.run_git(ctx.main_project_root, ["check-ignore", "-q", "--no-index", f"{p}.probe" if p.endswith("/") else p]).returncode != 0]
+
+def _has_leaked_plugin_agents_md(ctx: HarnessContext) -> tuple[bool, str]:
+    for root in (ctx.main_project_root, ctx.workspace):
+        mount = root / ".agents" / "plugins" / "alps-agy-harness"
+        if mount.is_dir() and not mount.is_symlink() and (mount / "AGENTS.md").exists():
+            return True, f"Leaked AGENTS.md inside installed plugin directory: {mount / 'AGENTS.md'}"
+    if ctx.scope_mode == "target_project" and ctx.plugin_root.resolve() not in {ctx.main_project_root.resolve(), ctx.workspace.resolve()} and (ctx.plugin_root / "AGENTS.md").exists():
+        return True, f"Leaked AGENTS.md inside plugin root: {ctx.plugin_root / 'AGENTS.md'}"
+    if ctx.scope_mode in ("self_host_root", "self_host_worktree") and ctx.git_common_dir is not None:
+        if state_mod.run_git(ctx.workspace, ["ls-files", "--error-unmatch", "AGENTS.md"]).returncode == 0:
+            return True, "Self-hosting root /AGENTS.md is tracked in git (would leak into target projects)"
+    return False, ""
+
+def _apply_fixes(args: Any, ctx: HarnessContext) -> tuple[list[dict[str, Any]], Optional[str]]:
+    if not ctx.is_valid_scope:
+        return [], f"refusing --fix in invalid project scope: {ctx.scope_reason}"
+    only, dry_run = getattr(args, "only", None), bool(getattr(args, "dry_run", False))
+    actions: list[dict[str, Any]] = []
+
+    if only in (None, "gitignore"):
+        missing_gi = _missing_gitignore_entries(ctx)
+        if missing_gi:
+            if not dry_run:
+                gi_path = ctx.main_project_root / ".gitignore"
+                existing = gi_path.read_text(encoding="utf-8", errors="replace") if gi_path.is_file() else ""
+                present = {ln.strip() for ln in existing.splitlines()}
+                sep = "" if (not existing or existing.endswith("\n")) else "\n"
+                state_mod.atomic_write_text(gi_path, f"{existing}{sep}" + "".join(f"{p}\n" for p in missing_gi if p not in present))
+            actions.append({"target": "gitignore", "status": "planned" if dry_run else "applied", "entries": missing_gi})
+        else:
+            actions.append({"target": "gitignore", "status": "up_to_date"})
+
+    if only in (None, "config"):
+        cfg_path = ctx.harness_dir / "config.json"
+        if not cfg_path.is_file():
+            if not dry_run:
+                state_mod.atomic_write_json(ctx.harness_dir, "config.json", copy.deepcopy(config_mod.DEFAULT_CONFIG))
+                record_integrity(ctx.main_project_root, config_sha256=config_mod.compute_config_sha256(cfg_path.read_bytes()))
+            actions.append({"target": "config", "status": "planned" if dry_run else "created"})
+        else:
+            if not dry_run:
+                record_integrity(ctx.main_project_root, config_sha256=config_mod.compute_config_sha256(cfg_path.read_bytes()))
+            actions.append({"target": "config", "status": "planned" if dry_run else "verified"})
+
+    if only in (None, "agents-md"):
+        agents_path = ctx.main_project_root / "AGENTS.md"
+        evo_max = int(ctx.config.get("budgets", {}).get("evolvedSectionMaxBytes", 3072))
+        if not agents_path.is_file():
+            rendered = build_initial_agents_md(ctx)
+            if not dry_run:
+                state_mod.atomic_write_text(agents_path, rendered)
+                record_integrity(ctx.main_project_root, evolved_sha256=state_mod.split_agents_md(rendered).evolved_sha256)
+            actions.append({"target": "agents-md", "status": "planned" if dry_run else "created"})
+        else:
+            cur_txt = agents_path.read_text(encoding="utf-8", errors="replace")
+            sp = state_mod.split_agents_md(cur_txt)
+            if not sp.marker_valid:
+                return actions, f"cannot adopt root AGENTS.md with corrupted markers: {sp.error}"
+            if not sp.has_markers:
+                adopted = state_mod.render_agents_md(cur_txt, "", max_evolved_bytes=evo_max)
+                if not dry_run:
+                    state_mod.atomic_write_text(agents_path, adopted)
+                    record_integrity(ctx.main_project_root, evolved_sha256=state_mod.split_agents_md(adopted).evolved_sha256)
+                actions.append({"target": "agents-md", "status": "planned" if dry_run else "adopted"})
+            else:
+                if not dry_run and not read_recorded_integrity(ctx.main_project_root).get("evolvedBlockSha256"):
+                    record_integrity(ctx.main_project_root, evolved_sha256=sp.evolved_sha256)
+                actions.append({"target": "agents-md", "status": "up_to_date"})
+
+    if only is None and ctx.git_common_dir is not None and not state_mod.is_reference_transaction_installed(ctx.workspace):
+        if not dry_run:
+            state_mod.install_reference_transaction(ctx.workspace, strict=False)
+        actions.append({"target": "reference-transaction", "status": "planned" if dry_run else "installed"})
+    return actions, None
+
+def run_doctor_checks(ctx: HarnessContext) -> dict[str, Any]:
+    """Run all project-scoped environment, leak, provider, budget, and tamper checks with zero outside reads."""
+    checks: list[dict[str, Any]] = []
+    cli = f"python3 {ctx.cli_path}"
+
+    def _add(name: str, status: str, message: str, fix: str = "") -> None:
+        checks.append({"name": name, "status": status, "message": message, **({"fix": fix} if fix else {})})
+
+    _add("project_scope", "OK" if ctx.is_valid_scope else "FAIL", f"{ctx.scope_mode}: {ctx.scope_reason}")
+    leaked, leak_msg = _has_leaked_plugin_agents_md(ctx)
+    _add("leaked_plugin_agents_md", "FAIL" if leaked else "OK", leak_msg if leaked else "No leaked root AGENTS.md inside plugin directory")
+    reftx_ok = ctx.git_common_dir is not None and state_mod.is_reference_transaction_installed(ctx.workspace)
+    _add("reference_transaction_hook", "OK" if reftx_ok else "FAIL", "Active branch-tip reference-transaction hook verified" if reftx_ok else "Missing or inactive reference-transaction hook", "" if reftx_ok else f"{cli} doctor --fix")
+
+    readiness = config_mod.provider_readiness(ctx.main_project_root, config=ctx.config, env={"PATH": ""} if not ctx.is_valid_scope else None)
+    cfg_providers = list(ctx.config.get("review", {}).get("providers") or [])
+    ready_provs = [p for p in cfg_providers if readiness.get(p, {}).get("ready")]
+    _add("review_providers", "OK" if ready_provs else "FAIL", f"Ready ({len(ready_provs)}/{len(cfg_providers)}): {', '.join(ready_provs)}" if ready_provs else f"0/{len(cfg_providers)} review providers ready", "" if ready_provs else "Configure claude CLI or set OPENROUTER_API_KEY in .harness/secrets.env")
+
+    secrets = config_mod.load_secrets_env(ctx.main_project_root) if ctx.is_valid_scope else {}
+    has_ts = bool((secrets.get("TYPESAFE_API_KEY") or os.environ.get("TYPESAFE_API_KEY") or "").strip())
+    _add("typesafe_api_key", "OK" if has_ts else "WARN", "TYPESAFE_API_KEY present" if has_ts else "TYPESAFE_API_KEY not set in .harness/secrets.env")
+
+    missing_gi = _missing_gitignore_entries(ctx)
+    _add("gitignore_hygiene", "WARN" if missing_gi else "OK", f"Unignored harness paths: {', '.join(missing_gi)}" if missing_gi else "All harness runtime paths git-ignored", f"{cli} doctor --fix --only gitignore" if missing_gi else "")
+
+    recorded = read_recorded_integrity(ctx.main_project_root) if ctx.is_valid_scope else {}
+    agents_path = ctx.main_project_root / "AGENTS.md"
+    proj_max = int(ctx.config.get("budgets", {}).get("projectAgentsMaxBytes", 6144))
+    evo_max = int(ctx.config.get("budgets", {}).get("evolvedSectionMaxBytes", 3072))
+    sp: Optional[state_mod.AgentsMdSplit] = None
+    if not agents_path.is_file():
+        _add("root_agents_md", "WARN", "Root <main_project_root>/AGENTS.md missing", f"{cli} doctor --fix --only agents-md")
+    else:
+        raw_agents = agents_path.read_text(encoding="utf-8", errors="replace")
+        sp = state_mod.split_agents_md(raw_agents)
+        user_bytes = len(sp.user_section.encode("utf-8"))
+        if not sp.marker_valid:
+            _add("root_agents_md", "FAIL", f"Invalid HARNESS_EVOLVED markers: {sp.error}")
+        elif sp.has_markers and sp.evolved_bytes > evo_max:
+            _add("root_agents_md", "FAIL", f"HARNESS_EVOLVED block ({sp.evolved_bytes}B) exceeds hard cap ({evo_max}B)")
+        elif not sp.has_markers:
+            _add("root_agents_md", "WARN", "Root AGENTS.md lacks HARNESS_EVOLVED markers", f"{cli} doctor --fix --only agents-md")
+        elif user_bytes > proj_max or len(raw_agents.encode("utf-8")) > proj_max:
+            _add("root_agents_md", "WARN", f"Root AGENTS.md exceeds {proj_max}B advisory budget (user section={user_bytes}B preserved)")
+        else:
+            _add("root_agents_md", "OK", f"Root AGENTS.md healthy ({len(raw_agents.encode('utf-8'))}B/{proj_max}B, evolved={sp.evolved_bytes}B/{evo_max}B)")
+
+    budget = compute_fixed_context_budget(ctx)
+    _add("fixed_context_budget", budget["status"], f"estTokens={budget['estimatedTokens']} (warn>{budget['warnTokens']}, fail>{budget['failTokens']})")
+
+    cfg_file = ctx.harness_dir / "config.json"
+    cur_cfg_sha = config_mod.compute_config_sha256(cfg_file.read_bytes()) if (ctx.is_valid_scope and cfg_file.is_file()) else ""
+    cfg_tampered = bool(cur_cfg_sha and recorded.get("configSha256") and cur_cfg_sha != recorded["configSha256"])
+    _add("config_integrity", "WARN" if cfg_tampered else "OK", "configSha256 differs from last harness-recorded digest" if cfg_tampered else "configSha256 integrity clean")
+
+    evo_tampered = bool(sp is not None and sp.has_markers and sp.marker_valid and recorded.get("evolvedBlockSha256") and sp.evolved_sha256 != recorded["evolvedBlockSha256"])
+    _add("evolved_block_integrity", "WARN" if evo_tampered else "OK", "evolvedBlockSha256 modified outside harness evolve" if evo_tampered else "evolvedBlockSha256 integrity clean")
+
+    tampered_rounds = [
+        f"{rf.parent.name}/{rf.name}"
+        for rf in (sorted(ctx.state_root.glob("*/review-rounds-*.json")) if (ctx.is_valid_scope and ctx.state_root.is_dir()) else [])
+        for rdata in (state_mod.read_json_file(rf),)
+        if not isinstance(rdata, dict) or rdata.get("roundsStateSha256") != state_mod.compute_rounds_state_sha256(rdata)
+    ]
+    _add("rounds_state_integrity", "WARN" if tampered_rounds else "OK", f"roundsStateSha256 mismatch in: {', '.join(tampered_rounds)}" if tampered_rounds else "roundsStateSha256 integrity clean")
+
+    counts = {lvl: sum(1 for c in checks if c["status"] == lvl) for lvl in ("OK", "WARN", "FAIL")}
+    return {
+        "healthy": counts["FAIL"] == 0,
+        "summary": {"total": len(checks), "ok": counts["OK"], "warn": counts["WARN"], "fail": counts["FAIL"]},
+        "checks": checks, "fixedContextBudget": budget,
+        "providers": {p: {"ready": bool(readiness.get(p, {}).get("ready")), "reason": str(readiness.get(p, {}).get("reason", ""))} for p in cfg_providers},
+    }
+
+def cmd_doctor(args: Any, ctx: HarnessContext) -> GateResult:
+    """CLI handler for project-scoped environment diagnostics and --fix bootstrap."""
+    fix_actions: list[dict[str, Any]] = []
+    if getattr(args, "fix", False):
+        fix_actions, fix_err = _apply_fixes(args, ctx)
+        if fix_err:
+            return GateResult(ok=False, gate="doctor", summary=f"fix-failed:{fix_err}", details=[fix_err], data={"fixActions": fix_actions})
+        if ctx.is_valid_scope:
+            ctx = state_mod.build_context(plugin_root=ctx.plugin_root, cwd=ctx.workspace)
+    report = run_doctor_checks(ctx)
+    if fix_actions:
+        report["fixActions"] = fix_actions
+    s = report["summary"]
+    failing = [f"[FAIL] {c['name']}: {c['message']}" + (f" (Fix: {c['fix']})" if c.get("fix") else "") for c in report["checks"] if c["status"] == "FAIL"]
+    return GateResult(ok=bool(report["healthy"]), gate="doctor", summary=f"ok={s['ok']} warn={s['warn']} fail={s['fail']} tokensEst={report['fixedContextBudget']['estimatedTokens']}", details=failing, data=report)

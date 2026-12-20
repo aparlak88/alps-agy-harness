@@ -512,5 +512,193 @@ class MutationEngineTests(unittest.TestCase):
         self.assertIn("dirty-working-tree", dirty_res.summary)
 
 
+class DoctorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._dirs: list[Path] = []
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        for d in self._dirs:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def _repo(self, prefix: str = "doc") -> Path:
+        ws = _init_repo(prefix)
+        self._dirs.append(ws)
+        mount = ws / ".agents" / "plugins" / "alps-agy-harness"
+        mount.mkdir(parents=True, exist_ok=True)
+        return ws
+
+    def _doc_args(self, fix: bool = False, dry_run: bool = False, yes: bool = False, only: str | None = None):
+        return type("D", (), {"fix": fix, "dry_run": dry_run, "yes": yes, "only": only, "json": False})()
+
+    def test_scope_leak_reftx_providers_and_four_component_budget_gates(self) -> None:
+        from harness_lib import state as state_mod
+        from harness_lib.doctor import cmd_doctor
+
+        ws = self._repo("gates")
+        mount = ws / ".agents" / "plugins" / "alps-agy-harness"
+
+        # 1. Global / external plugin root MUST return FAIL on project_scope and refuse --fix
+        fake_global = REPO_ROOT / ".harness" / "cache" / f"global-doc-{uuid.uuid4().hex[:6]}"
+        fake_global.mkdir(parents=True, exist_ok=True)
+        self._dirs.append(fake_global)
+        bad_ctx = state_mod.build_context(plugin_root=fake_global, cwd=ws)
+        g_res = cmd_doctor(self._doc_args(), bad_ctx)
+        self.assertFalse(g_res.ok)
+        checks_by_name = {c["name"]: c for c in g_res.data["checks"]}
+        self.assertEqual(checks_by_name["project_scope"]["status"], "FAIL")
+        g_fix = cmd_doctor(self._doc_args(fix=True, only="agents-md"), bad_ctx)
+        self.assertFalse(g_fix.ok)
+        self.assertFalse((ws / "AGENTS.md").exists())
+
+        # 2. Missing reference-transaction and 0 providers -> FAIL
+        git_only_path = "/usr/bin:/bin"
+        with mock.patch.dict(os.environ, {"PATH": git_only_path, "OPENROUTER_API_KEY": ""}):
+            ctx0 = state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path, "OPENROUTER_API_KEY": ""})
+            r0 = cmd_doctor(self._doc_args(), ctx0)
+            self.assertFalse(r0.ok)
+            cmap0 = {c["name"]: c for c in r0.data["checks"]}
+            self.assertEqual(cmap0["reference_transaction_hook"]["status"], "FAIL")
+            self.assertEqual(cmap0["review_providers"]["status"], "FAIL")
+
+            # Install reference-transaction + provide 1 ready provider (OpenRouter in secrets.env) -> OK, zero secret leak
+            state_mod.install_reference_transaction(ws, strict=True)
+            (ws / ".harness").mkdir(parents=True, exist_ok=True)
+            (ws / ".harness" / "secrets.env").write_text('OPENROUTER_API_KEY="sk-or-top-secret"\n', encoding="utf-8")
+            ctx1 = state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path})
+            r1 = cmd_doctor(self._doc_args(), ctx1)
+            self.assertTrue(r1.ok, msg=f"{r1.summary} {r1.details}")
+            self.assertNotIn("sk-or-top-secret", json.dumps(r1.data))
+            cmap1 = {c["name"]: c for c in r1.data["checks"]}
+            self.assertEqual(cmap1["review_providers"]["status"], "OK")
+            self.assertEqual(cmap1["fixed_context_budget"]["status"], "OK")
+
+            # 3. Leaked .agents/plugins/alps-agy-harness/AGENTS.md MUST FAIL
+            leaked = mount / "AGENTS.md"
+            leaked.write_text("# Leaked self-host root AGENTS.md\n", encoding="utf-8")
+            r_leak = cmd_doctor(self._doc_args(), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
+            self.assertFalse(r_leak.ok)
+            cmap_leak = {c["name"]: c for c in r_leak.data["checks"]}
+            self.assertEqual(cmap_leak["leaked_plugin_agents_md"]["status"], "FAIL")
+            leaked.unlink()
+
+            # 4. Four-component fixed_context_budget: >8k tokens -> WARN, >20k tokens -> FAIL
+            (mount / "rules").mkdir(parents=True, exist_ok=True)
+            (mount / "rules" / "AGENTS.md").write_text("# Constitution\n" + ("rule " * 400), encoding="utf-8")
+            (mount / "mcp_config.json").write_text(json.dumps({"mcpServers": {"alps-jev": {"command": "python3"}}}), encoding="utf-8")
+            (mount / "skills" / "demo-skill").mkdir(parents=True, exist_ok=True)
+            (mount / "skills" / "demo-skill" / "SKILL.md").write_text("---\nname: demo-skill\ndescription: Concise engineering skill description.\n---\nBody\n", encoding="utf-8")
+
+            # ~9,000 tokens via GEMINI.md (~36,000 bytes) -> WARN (still ok=True)
+            (ws / "GEMINI.md").write_text("G" * 36000, encoding="utf-8")
+            r_warn = cmd_doctor(self._doc_args(), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
+            self.assertTrue(r_warn.ok)
+            cmap_warn = {c["name"]: c for c in r_warn.data["checks"]}
+            self.assertEqual(cmap_warn["fixed_context_budget"]["status"], "WARN")
+            self.assertGreater(r_warn.data["fixedContextBudget"]["components"]["rulesAgentsBytes"], 0)
+            self.assertGreater(r_warn.data["fixedContextBudget"]["components"]["skillDescriptionsBytes"], 0)
+            self.assertGreater(r_warn.data["fixedContextBudget"]["components"]["mcpSchemaBytes"], 0)
+
+            # >20,000 tokens (~85,000 bytes) -> FAIL (ok=False)
+            (ws / "GEMINI.md").write_text("G" * 85000, encoding="utf-8")
+            r_fail = cmd_doctor(self._doc_args(), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
+            self.assertFalse(r_fail.ok)
+            cmap_fail = {c["name"]: c for c in r_fail.data["checks"]}
+            self.assertEqual(cmap_fail["fixed_context_budget"]["status"], "FAIL")
+
+    def test_agents_md_bootstrap_preserve_large_user_section_tamper_warns_and_audithook(self) -> None:
+        from harness_lib import state as state_mod
+        from harness_lib.doctor import cmd_doctor
+
+        ws = self._repo("bootstrap")
+        mount = ws / ".agents" / "plugins" / "alps-agy-harness"
+        state_mod.install_reference_transaction(ws, strict=True)
+        (ws / ".harness").mkdir(parents=True, exist_ok=True)
+        (ws / ".harness" / "secrets.env").write_text("OPENROUTER_API_KEY=sk-test\n", encoding="utf-8")
+        (ws / "pyproject.toml").write_text("[project]\nname='sample'\n", encoding="utf-8")
+        (ws / "src" / "domain").mkdir(parents=True, exist_ok=True)
+        (ws / "tests").mkdir(parents=True, exist_ok=True)
+        (ws / "tests" / "test_sample.py").write_text("import unittest\n", encoding="utf-8")
+        git_only_path = "/usr/bin:/bin"
+
+        with mock.patch.dict(os.environ, {"PATH": git_only_path}):
+            # dry-run plans AGENTS.md without writing
+            dry = cmd_doctor(self._doc_args(fix=True, dry_run=True, only="agents-md"), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
+            self.assertTrue(dry.ok)
+            self.assertFalse((ws / "AGENTS.md").exists())
+
+            # --fix --only agents-md generates two-section AGENTS.md
+            gen = cmd_doctor(self._doc_args(fix=True, only="agents-md"), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
+            self.assertTrue(gen.ok, msg=gen.summary)
+            agents_txt = (ws / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("## Proje Temel Kuralları", agents_txt)
+            sp = state_mod.split_agents_md(agents_txt)
+            self.assertTrue(sp.has_markers and sp.marker_valid)
+
+            # --fix --only config and --only gitignore
+            c_fix = cmd_doctor(self._doc_args(fix=True, only="config"), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
+            self.assertTrue(c_fix.ok)
+            self.assertTrue((ws / ".harness" / "config.json").is_file())
+            gi_fix = cmd_doctor(self._doc_args(fix=True, only="gitignore"), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
+            self.assertTrue(gi_fix.ok)
+            self.assertIn("docs/canon/", (ws / ".gitignore").read_text(encoding="utf-8"))
+
+            # Tamper checks: external edits to config.json, HARNESS_EVOLVED block, and review-rounds-*.json emit WARN
+            cfg_obj = json.loads((ws / ".harness" / "config.json").read_text(encoding="utf-8"))
+            cfg_obj["walkthrough"] = "on"
+            (ws / ".harness" / "config.json").write_text(json.dumps(cfg_obj), encoding="utf-8")
+            tampered_agents = state_mod.render_agents_md(sp.user_section, "- [AGR-999] [review] Manual unauthorized edit.")
+            (ws / "AGENTS.md").write_text(tampered_agents, encoding="utf-8")
+            ctx_t = state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path})
+            state_mod.atomic_write_json(
+                ctx_t.branch_state_dir,
+                "review-rounds-pre-pr.json",
+                {"kind": "pre-pr", "currentRound": 1, "maxRoundsLocked": 2, "maxRoundsSource": "config", "providersLocked": ["openrouter"], "openFindings": [], "roundsStateSha256": "deadbeef", "updatedAt": state_mod.utc_now_iso()},
+            )
+            r_tamp = cmd_doctor(self._doc_args(), ctx_t)
+            cmap_t = {c["name"]: c["status"] for c in r_tamp.data["checks"]}
+            self.assertEqual(cmap_t["config_integrity"], "WARN")
+            self.assertEqual(cmap_t["evolved_block_integrity"], "WARN")
+            self.assertEqual(cmap_t["rounds_state_integrity"], "WARN")
+
+            # Existing large (>6KB) user AGENTS.md without markers is adopted intact (never truncated) and emits WARN
+            large_user_text = "# Custom Team Constitution\n\n## Proje Temel Kuralları\n" + ("- Domain rule line that must never be truncated.\n" * 160)
+            (ws / "AGENTS.md").write_text(large_user_text, encoding="utf-8")
+            adopt = cmd_doctor(self._doc_args(fix=True, only="agents-md"), state_mod.build_context(plugin_root=mount, cwd=ws, env={"PATH": git_only_path}))
+            self.assertTrue(adopt.ok)
+            adopted_txt = (ws / "AGENTS.md").read_text(encoding="utf-8")
+            sp_large = state_mod.split_agents_md(adopted_txt)
+            self.assertTrue(sp_large.has_markers and sp_large.marker_valid)
+            self.assertEqual(sp_large.user_section.strip(), large_user_text.strip())
+            cmap_adopt = {c["name"]: c["status"] for c in adopt.data["checks"]}
+            self.assertEqual(cmap_adopt["root_agents_md"], "WARN")
+
+        # Provable zero outside-project file access under sys.addaudithook
+        shutil.copytree(SCRIPTS_DIR, mount / "scripts", dirs_exist_ok=True)
+        shome, stmp = ws / ".harness" / "cache" / "home", ws / ".harness" / "cache" / "tmp"
+        shome.mkdir(parents=True, exist_ok=True)
+        stmp.mkdir(parents=True, exist_ok=True)
+        runner = (
+            "import os, sys\n"
+            f"ALLOWED = ({str(ws.resolve())!r}, os.path.realpath(sys.base_prefix), os.path.realpath(sys.exec_prefix), '/dev/null')\n"
+            "VIOLATIONS, EVENTS = [], {'open', 'os.listdir', 'os.scandir', 'os.mkdir', 'os.unlink', 'os.rename'}\n"
+            "def _h(ev, a):\n"
+            "    if ev in EVENTS and a and not isinstance(a[0], int):\n"
+            "        s = os.fsdecode(a[0]); r = os.path.realpath(s if os.path.isabs(s) else os.path.join(os.getcwd(), s))\n"
+            "        if not any(r == x or r.startswith(x.rstrip('/') + '/') for x in ALLOWED): VIOLATIONS.append((ev, r))\n"
+            "sys.addaudithook(_h)\n"
+            f"sys.path.insert(0, {str((mount / 'scripts').resolve())!r})\n"
+            "import harness\n"
+            "assert harness.main(['doctor', '--json']) == 0 and not VIOLATIONS, VIOLATIONS\n"
+        )
+        ap = subprocess.run([sys.executable, "-c", runner], cwd=ws, env=_git_env({"HOME": str(shome), "TMPDIR": str(stmp), "PATH": git_only_path}), capture_output=True, text=True)
+        self.assertEqual(ap.returncode, 0, msg=f"{ap.stdout}\n{ap.stderr}")
+
+
 if __name__ == "__main__":
     unittest.main()
