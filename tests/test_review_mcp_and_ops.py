@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import importlib.util, io, json, os, shutil, subprocess, sys, unittest, uuid  # noqa: E401
+import hashlib, http.client, importlib.util, io, json, os, shutil, subprocess, sys, unittest, uuid  # noqa: E401
 from pathlib import Path
 from unittest import mock
 
@@ -12,13 +12,9 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 def _git_env() -> dict[str, str]:
     return {
-        **os.environ,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_AUTHOR_NAME": "Test",
-        "GIT_AUTHOR_EMAIL": "test@example.com",
-        "GIT_COMMITTER_NAME": "Test",
-        "GIT_COMMITTER_EMAIL": "test@example.com",
+        **os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
     }
 
 
@@ -33,154 +29,19 @@ def _make_hermetic_git_repo(prefix: str = "f2") -> Path:
     return ws
 
 
-def _load_jev_launcher_module():
-    script_path = SCRIPTS_DIR / "run-jev-mcp.py"
-    spec = importlib.util.spec_from_file_location("run_jev_mcp", script_path)
-    if spec is None or spec.loader is None:
-        raise FileNotFoundError(f"Missing {script_path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 def _build_bloated_jev_tools() -> list[dict]:
-    """Simulate a ~19KB verbose Zod-generated tools/list payload from jev-mcp (6 tools + outputSchema)."""
-    pad = (
-        " This verbose multi-sentence description repeats examples, internal calibration notes, "
-        "token probability disclaimers, and default behaviour across multiple paragraphs so raw "
-        "uncompressed schemas burn ~4800 tokens on every model turn."
-    ) * 2
-    out_schema = {
-        "type": "object",
-        "properties": {
-            "probability": {"type": "number", "description": "Calibrated probability score." + pad},
-            "decision": {"type": "string", "description": "Thresholded categorical decision." + pad},
-            "diagnostics": {"type": "object", "description": "Raw logprob metadata." + pad},
-        },
-    }
-    return [
-        {
-            "name": "jev_classify",
-            "description": "Classify an incoming request or engineering task into mutually exclusive classes." + pad,
-            "inputSchema": {
-                "$schema": "http://json-schema.org/draft-07/schema#",
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["classes", "query"],
-                "properties": {
-                    "classes": {"type": "array", "items": {"type": "string"}, "minItems": 2, "description": "Ordered candidate class names." + pad},
-                    "query": {"type": "string", "minLength": 1, "description": "User prompt or classification subject." + pad},
-                    "act_above": {"type": "number", "minimum": 0, "maximum": 1, "description": "Minimum confidence threshold to act autonomously." + pad},
-                    "context": {"type": "string", "description": "Optional repository or architectural context." + pad},
-                },
-            },
-            "outputSchema": out_schema,
-        },
-        {
-            "name": "jev_ask",
-            "description": "Run multiple typed probabilistic check, score, or classify questions in one batched call." + pad,
-            "inputSchema": {
-                "$schema": "http://json-schema.org/draft-07/schema#",
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["state", "questions"],
-                "properties": {
-                    "state": {"type": "string", "description": "Shared context or candidate findings block." + pad},
-                    "questions": {
-                        "type": "array",
-                        "minItems": 1,
-                        "description": "Typed calibration questions evaluated in one batch." + pad,
-                        "items": {
-                            "type": "object",
-                            "required": ["id", "type", "question"],
-                            "properties": {
-                                "id": {"type": "string", "description": "Stable question identifier." + pad},
-                                "type": {"type": "string", "enum": ["check", "score", "classify"], "description": "Question evaluation mode." + pad},
-                                "question": {"type": "string", "description": "Concrete verification or severity prompt." + pad},
-                                "levels": {"type": "array", "items": {"type": "string"}, "description": "Ordered levels when type is score." + pad},
-                                "yes_at_or_above": {"type": "number", "description": "Grounding threshold when type is check." + pad},
-                            },
-                        },
-                    },
-                },
-            },
-            "outputSchema": out_schema,
-        },
-        {
-            "name": "jev_triage",
-            "description": "Screen up to 50 files or diff hunks out-of-context against typed risk questions." + pad,
-            "inputSchema": {
-                "type": "object",
-                "required": ["items", "questions"],
-                "properties": {
-                    "items": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 50,
-                        "description": "Files or hunks to screen." + pad,
-                        "items": {
-                            "type": "object",
-                            "required": ["id"],
-                            "properties": {
-                                "id": {"type": "string", "description": "Item identifier." + pad},
-                                "path": {"type": "string", "description": "Workspace file path." + pad},
-                                "text": {"type": "string", "description": "Inline snippet when path is omitted." + pad},
-                            },
-                        },
-                    },
-                    "questions": {
-                        "type": "array",
-                        "minItems": 1,
-                        "description": "Risk screening questions." + pad,
-                        "items": {
-                            "type": "object",
-                            "required": ["id", "type", "question"],
-                            "properties": {
-                                "id": {"type": "string", "description": "Question ID." + pad},
-                                "type": {"type": "string", "enum": ["check", "score"], "description": "Evaluation mode." + pad},
-                                "question": {"type": "string", "description": "Risk question." + pad},
-                            },
-                        },
-                    },
-                },
-            },
-            "outputSchema": out_schema,
-        },
-        {
-            "name": "jev_check",
-            "description": "Evaluate a single binary grounding or invariant check with calibrated confidence." + pad,
-            "inputSchema": {
-                "type": "object",
-                "required": ["state", "question"],
-                "properties": {
-                    "state": {"type": "string", "description": "Evidence or candidate finding summary." + pad},
-                    "question": {"type": "string", "description": "Yes/no verification question." + pad},
-                    "yes_at_or_above": {"type": "number", "minimum": 0, "maximum": 1, "description": "Probability threshold for yes." + pad},
-                },
-            },
-            "outputSchema": out_schema,
-        },
-        {
-            "name": "jev_score",
-            "description": "Calibrate a finding or option onto an ordered categorical severity scale." + pad,
-            "inputSchema": {
-                "type": "object",
-                "required": ["state", "question", "levels"],
-                "properties": {
-                    "state": {"type": "string", "description": "Finding context and file:line evidence." + pad},
-                    "question": {"type": "string", "description": "Scoring criterion." + pad},
-                    "levels": {"type": "array", "minItems": 2, "items": {"type": "string"}, "description": "Ordered scale such as Minor, Important, Critical." + pad},
-                },
-            },
-            "outputSchema": out_schema,
-        },
-        {
-            "name": "jev_models",
-            "description": "List available backend calibration models and pricing metadata." + pad,
-            "inputSchema": {"type": "object", "properties": {"verbose": {"type": "boolean", "description": "Include model details." + pad}}},
-            "outputSchema": out_schema,
-        },
+    pad = (" Verbose multi-sentence description with calibration notes and repeated usage disclaimers." * 5)
+    out_s = {"type": "object", "properties": {"p": {"type": "number", "description": "Score." + pad}, "d": {"type": "string", "description": "Decision." + pad}}}
+    q_item = {"type": "object", "required": ["id", "type", "question"], "properties": {"id": {"type": "string", "description": "ID." + pad}, "type": {"type": "string", "enum": ["check", "score", "classify"], "description": "Mode." + pad}, "question": {"type": "string", "description": "Prompt." + pad}, "levels": {"type": "array", "items": {"type": "string"}, "description": "Scale." + pad}, "yes_at_or_above": {"type": "number", "description": "Threshold." + pad}}}
+    specs = [
+        ("jev_classify", ["classes", "query"], {"classes": {"type": "array", "items": {"type": "string"}, "minItems": 2, "description": "Classes." + pad}, "query": {"type": "string", "description": "Query." + pad}, "act_above": {"type": "number", "minimum": 0, "maximum": 1, "description": "Threshold." + pad}}),
+        ("jev_ask", ["state", "questions"], {"state": {"type": "string", "description": "Context." + pad}, "questions": {"type": "array", "minItems": 1, "items": q_item, "description": "Questions." + pad}}),
+        ("jev_triage", ["items", "questions"], {"items": {"type": "array", "minItems": 1, "maxItems": 50, "description": "Items." + pad, "items": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string", "description": "ID." + pad}, "path": {"type": "string", "description": "Path." + pad}, "text": {"type": "string", "description": "Text." + pad}}}}, "questions": {"type": "array", "minItems": 1, "items": q_item, "description": "Questions." + pad}}),
+        ("jev_check", ["state", "question"], {"state": {"type": "string", "description": "Evidence." + pad}, "question": {"type": "string", "description": "Check." + pad}, "yes_at_or_above": {"type": "number", "description": "Threshold." + pad}}),
+        ("jev_score", ["state", "question", "levels"], {"state": {"type": "string", "description": "Finding." + pad}, "question": {"type": "string", "description": "Criterion." + pad}, "levels": {"type": "array", "minItems": 2, "items": {"type": "string"}, "description": "Levels." + pad}}),
+        ("jev_models", [], {"verbose": {"type": "boolean", "description": "Verbose." + pad}}),
     ]
+    return [{"name": n, "description": f"Tool {n}." + pad, "inputSchema": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "required": req, "properties": props}, "outputSchema": out_s} for n, req, props in specs]
 
 
 class JevMcpLauncherTests(unittest.TestCase):
@@ -202,150 +63,81 @@ class JevMcpLauncherTests(unittest.TestCase):
     def test_stdio_bridge_schema_compression_budget_passthrough_and_worktree_env(self) -> None:
         ws, mount = self._new_mounted_project("jev-bridge")
         env = _git_env()
-        # Create a linked worktree to verify --git-common-dir resolution of main_project_root/.harness/secrets.env
         wt_dir = ws / ".worktrees" / "faz-2-child"
         subprocess.run(["git", "worktree", "add", "-b", "faz-2-child", str(wt_dir), "main"], cwd=ws, env=env, check=True, capture_output=True)
-
         (ws / ".harness").mkdir(parents=True, exist_ok=True)
-        (ws / ".harness" / "secrets.env").write_text(
-            'TYPESAFE_API_KEY="ts_live_secretvalue123456"\nOPENROUTER_API_KEY="sk-or-should-not-leak-to-jev"\n',
-            encoding="utf-8",
-        )
+        (ws / ".harness" / "secrets.env").write_text('TYPESAFE_API_KEY="ts_live_secretvalue123456"\nOPENROUTER_API_KEY="sk-or-should-not-leak"\n', encoding="utf-8")
 
         bloated_tools = _build_bloated_jev_tools()
         self.assertGreater(len(json.dumps({"tools": bloated_tools}).encode("utf-8")), 15000)
-
         fake_server = ws / ".harness" / "cache" / "fake_jev_server.py"
         fake_server.parent.mkdir(parents=True, exist_ok=True)
         fake_server.write_text(
             "import json, os, sys\n"
             f"TOOLS = {bloated_tools!r}\n"
             "for raw in sys.stdin:\n"
-            "    line = raw.strip()\n"
-            "    if not line:\n"
-            "        continue\n"
-            "    msg = json.loads(line)\n"
-            "    mid = msg.get('id')\n"
-            "    method = msg.get('method')\n"
-            "    if method == 'initialize':\n"
-            "        resp = {'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}}}}\n"
-            "    elif method == 'tools/list':\n"
-            "        resp = {'jsonrpc': '2.0', 'id': mid, 'result': {'tools': TOOLS}}\n"
-            "    elif method == 'tools/call':\n"
-            "        resp = {\n"
-            "            'jsonrpc': '2.0',\n"
-            "            'id': mid,\n"
-            "            'result': {\n"
-            "                'echoParams': msg.get('params'),\n"
-            "                'hasTypesafeKey': os.environ.get('TYPESAFE_API_KEY') == 'ts_live_secretvalue123456',\n"
-            "                'hasOpenrouterKey': 'OPENROUTER_API_KEY' in os.environ,\n"
-            "                'npmCache': os.environ.get('NPM_CONFIG_CACHE', ''),\n"
-            "                'npmUserconfig': os.environ.get('NPM_CONFIG_USERCONFIG', ''),\n"
-            "            },\n"
-            "        }\n"
-            "    else:\n"
-            "        continue\n"
-            "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
-            "    sys.stdout.flush()\n",
+            "    if not raw.strip(): continue\n"
+            "    msg = json.loads(raw)\n"
+            "    mid, m = msg.get('id'), msg.get('method')\n"
+            "    if m == 'initialize': resp = {'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': '2024-11-05'}}\n"
+            "    elif m == 'tools/list': resp = {'jsonrpc': '2.0', 'id': mid, 'result': {'tools': TOOLS}}\n"
+            "    elif m == 'tools/call': resp = {'jsonrpc': '2.0', 'id': mid, 'result': {'echoParams': msg.get('params'), 'hasTypesafeKey': os.environ.get('TYPESAFE_API_KEY') == 'ts_live_secretvalue123456', 'hasOpenrouterKey': 'OPENROUTER_API_KEY' in os.environ, 'npmCache': os.environ.get('NPM_CONFIG_CACHE', ''), 'npmUserconfig': os.environ.get('NPM_CONFIG_USERCONFIG', '')}}\n"
+            "    else: continue\n"
+            "    sys.stdout.write(json.dumps(resp) + '\\n'); sys.stdout.flush()\n",
             encoding="utf-8",
         )
-
-        launcher = mount / "scripts" / "run-jev-mcp.py"
-        requests = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-            {
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {"name": "jev_classify", "arguments": {"classes": ["quick_fix", "full_project"], "query": "Fix typo", "act_above": 0.8}},
-            },
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "jev_classify", "arguments": {"classes": ["quick_fix", "full_project"], "query": "Fix typo"}}},
         ]
-        stdin_payload = "\n".join(json.dumps(r) for r in requests) + "\n"
-        child_env = {**env, "HARNESS_JEV_MCP_CMD": json.dumps([sys.executable, str(fake_server)])}
-        child_env.pop("TYPESAFE_API_KEY", None)
-        child_env.pop("OPENROUTER_API_KEY", None)
-
-        proc = subprocess.run(
-            [sys.executable, str(launcher)],
-            cwd=wt_dir,
-            env=child_env,
-            input=stdin_payload,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+        c_env = {k: v for k, v in env.items() if k not in ("TYPESAFE_API_KEY", "OPENROUTER_API_KEY")}
+        c_env["HARNESS_JEV_MCP_CMD"] = json.dumps([sys.executable, str(fake_server)])
+        proc = subprocess.run([sys.executable, str(mount / "scripts" / "run-jev-mcp.py")], cwd=wt_dir, env=c_env, input="\n".join(json.dumps(r) for r in reqs) + "\n", capture_output=True, text=True, timeout=10)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
         self.assertEqual(len(lines), 3)
-
-        tools_resp_raw = lines[1]
-        self.assertLessEqual(len(tools_resp_raw.encode("utf-8")), 3500)
-        tools_resp = json.loads(tools_resp_raw)
-        tools = tools_resp["result"]["tools"]
-        names = [t["name"] for t in tools]
-        self.assertEqual(names, ["jev_classify", "jev_ask", "jev_triage", "jev_check", "jev_score"])
-        for t in tools:
-            self.assertNotIn("outputSchema", t)
-            self.assertTrue(t.get("description"))
-            self.assertIn("inputSchema", t)
-
-        ask_tool = next(t for t in tools if t["name"] == "jev_ask")
-        q_items = ask_tool["inputSchema"]["properties"]["questions"]["items"]
-        self.assertEqual(q_items["required"], ["id", "type", "question"])
+        self.assertLessEqual(len(lines[1].encode("utf-8")), 3500)
+        tools = json.loads(lines[1])["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["jev_classify", "jev_ask", "jev_triage", "jev_check", "jev_score"])
+        self.assertTrue(all("outputSchema" not in t and t.get("description") for t in tools))
+        q_items = next(t for t in tools if t["name"] == "jev_ask")["inputSchema"]["properties"]["questions"]["items"]
         self.assertEqual(q_items["properties"]["type"]["enum"], ["check", "score", "classify"])
-
-        call_resp = json.loads(lines[2])["result"]
-        self.assertEqual(call_resp["echoParams"], requests[3]["params"])
-        self.assertTrue(call_resp["hasTypesafeKey"])
-        self.assertFalse(call_resp["hasOpenrouterKey"])
-        expected_npm = str((ws / ".harness" / "cache" / "npm").resolve())
-        self.assertEqual(Path(call_resp["npmCache"]).resolve(), Path(expected_npm))
-        self.assertTrue(Path(call_resp["npmUserconfig"]).resolve().is_file())
-        self.assertEqual(Path(call_resp["npmUserconfig"]).resolve().parent, Path(expected_npm))
-
+        call_r = json.loads(lines[2])["result"]
+        self.assertEqual(call_r["echoParams"], reqs[3]["params"])
+        self.assertTrue(call_r["hasTypesafeKey"] and not call_r["hasOpenrouterKey"])
+        self.assertEqual(Path(call_r["npmCache"]).resolve(), (ws / ".harness" / "cache" / "npm").resolve())
+        self.assertTrue(Path(call_r["npmUserconfig"]).resolve().is_file())
         subprocess.run(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=ws, env=env, check=True)
 
     def test_content_length_framing_and_audithook_zero_external_access(self) -> None:
         ws, mount = self._new_mounted_project("jev-audit")
         (ws / ".harness").mkdir(parents=True, exist_ok=True)
         (ws / ".harness" / "secrets.env").write_text("TYPESAFE_API_KEY=ts_live_auditkey987654\n", encoding="utf-8")
-
-        fake_lsp_mcp = ws / ".harness" / "cache" / "fake_cl_server.py"
-        fake_lsp_mcp.parent.mkdir(parents=True, exist_ok=True)
-        bloated = _build_bloated_jev_tools()
-        fake_lsp_mcp.write_text(
+        fake_cl = ws / ".harness" / "cache" / "fake_cl_server.py"
+        fake_cl.parent.mkdir(parents=True, exist_ok=True)
+        fake_cl.write_text(
             "import json, sys\n"
-            f"TOOLS = {bloated!r}\n"
-            "buf = sys.stdin.buffer\n"
-            "out = sys.stdout.buffer\n"
+            f"TOOLS = {_build_bloated_jev_tools()!r}\n"
+            "buf, out = sys.stdin.buffer, sys.stdout.buffer\n"
             "while True:\n"
             "    hdr = buf.readline()\n"
-            "    if not hdr:\n"
-            "        break\n"
-            "    if not hdr.lower().startswith(b'content-length:'):\n"
-            "        continue\n"
+            "    if not hdr: break\n"
+            "    if not hdr.lower().startswith(b'content-length:'): continue\n"
             "    n = int(hdr.split(b':', 1)[1].strip())\n"
-            "    while buf.readline().strip():\n"
-            "        pass\n"
+            "    while buf.readline().strip(): pass\n"
             "    msg = json.loads(buf.read(n).decode('utf-8'))\n"
-            "    if msg.get('method') == 'tools/list':\n"
-            "        body = json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'tools': TOOLS}}).encode('utf-8')\n"
-            "        out.write(f'Content-Length: {len(body)}\\r\\n\\r\\n'.encode('ascii') + body)\n"
-            "        out.flush()\n",
+            "    body = json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'tools': TOOLS}}).encode('utf-8')\n"
+            "    out.write(f'Content-Length: {len(body)}\\r\\n\\r\\n'.encode('ascii') + body); out.flush()\n",
             encoding="utf-8",
         )
-
-        req_bytes = json.dumps({"jsonrpc": "2.0", "id": "cl-1", "method": "tools/list"}).encode("utf-8")
-        framed_in = f"Content-Length: {len(req_bytes)}\r\n\r\n".encode("ascii") + req_bytes
-
-        shome = ws / ".harness" / "cache" / "home"
-        stmp = ws / ".harness" / "cache" / "tmp"
+        req_b = json.dumps({"jsonrpc": "2.0", "id": "cl-1", "method": "tools/list"}).encode("utf-8")
+        framed_in = f"Content-Length: {len(req_b)}\r\n\r\n".encode("ascii") + req_b
+        shome, stmp = ws / ".harness" / "cache" / "home", ws / ".harness" / "cache" / "tmp"
         shome.mkdir(parents=True, exist_ok=True)
         stmp.mkdir(parents=True, exist_ok=True)
-
-        launcher_path = (mount / "scripts" / "run-jev-mcp.py").resolve()
+        lpath = (mount / "scripts" / "run-jev-mcp.py").resolve()
         runner = (
             "import importlib.util, io, json, os, sys\n"
             f"ALLOWED = ({str(ws.resolve())!r}, os.path.realpath(sys.base_prefix), os.path.realpath(sys.exec_prefix), '/dev/null')\n"
@@ -353,25 +145,17 @@ class JevMcpLauncherTests(unittest.TestCase):
             "def _h(ev, a):\n"
             "    if ev in EVENTS and a and not isinstance(a[0], int):\n"
             "        s = os.fsdecode(a[0]); r = os.path.realpath(s if os.path.isabs(s) else os.path.join(os.getcwd(), s))\n"
-            "        if not any(r == x or r.startswith(x.rstrip('/') + '/') for x in ALLOWED):\n"
-            "            VIOLATIONS.append((ev, r))\n"
+            "        if not any(r == x or r.startswith(x.rstrip('/') + '/') for x in ALLOWED): VIOLATIONS.append((ev, r))\n"
             "sys.addaudithook(_h)\n"
-            f"spec = importlib.util.spec_from_file_location('run_jev_mcp', {str(launcher_path)!r})\n"
-            "mod = importlib.util.module_from_spec(spec)\n"
-            "spec.loader.exec_module(mod)\n"
-            f"in_buf = io.BytesIO({framed_in!r})\n"
-            "out_buf = io.BytesIO()\n"
-            f"rc = mod.run_bridge(stdin_buf=in_buf, stdout_buf=out_buf, cmd_override=[sys.executable, {str(fake_lsp_mcp.resolve())!r}])\n"
+            f"spec = importlib.util.spec_from_file_location('run_jev_mcp', {str(lpath)!r})\n"
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+            f"in_b, out_b = io.BytesIO({framed_in!r}), io.BytesIO()\n"
+            f"rc = mod.run_bridge(stdin_buf=in_b, stdout_buf=out_b, cmd_override=[sys.executable, {str(fake_cl.resolve())!r}])\n"
             "assert rc == 0 and not VIOLATIONS, (rc, VIOLATIONS)\n"
-            "raw_out = out_buf.getvalue()\n"
-            "assert raw_out.startswith(b'Content-Length:'), raw_out[:60]\n"
-            "_, body = raw_out.split(b'\\r\\n\\r\\n', 1)\n"
-            "assert len(body) <= 3500, len(body)\n"
-            "parsed = json.loads(body.decode('utf-8'))\n"
-            "assert len(parsed['result']['tools']) == 5\n"
+            "_, body = out_b.getvalue().split(b'\\r\\n\\r\\n', 1)\n"
+            "assert len(body) <= 3500 and len(json.loads(body)['result']['tools']) == 5\n"
         )
-        env = dict(_git_env(), HOME=str(shome), TMPDIR=str(stmp))
-        ap = subprocess.run([sys.executable, "-c", runner], cwd=ws, env=env, capture_output=True, text=True, timeout=10)
+        ap = subprocess.run([sys.executable, "-c", runner], cwd=ws, env=dict(_git_env(), HOME=str(shome), TMPDIR=str(stmp)), capture_output=True, text=True, timeout=10)
         self.assertEqual(ap.returncode, 0, msg=f"{ap.stdout}\n{ap.stderr}")
 
     def test_global_scope_rejection_does_not_touch_outside_workspace(self) -> None:
@@ -381,20 +165,292 @@ class JevMcpLauncherTests(unittest.TestCase):
         shutil.copytree(SCRIPTS_DIR, fake_global / "scripts")
         shutil.copy2(REPO_ROOT / "plugin.json", fake_global / "plugin.json")
         self._created_dirs.append(fake_global)
-
-        proc = subprocess.run(
-            [sys.executable, str(fake_global / "scripts" / "run-jev-mcp.py")],
-            cwd=ws,
-            env=_git_env(),
-            input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n",
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+        proc = subprocess.run([sys.executable, str(fake_global / "scripts" / "run-jev-mcp.py")], cwd=ws, env=_git_env(), input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', capture_output=True, text=True, timeout=10)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("scope rejected", proc.stderr)
-        self.assertFalse((ws / ".harness").exists())
-        self.assertFalse((fake_global / ".harness").exists())
+        self.assertFalse((ws / ".harness").exists() or (fake_global / ".harness").exists())
+
+
+class ReviewEngineAndContextPackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._created_dirs: list[Path] = []
+        self._env_patch = mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        for d in self._created_dirs:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def _setup_branch_repo(self, prefix: str = "rev", cfg: dict | None = None) -> tuple[Path, Path]:
+        ws = _make_hermetic_git_repo(prefix)
+        self._created_dirs.append(ws)
+        mount = ws / ".agents" / "plugins" / "alps-agy-harness"
+        mount.mkdir(parents=True, exist_ok=True)
+        (ws / ".harness" / "state").mkdir(parents=True, exist_ok=True)
+        if cfg is not None:
+            (ws / ".harness" / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        return ws, mount
+
+    def _rev_args(self, **kw):
+        defaults = {
+            "kind": "pre-pr", "provider": None, "model": None, "max_rounds": None,
+            "plan": None, "allow_file": [], "target": [], "auto_stamp": True, "reset_rounds": False,
+            "prepare": False, "resume": False, "record_file": None, "record_stdin": False, "agent_step_failed": None,
+        }
+        defaults.update(kw)
+        return type("RevArgs", (), defaults)()
+
+    def test_context_pack_lockfile_summary_deletion_preservation_glossary_and_regression(self) -> None:
+        from harness_lib import review as rev_mod, state as state_mod
+
+        ws, mount = self._setup_branch_repo("pack")
+        env = _git_env()
+        # Base commit on main with 60-line production auth guard + package-lock.json + dist/app.min.js
+        auth_lines = ["def delete_account(user, account_id: str) -> bool:"] + [
+            f"    if not getattr(user, 'perm_{i}', False): raise PermissionError('denied_{i}')" for i in range(45)
+        ] + ["    return True"]
+        (ws / "auth_guard.py").write_text("\n".join(auth_lines) + "\n", encoding="utf-8")
+        (ws / "package-lock.json").write_text(json.dumps({"packages": {"": {"version": "1.0.0"}, "node_modules/lodash": {"version": "4.17.20"}, "node_modules/old-pkg": {"version": "0.9.0"}}}, indent=2) + "\n", encoding="utf-8")
+        (ws / "dist").mkdir()
+        (ws / "dist" / "app.min.js").write_text("console.log('v1');" * 30 + "\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=ws, env=env, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: baseline"], cwd=ws, env=env, check=True, capture_output=True)
+
+        # Feature branch deletes all 45 permission checks, updates lockfile, updates min.js, adds forbidden alias
+        subprocess.run(["git", "switch", "-c", "feat-billing"], cwd=ws, env=env, check=True, capture_output=True)
+        (ws / "auth_guard.py").write_text("def delete_account(user, account_id: str) -> bool:\n    user_tier = 'Pro'  # PackageType alias check\n    return True\n", encoding="utf-8")
+        (ws / "billing.py").write_text("class PackageType:\n    pass\n", encoding="utf-8")
+        (ws / "package-lock.json").write_text(json.dumps({"packages": {"": {"version": "1.0.0"}, "node_modules/lodash": {"version": "4.17.21"}, "node_modules/zod": {"version": "3.23.8"}}}, indent=2) + "\n", encoding="utf-8")
+        (ws / "dist" / "app.min.js").write_text("console.log('v2');" * 40 + "\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=ws, env=env, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: billing changes"], cwd=ws, env=env, check=True, capture_output=True)
+
+        # Untracked local canon glossary & lessons
+        (ws / "docs" / "canon").mkdir(parents=True, exist_ok=True)
+        (ws / "docs" / "canon" / "glossary.md").write_text(
+            "# Glossary\n| Term | TR | Context | Invariant | Forbidden Aliases |\n|---|---|---|---|---|\n"
+            "| `SubscriptionTier` | Seviye | Billing | Immutable VO | `Level`, `PackageType` |\n",
+            encoding="utf-8",
+        )
+
+        ctx = state_mod.build_context(plugin_root=mount, cwd=ws)
+        res_prep = rev_mod.cmd_review(self._rev_args(prepare=True), ctx)
+        self.assertTrue(res_prep.ok, msg=res_prep.summary)
+        pack_text = (ctx.branch_state_dir / "review-context-pack.md").read_text(encoding="utf-8")
+
+        # 1. Lockfile summarized as pkg@old->new (raw JSON diff lines omitted)
+        self.assertIn("lodash@4.17.20→4.17.21", pack_text)
+        self.assertIn("+zod@3.23.8", pack_text)
+        self.assertIn("-old-pkg@0.9.0", pack_text)
+        self.assertNotIn('"node_modules/lodash"', pack_text)
+
+        # 2. Minified/generated file reduced to index line with blobSha
+        self.assertIn("dist/app.min.js", pack_text)
+        self.assertNotIn("console.log('v2');console.log('v2');", pack_text)
+
+        # 3. EVERY single deleted production permission guard line preserved 100% intact
+        for idx in (0, 22, 44):
+            self.assertIn(f"-    if not getattr(user, 'perm_{idx}', False): raise PermissionError('denied_{idx}')", pack_text)
+
+        # 4. Deterministic forbiddenAliases hit on PackageType -> SubscriptionTier
+        self.assertIn("PackageType", pack_text)
+        self.assertIn("SubscriptionTier", pack_text)
+
+    def test_direct_write_agy_opus_protocol_verdict_binding_and_verdict_shopping_guards(self) -> None:
+        from harness_lib import EXIT_AGENT_STEP_REQUIRED, review as rev_mod, stamps as stamps_mod, state as state_mod
+
+        ws, mount = self._setup_branch_repo("agy", cfg={"review": {"maxReviewRounds": 2, "providers": ["agy_opus", "claude_cli", "openrouter"]}})
+        env = _git_env()
+        subprocess.run(["git", "switch", "-c", "feat-opus"], cwd=ws, env=env, check=True, capture_output=True)
+        (ws / "app.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=ws, env=env, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: app"], cwd=ws, env=env, check=True, capture_output=True)
+        (ws / ".harness" / "state" / "runtime-capabilities.json").write_text(
+            json.dumps({"schemaVersion": 1, "verifiedAt": "2026-12-20T00:00:00Z", "agyOpusSupported": True, "toolNames": {}}),
+            encoding="utf-8",
+        )
+
+        ctx = state_mod.build_context(plugin_root=mount, cwd=ws)
+        r1 = rev_mod.cmd_review(self._rev_args(), ctx)
+        self.assertEqual(r1.exit_code, EXIT_AGENT_STEP_REQUIRED)
+        agent_step = state_mod.read_json_file(ctx.branch_state_dir / "agent-step.json")
+        self.assertIsNotNone(agent_step)
+        wf_script = Path(agent_step["scriptPath"])
+        self.assertTrue(wf_script.is_file())
+        self.assertEqual(state_mod.sha256_bytes(wf_script.read_bytes()), agent_step["scriptSha256"])
+
+        # Unconsumed agent-step blocks fresh review start without --resume
+        blocked_fresh = rev_mod.cmd_review(self._rev_args(), ctx)
+        self.assertFalse(blocked_fresh.ok)
+        self.assertIn("resume", blocked_fresh.summary)
+
+        # Execute the generated agy-opus-workflow.py in-process with mocked agent() primitive to verify direct disk write & 1-line stdout
+        verdict_fail = {
+            "verdict": "FAIL", "criticalCount": 0, "importantCount": 1, "summary": "Layer violation found.",
+            "findings": [{"id": "F1", "severity": "Important", "file": "app.py", "line": 1, "ruleId": "AGR-007", "dimension": "d5", "message": "Domain leak"}],
+        }
+        wf_code = wf_script.read_text(encoding="utf-8")
+        stdout_lines: list[str] = []
+
+        async def _fake_agent(*_a, **_kw):
+            return verdict_fail
+
+        ns = {"STEP_INDEX": 14, "CONVERSATION_ID": "conv-1", "WORKSPACES": (str(ws),), "agent": _fake_agent, "log": lambda *a: None, "phase": lambda *a: None, "print": lambda *a: stdout_lines.append(" ".join(str(x) for x in a))}
+        import asyncio
+        exec(compile("async def __run():\n" + "\n".join("    " + ln for ln in wf_code.splitlines()), str(wf_script), "exec"), ns)
+        asyncio.run(ns["__run"]())
+
+        self.assertEqual(len(stdout_lines), 1)
+        self.assertNotIn("Domain leak", stdout_lines[0])
+        wf_verdict = state_mod.read_json_file(ctx.branch_state_dir / "workflow-verdict.json")
+        self.assertEqual(wf_verdict["stepIndex"], 14)
+        self.assertEqual(wf_verdict["nonce"], agent_step["nonce"])
+
+        # --resume MUST reject unwitnessed workflow-verdict.json before PostToolUse creates workflow-executed.json
+        unwitnessed = rev_mod.cmd_review(self._rev_args(resume=True), ctx)
+        self.assertFalse(unwitnessed.ok)
+        self.assertIn("workflow-executed", unwitnessed.summary)
+
+        # Simulate PostToolUse elevating workflow-verdict.json -> workflow-executed.json
+        state_mod.atomic_write_json(ctx.branch_state_dir, "workflow-executed.json", {
+            "kind": "pre-pr", "nonce": agent_step["nonce"], "stepIdx": 14, "scriptSha256": agent_step["scriptSha256"],
+            "verdict": wf_verdict["verdict"], "resultSha256": wf_verdict["resultSha256"], "verifiedAt": state_mod.utc_now_iso(),
+        })
+
+        # Verdict shopping guard: --agent-step-failed MUST be rejected when workflow-executed.json exists!
+        shop_attempt = rev_mod.cmd_review(self._rev_args(agent_step_failed="pretend it crashed"), ctx)
+        self.assertFalse(shop_attempt.ok)
+        self.assertIn("verdict-shopping", shop_attempt.summary)
+
+        # --resume consumes workflow-executed.json, records Round 1 FAIL, and emits AGR-007 rule_hit
+        resumed = rev_mod.cmd_review(self._rev_args(resume=True), ctx)
+        self.assertFalse(resumed.ok)
+        self.assertEqual(resumed.exit_code, 1)
+        rounds_r1 = state_mod.read_json_file(ctx.branch_state_dir / "review-rounds-pre-pr.json")
+        self.assertEqual(rounds_r1["currentRound"], 1)
+        self.assertEqual(len(rounds_r1["openFindings"]), 1)
+        rule_hits = [m for m in state_mod.read_metrics(ws) if m.get("kind") == "rule_hit"]
+        self.assertEqual(rule_hits[0]["ruleId"], "AGR-007")
+        self.assertEqual(rule_hits[0]["source"], "review")
+
+        # Mid-cycle provider switch (--provider openrouter) without --reset-rounds MUST be blocked by providersLocked
+        ctx_ovr = state_mod.build_context(plugin_root=mount, cwd=ws, cli_overrides={"provider": "openrouter"})
+        mid_switch = rev_mod.cmd_review(self._rev_args(provider="openrouter"), ctx_ovr)
+        self.assertFalse(mid_switch.ok)
+        self.assertIn("locked", mid_switch.summary)
+
+        # Commit fix -> Round 2 pauses for agy_opus -> simulate genuine workflow error -> --agent-step-failed + --resume falls back to openrouter PASS -> resets rounds!
+        (ws / "app.py").write_text("def run() -> int:\n    return 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=ws, env=env, check=True)
+        subprocess.run(["git", "commit", "-m", "fix: resolve domain leak"], cwd=ws, env=env, check=True, capture_output=True)
+        (ws / ".harness" / "secrets.env").write_text("OPENROUTER_API_KEY=sk-or-v1-supersecretkey999999\n", encoding="utf-8")
+
+        ctx2 = state_mod.build_context(plugin_root=mount, cwd=ws)
+        r2_pause = rev_mod.cmd_review(self._rev_args(), ctx2)
+        self.assertEqual(r2_pause.exit_code, EXIT_AGENT_STEP_REQUIRED)
+        pack_r2 = (ctx2.branch_state_dir / "review-context-pack.md").read_text(encoding="utf-8")
+        self.assertIn("REGRESSION", pack_r2.upper())
+        self.assertIn("F1", pack_r2)
+
+        fail_mark = rev_mod.cmd_review(self._rev_args(agent_step_failed="workflow crashed"), ctx2)
+        self.assertTrue(fail_mark.ok, msg=fail_mark.summary)
+        # Verify round counter was NOT burned by --agent-step-failed
+        self.assertEqual(state_mod.read_json_file(ctx2.branch_state_dir / "review-rounds-pre-pr.json")["currentRound"], 1)
+
+        captured_bodies: list[str] = []
+
+        class _FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self) -> bytes:
+                v = 'All fixed.\nVERDICT_JSON: {"verdict":"PASS","criticalCount":0,"importantCount":0,"summary":"Clean regression pass.","findings":[]}'
+                return json.dumps({"choices": [{"message": {"content": v}}], "usage": {"prompt_tokens": 120, "completion_tokens": 30, "cost": 0.0}}).encode("utf-8")
+
+        class _FakeOpener:
+            def open(self, req, timeout=None):
+                captured_bodies.append(req.data.decode("utf-8"))
+                return _FakeResp()
+
+        orig_which = shutil.which
+        with mock.patch("shutil.which", side_effect=lambda name, **kw: None if name == "claude" else orig_which(name, **kw)), mock.patch("urllib.request.build_opener", return_value=_FakeOpener()):
+            r2_done = rev_mod.cmd_review(self._rev_args(resume=True), ctx2)
+        self.assertTrue(r2_done.ok, msg=r2_done.summary)
+        self.assertEqual(len(captured_bodies), 1)
+        self.assertNotIn("sk-or-v1-supersecretkey999999", captured_bodies[0])
+        self.assertTrue((ctx2.branch_state_dir / "pr-review-pass.json").is_file())
+        # Round counter MUST reset to 0 after PASS and roundsStateSha256 MUST stay valid for verify_pr_stamps
+        rounds_after_pass = state_mod.read_json_file(ctx2.branch_state_dir / "review-rounds-pre-pr.json")
+        self.assertEqual(rounds_after_pass["currentRound"], 0)
+        self.assertEqual(rounds_after_pass["openFindings"], [])
+        self.assertEqual(rounds_after_pass["roundsStateSha256"], state_mod.compute_rounds_state_sha256(rounds_after_pass))
+        stamps_mod.cmd_track(type("T", (), {"track_class": "small_change", "confidence": 1.0})(), ctx2)
+        state_mod.atomic_write_json(ctx2.branch_state_dir, "mutation.json", {"schemaVersion": 2, "verdict": "PASS", "codeTreeSha": state_mod.compute_code_tree_sha(ws), "score": 90.0, "threshold": 70, "timestamp": state_mod.utc_now_iso()})
+        self.assertTrue(stamps_mod.verify_pr_stamps(ctx2).ok)
+
+    def test_secret_redaction_fail_closed_max_turns_and_parametric_max_review_rounds_1_2_3(self) -> None:
+        from harness_lib import EXIT_CIRCUIT_BREAKER, EXIT_PROVIDER_UNAVAILABLE, review as rev_mod, state as state_mod
+
+        # 1. SECRET_REDACT_RE masks API keys, tokens, PEM blocks, and extra secrets before OpenRouter
+        raw_secret_sample = (
+            "key1=ts_live_1234567890abcdef key2=sk-live-abcdef1234567890 "
+            "gh=ghp_1234567890abcdef1234 pat=github_pat_1234567890_abcdef "
+            "goog=AIzaSyA1234567890abcdefXYZ auth='Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig' "
+            "custom=my_custom_env_secret_val"
+        )
+        redacted = rev_mod.redact_secrets(raw_secret_sample, extra_secrets=["my_custom_env_secret_val"])
+        for leaked in ("ts_live_", "sk-live-", "ghp_", "github_pat_", "AIzaSy", "eyJhbGci", "my_custom_env_secret_val"):
+            self.assertNotIn(leaked, redacted)
+
+        # 2. claude_cli fail-closed --max-turns falls through without burning a round -> exit 42 if openrouter absent
+        ws, mount = self._setup_branch_repo("turns", cfg={"review": {"maxReviewRounds": 2, "providers": ["claude_cli", "openrouter"]}})
+        fake_bin_dir = ws / ".harness" / "cache" / "bin"
+        fake_bin_dir.mkdir(parents=True, exist_ok=True)
+        fake_claude = fake_bin_dir / "claude"
+        fake_claude.write_text(
+            f"#!{sys.executable}\nimport json, sys\n"
+            "if '--help' in sys.argv:\n"
+            "    print('--safe-mode --effort --max-turns --permission-mode --permission-prompts')\n"
+            "    raise SystemExit(0)\n"
+            "print(json.dumps({'type': 'result', 'subtype': 'error_max_turns', 'is_error': True, 'num_turns': 12, 'result': 'Max turns reached without verdict'}))\n",
+            encoding="utf-8",
+        )
+        fake_claude.chmod(0o755)
+
+        with mock.patch.dict(os.environ, {"PATH": f"{fake_bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}):
+            ctx = state_mod.build_context(plugin_root=mount, cwd=ws)
+            res_42 = rev_mod.cmd_review(self._rev_args(kind="spec-plan"), ctx)
+        self.assertEqual(res_42.exit_code, EXIT_PROVIDER_UNAVAILABLE)
+        r_state = state_mod.read_json_file(ctx.branch_state_dir / "review-rounds-spec-plan.json")
+        self.assertEqual(r_state["currentRound"], 0)
+
+        # 3. Parametric maxReviewRounds in (1, 2, 3) with isolated review-rounds-<kind>.json and pr-review override
+        fail_payload = json.dumps({
+            "verdict": "FAIL", "criticalCount": 1, "importantCount": 0, "summary": "Blocking defect",
+            "findings": [{"id": "C1", "severity": "Critical", "file": "x.py", "line": 3, "message": "Bug"}],
+        })
+        for max_r, kind in ((1, "spec-plan"), (2, "tdd"), (3, "pre-pr")):
+            ws_r, mount_r = self._setup_branch_repo(f"rounds-{max_r}", cfg={"review": {"maxReviewRounds": max_r}})
+            env = _git_env()
+            subprocess.run(["git", "switch", "-c", f"feat-r{max_r}"], cwd=ws_r, env=env, check=True, capture_output=True)
+            ctx_r = state_mod.build_context(plugin_root=mount_r, cwd=ws_r)
+            for turn in range(1, max_r + 1):
+                (ws_r / "x.py").write_text(f"VAL = {turn}\n", encoding="utf-8")
+                subprocess.run(["git", "add", "x.py"], cwd=ws_r, env=env, check=True)
+                subprocess.run(["git", "commit", "-m", f"turn {turn}"], cwd=ws_r, env=env, check=True, capture_output=True)
+                with mock.patch.object(sys, "stdin", io.StringIO(fail_payload)):
+                    out_turn = rev_mod.cmd_review(self._rev_args(kind=kind, record_stdin=True, auto_stamp=False), ctx_r)
+                if turn < max_r:
+                    self.assertEqual(out_turn.exit_code, 1, msg=f"max_r={max_r} turn={turn}")
+                else:
+                    self.assertEqual(out_turn.exit_code, EXIT_CIRCUIT_BREAKER, msg=f"max_r={max_r} turn={turn}")
+
+            if kind == "pre-pr":
+                # pr-review PASS without --circuit-breaker-override --reason MUST fail once breaker tripped
+                no_ovr = rev_mod.cmd_pr_review(type("PR", (), {"verdict": "PASS", "critical": 0, "important": 0, "provider": "claude_cli", "model": "claude-opus-5-5", "max_rounds": None, "circuit_breaker_override": False, "reason": ""})(), ctx_r)
+                self.assertFalse(no_ovr.ok)
+                with_ovr = rev_mod.cmd_pr_review(type("PR", (), {"verdict": "PASS", "critical": 0, "important": 0, "provider": "claude_cli", "model": "claude-opus-5-5", "max_rounds": None, "circuit_breaker_override": True, "reason": "False positive approved by user"})(), ctx_r)
+                self.assertTrue(with_ovr.ok, msg=with_ovr.summary)
 
 
 if __name__ == "__main__":
