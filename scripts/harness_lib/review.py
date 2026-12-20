@@ -143,12 +143,12 @@ def extract_verdict_from_text(text: str, coerce_fail: bool = False) -> tuple[Opt
         if m: return _parse_obj(m.group(1))
     if coerce_fail and '"verdict"' in stripped:
         dec = json.JSONDecoder()
-        for pos in [m.start() for m in re.finditer(r"\{", stripped)][-8:][::-1]:
+        for pos in [m.start() for m in re.finditer(r"\{", stripped)][-40:][::-1]:
             with contextlib.suppress(ValueError):
                 obj, _ = dec.raw_decode(stripped, pos)
                 if isinstance(obj, dict) and "verdict" in obj:
-                    v, err = _parse_obj(json.dumps(obj, ensure_ascii=False))
-                    if v is not None: return v, ""
+                    v, _ = _parse_obj(json.dumps(obj, ensure_ascii=False))
+                    if v is not None and v["verdict"] == "FAIL": return v, ""
     return None, "missing VERDICT_JSON line"
 def _unquote_git_path(raw: str) -> str:
     s = (raw or "").strip()
@@ -894,10 +894,11 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
     targets = list(dict.fromkeys(normalize_rel_path(t) for t in (getattr(args, "target", None) or []) if normalize_rel_path(t)))
     allowed_files = list(dict.fromkeys(normalize_rel_path(a) for a in (getattr(args, "allow_file", None) or []) if normalize_rel_path(a)))
     plan_rel = normalize_rel_path(str(getattr(args, "plan", "") or ""))
-    cur_scope = {"targets": sorted(targets), "allowedFiles": sorted(allowed_files), "plan": plan_rel}
+    cur_scope = {"targets": sorted(targets), "allowedFiles": sorted(allowed_files), "plan": "" if kind == "pre-pr" else plan_rel}
     agent_step, wf_exec = state_mod.read_json_file(state_dir / "agent-step.json"), state_mod.read_json_file(state_dir / "workflow-executed.json")
+    inconsistent_pair = isinstance(agent_step, dict) and isinstance(wf_exec, dict) and agent_step.get("kind") != wf_exec.get("kind")
     other_pending = (isinstance(agent_step, dict) and agent_step.get("kind") != kind) or (isinstance(wf_exec, dict) and wf_exec.get("kind") != kind)
-    if other_pending:
+    if other_pending and not (reset_rounds and inconsistent_pair):
         p_kind = (agent_step if (isinstance(agent_step, dict) and agent_step.get("kind") != kind) else wf_exec or {}).get("kind", "unknown")
         return GateResult(ok=False, gate="review", summary=f"pending-agent-step-for-{p_kind}", next_cmd=f"python3 {ctx.cli_path} review --kind {p_kind} --resume")
     witness_has_verdict = (
@@ -907,7 +908,7 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
         valid_prior, _ = _load_rounds_state(state_dir, kind, ctx.config, source=source)
         prev_cycles, abandoned_r = _safe_int((valid_prior or {}).get("archivedCycles")), _safe_int((valid_prior or {}).get("currentRound"))
         w_valid, _ = _validate_witness_binding(kind, agent_step, wf_exec, abandoned_r + 1) if wf_exec is not None else (False, "")
-        if witness_has_verdict and w_valid and isinstance(agent_step, dict):
+        if witness_has_verdict and w_valid and valid_prior is not None and isinstance(agent_step, dict):
             ex_pack = state_dir / "review-context-pack.md"
             p_same = ex_pack.is_file() and state_mod.sha256_bytes(ex_pack.read_bytes()) == agent_step.get("packSha256")
             t_same = True if kind == "spec-plan" else (not has_dirty_code_tree(ctx.workspace) and state_mod.get_head_oid(ctx.workspace) == agent_step.get("headOid") and state_mod.compute_code_tree_sha(ctx.workspace) == agent_step.get("codeTreeSha"))
@@ -919,6 +920,8 @@ def _cmd_review_locked(args: Any, ctx: HarnessContext, kind: str, state_dir: Pat
                 "kind": kind, "provider": "manual_reset", "model": "reset-rounds", "status": "cycle_reset", "durationMs": 0.0,
                 "abandonedRound": abandoned_r, "reason": rst_rsn, "discardedResultSha256": str((wf_exec or {}).get("resultSha256") or "")})
         if kind == "pre-pr": _revoke_pr_review_stamp_if_present(state_dir)
+        raw_cid_rst = os.environ.get("HARNESS_CONVERSATION_ID", "").strip()
+        if raw_cid_rst: state_mod.update_conv_state(ctx.main_project_root, raw_cid_rst, lambda d: d.__setitem__("lastAgentStep", None))
         _clear_step_files(state_dir)
         _save_rounds_state(state_dir, kind, _fresh_rounds_state(kind, ctx.config, source=source, archived_cycles=prev_cycles))
         agent_step, wf_exec, witness_has_verdict = None, None, False
