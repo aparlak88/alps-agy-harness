@@ -2,26 +2,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import importlib
-import json
+import importlib, json, re  # noqa: E401
 from pathlib import Path
-import re
 from typing import Any, Optional
 
-EXIT_OK = 0
-EXIT_FAIL = 1
-EXIT_PROVIDER_UNAVAILABLE = 42
-EXIT_CIRCUIT_BREAKER = 43
-EXIT_AGENT_STEP_REQUIRED = 44
+EXIT_OK, EXIT_FAIL = 0, 1
+EXIT_PROVIDER_UNAVAILABLE, EXIT_CIRCUIT_BREAKER, EXIT_AGENT_STEP_REQUIRED = 42, 43, 44
 
 VERIFY_STATUS_OK = "OK"
 VERIFY_STATUS_STAMP_MISSING = "STAMP_MISSING"
 VERIFY_STATUS_BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
 
 PROTECTED_BRANCHES: tuple[str, ...] = ("main", "master", "trunk")
-TRACK_CLASSES: tuple[str, ...] = (
-    "quick_fix", "bug_investigation", "small_change", "full_project", "pr_review", "entropy_sweep"
+PROTECTED_REF_BYPASS_SURFACES: tuple[str, ...] = (
+    "git_commit_on_protected", "git_push_to_protected", "git_merge_non_ff",
+    "git_pull_local_or_fake_remote", "git_fetch_refspec_to_protected",
+    "git_reset_rebase_update_ref", "git_branch_force_or_checkout_B_switch_C",
+    "git_symbolic_ref_protected", "git_c_core_hooksPath_or_GIT_CONFIG_env",
+    "direct_write_dot_git_refs_or_packed_refs",
 )
+TRACK_CLASSES: tuple[str, ...] = ("quick_fix", "bug_investigation", "small_change", "full_project", "pr_review", "entropy_sweep")
 REVIEW_KINDS: tuple[str, ...] = ("spec-plan", "pre-pr", "tdd")
 REVIEW_PROVIDERS: tuple[str, ...] = ("agy_opus", "claude_cli", "openrouter")
 PR_AUDIT_DIMENSIONS: tuple[str, ...] = ("d1", "d2", "d3", "d4", "d5", "d6", "d7")
@@ -31,7 +31,6 @@ TOOL_NAMES: dict[str, str] = {
     "command": "run_command", "subagent": "invoke_subagent",
     "workflow": "run_workflow", "mcp": "call_mcp_tool",
 }
-
 PLATFORM_IDS: tuple[str, ...] = ("dotnet", "android", "angular", "ios")
 PLATFORM_EXTENSIONS: dict[str, tuple[str, ...]] = {
     "dotnet": (".cs", ".csproj", ".sln", ".slnx", ".props"),
@@ -73,13 +72,9 @@ VERDICT_SCHEMA: dict[str, Any] = {
                 "type": "object", "additionalProperties": False,
                 "required": ["id", "severity", "file", "line", "message"],
                 "properties": {
-                    "id": {"type": "string"},
-                    "severity": {"type": "string", "enum": ["Critical", "Important", "Minor"]},
-                    "file": {"type": "string"},
-                    "line": {"type": "integer", "minimum": 0},
-                    "ruleId": {"type": "string"},
-                    "dimension": {"type": "string"},
-                    "message": {"type": "string"},
+                    "id": {"type": "string"}, "severity": {"type": "string", "enum": ["Critical", "Important", "Minor"]},
+                    "file": {"type": "string"}, "line": {"type": "integer", "minimum": 0},
+                    "ruleId": {"type": "string"}, "dimension": {"type": "string"}, "message": {"type": "string"},
                 },
             },
         },
@@ -115,7 +110,6 @@ STAMP_SCHEMAS: dict[str, tuple[str, ...]] = {
     "workflow-verdict": ("nonce", "stepIndex", "verdict", "resultSha256"),
     "workflow-executed": ("kind", "nonce", "stepIdx", "scriptSha256", "verdict", "resultSha256", "verifiedAt"),
 }
-
 def normalize_rel_path(raw_path: str) -> str:
     """Normalize a workspace-relative path without stripping leading dotfile dots."""
     norm = (raw_path or "").replace("\\", "/").strip()
@@ -169,7 +163,6 @@ class GateResult:
             self.exit_code = EXIT_FAIL
         if not self.status:
             self.status = "OK" if self.ok else "FAIL"
-
 def detect_platform_for_path(rel_path: str) -> Optional[str]:
     """Map a workspace-relative path to one of PLATFORM_IDS when applicable."""
     lower = normalize_rel_path(rel_path).lower()
@@ -178,7 +171,6 @@ def detect_platform_for_path(rel_path: str) -> Optional[str]:
     if lower.endswith(".xcodeproj") or "/.xcodeproj/" in lower:
         return "ios"
     return next((pid for pid in ("angular", "dotnet", "android", "ios") if any(lower.endswith(ext) for ext in PLATFORM_EXTENSIONS[pid])), None)
-
 def extract_jit_block(markdown_text: str, platform_id: str) -> str:
     """Extract the concise JIT contract slice for platform_id from platform-contracts.md."""
     if platform_id not in PLATFORM_IDS:
@@ -187,7 +179,6 @@ def extract_jit_block(markdown_text: str, platform_id: str) -> str:
     s_idx = markdown_text.find(s_tag)
     e_idx = markdown_text.find(e_tag, s_idx + len(s_tag)) if s_idx >= 0 else -1
     return "" if (s_idx < 0 or e_idx < 0) else markdown_text[s_idx + len(s_tag) : e_idx].strip()
-
 def validate_metric_payload(kind: str, payload: dict[str, Any]) -> tuple[bool, str]:
     """Verify required keys for a telemetry record before appending to metrics.jsonl."""
     req = METRIC_SCHEMAS.get(kind)
@@ -195,24 +186,26 @@ def validate_metric_payload(kind: str, payload: dict[str, Any]) -> tuple[bool, s
         return False, f"Unknown metric kind '{kind}'"
     miss = [k for k in req if k not in payload]
     return (False, f"Metric '{kind}' missing keys: {', '.join(miss)}") if miss else (True, "")
-
 def validate_stamp_payload(stamp_name: str, payload: dict[str, Any]) -> tuple[bool, str]:
     """Verify required keys for one of the 14 frozen stamp schemas."""
-    req = STAMP_SCHEMAS.get("review-rounds" if stamp_name.startswith("review-rounds-") else stamp_name)
+    if stamp_name.startswith("review-rounds-"):
+        suffix = stamp_name[len("review-rounds-") :]
+        if suffix not in REVIEW_KINDS or payload.get("kind") not in REVIEW_KINDS:
+            return False, f"Invalid review-rounds kind '{suffix}'"
+        key = "review-rounds"
+    else:
+        key = stamp_name
+    req = STAMP_SCHEMAS.get(key)
     if req is None:
         return False, f"Unknown stamp schema '{stamp_name}'"
     miss = [k for k in req if k not in payload]
     return (False, f"Stamp '{stamp_name}' missing keys: {', '.join(miss)}") if miss else (True, "")
-
 def format_gate_result(result: GateResult, as_json: bool = False) -> str:
     """Render compact single-line output (with bounded FAIL details) or structured JSON."""
     if result.raw_stdout is not None:
         return result.raw_stdout
     if as_json:
-        env: dict[str, Any] = {
-            "ok": result.ok, "gate": result.gate, "status": result.status,
-            "summary": result.summary, "exitCode": result.exit_code,
-        }
+        env: dict[str, Any] = {"ok": result.ok, "gate": result.gate, "status": result.status, "summary": result.summary, "exitCode": result.exit_code}
         if result.next_cmd:
             env["next"] = result.next_cmd
         if result.details:
@@ -224,7 +217,6 @@ def format_gate_result(result: GateResult, as_json: bool = False) -> str:
     if result.next_cmd:
         head = f"{head} next={result.next_cmd}"
     return f"{head}\n" + "\n".join(result.details[:60]) if (not result.ok and result.details) else head
-
 def dispatch_command(cmd_name: str, args: Any, ctx: HarnessContext) -> GateResult:
     """Lazily import and invoke a registered command handler from COMMANDS."""
     target = COMMANDS.get(cmd_name)
@@ -238,10 +230,7 @@ def dispatch_command(cmd_name: str, args: Any, ctx: HarnessContext) -> GateResul
             return GateResult(ok=False, gate=cmd_name, summary="module-not-loaded", exit_code=EXIT_FAIL)
         raise
     handler = getattr(module, fn_name, None)
-    if handler is None:
-        return GateResult(ok=False, gate=cmd_name, summary="module-not-loaded", exit_code=EXIT_FAIL)
-    return handler(args, ctx)
-
+    return handler(args, ctx) if handler is not None else GateResult(ok=False, gate=cmd_name, summary="module-not-loaded", exit_code=EXIT_FAIL)
 def close_lifecycle(ctx: HarnessContext, branch: str, mode: str = "local") -> GateResult:
     """Shared protocol entrypoint to close a merged branch lifecycle via evolve."""
     if mode not in ("local", "remote"):

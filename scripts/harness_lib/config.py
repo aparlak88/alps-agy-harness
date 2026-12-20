@@ -31,29 +31,21 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-REQUIRED_CLAUDE_FLAGS: tuple[str, ...] = ("--safe-mode", "--effort", "--max-turns", "--permission-prompts")
-
+REQUIRED_CLAUDE_FLAGS: tuple[str, ...] = ("--safe-mode", "--effort", "--permission-mode", "--permission-prompts")
 class ConfigValidationError(ValueError):
     """Raised when .harness/config.json, env overrides, or CLI flags violate schema rules."""
-
 def _deep_merge(base: dict[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
     merged = copy.deepcopy(base)
     for key, val in override.items():
-        if isinstance(val, Mapping) and isinstance(merged.get(key), dict):
-            merged[key] = _deep_merge(merged[key], val)
-        else:
-            merged[key] = copy.deepcopy(val)
+        merged[key] = _deep_merge(merged[key], val) if (isinstance(val, Mapping) and isinstance(merged.get(key), dict)) else copy.deepcopy(val)
     return merged
-
 def _require_on_off(name: str, val: Any) -> None:
     if not isinstance(val, str) or val not in ("on", "off"):
         raise ConfigValidationError(f"Invalid {name}='{val}': expected 'on' or 'off'")
-
 def _require_int_range(name: str, val: Any, low: int, high: int) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or val < low or val > high:
         raise ConfigValidationError(f"Invalid {name}='{val}': expected integer in {low}..{high}")
     return val
-
 def _validate_model_name(field_name: str, value: Any, allow_empty: bool = False) -> None:
     if not isinstance(value, str):
         raise ConfigValidationError(f"Invalid {field_name}: expected string")
@@ -62,7 +54,6 @@ def _validate_model_name(field_name: str, value: Any, allow_empty: bool = False)
         raise ConfigValidationError(f"Invalid {field_name}: cannot be empty")
     if stripped.startswith("-"):
         raise ConfigValidationError(f"Invalid {field_name}='{value}': flag-like model names are forbidden")
-
 def validate_config_dict(cfg: dict[str, Any]) -> None:
     """Validate a merged configuration dictionary strictly against SPEC §3.1 constraints."""
     if cfg.get("routingProfile") not in ("quality", "economy"):
@@ -91,9 +82,8 @@ def validate_config_dict(cfg: dict[str, Any]) -> None:
         raise ConfigValidationError("Invalid review.providers")
     if review.get("prAuditorMode") not in ("hybrid", "full"):
         raise ConfigValidationError(f"Invalid review.prAuditorMode='{review.get('prAuditorMode')}'")
-    _validate_model_name("review.agyOpusModel", review.get("agyOpusModel"))
-    _validate_model_name("review.claudeCliModel", review.get("claudeCliModel"))
-    _validate_model_name("review.openrouterModel", review.get("openrouterModel"))
+    for m_key in ("agyOpusModel", "claudeCliModel", "openrouterModel"):
+        _validate_model_name(f"review.{m_key}", review.get(m_key))
     or_models = review.get("openrouterModels")
     if not isinstance(or_models, dict):
         raise ConfigValidationError("Invalid review.openrouterModels")
@@ -101,7 +91,6 @@ def validate_config_dict(cfg: dict[str, Any]) -> None:
         if kind not in REVIEW_KINDS:
             raise ConfigValidationError(f"Unknown review.openrouterModels key '{kind}'")
         _validate_model_name(f"review.openrouterModels.{kind}", model_val, allow_empty=True)
-
 def compute_config_sha256(cfg_or_raw: Any) -> str:
     """Compute canonical SHA-256 over raw config bytes or canonicalized config dict."""
     if isinstance(cfg_or_raw, bytes):
@@ -109,7 +98,6 @@ def compute_config_sha256(cfg_or_raw: Any) -> str:
     if isinstance(cfg_or_raw, str):
         return hashlib.sha256(cfg_or_raw.encode("utf-8")).hexdigest()
     return hashlib.sha256(json.dumps(cfg_or_raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
-
 def _load_base_file_config(main_project_root: Path) -> tuple[dict[str, Any], str]:
     cfg_path = main_project_root / ".harness" / "config.json"
     if not cfg_path.is_file():
@@ -126,7 +114,6 @@ def _load_base_file_config(main_project_root: Path) -> tuple[dict[str, Any], str
     merged = _deep_merge(DEFAULT_CONFIG, parsed)
     validate_config_dict(merged)
     return merged, compute_config_sha256(raw_bytes)
-
 def load_config(main_project_root: Path, cli_overrides: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> tuple[dict[str, Any], str]:
     """Load effective config applying precedence: CLI > env (downward-only rounds) > file > defaults."""
     cfg, config_sha = _load_base_file_config(main_project_root)
@@ -169,7 +156,6 @@ def load_config(main_project_root: Path, cli_overrides: Optional[Mapping[str, An
 
     validate_config_dict(cfg)
     return cfg, config_sha
-
 def is_provider_override(
     main_project_root: Path, cli_provider: Optional[str] = None, cli_model: Optional[str] = None,
     cli_max_rounds: Optional[int] = None, review_kind: str = "pre-pr", env: Optional[Mapping[str, str]] = None,
@@ -192,16 +178,17 @@ def is_provider_override(
         exp = {"agy_opus": base_rev["agyOpusModel"], "claude_cli": base_rev["claudeCliModel"], "openrouter": base_or}.get(t_prov, "")
         if cli_model.strip() != exp:
             reasons.append("--model")
-    if cli_max_rounds is not None and cli_max_rounds > base_rev["maxReviewRounds"]:
+    eff_cap = base_rev["maxReviewRounds"]
+    if env_map.get("HARNESS_MAX_REVIEW_ROUNDS", "").strip().isdigit():
+        eff_cap = min(eff_cap, int(env_map["HARNESS_MAX_REVIEW_ROUNDS"].strip()))
+    if cli_max_rounds is not None and cli_max_rounds > eff_cap:
         reasons.append("--max-rounds")
     return bool(reasons), reasons
-
 def is_budget_excluded(rel_path: str, config: Mapping[str, Any]) -> bool:
     """Match budgetExcludeGlobs against full repository-root-relative path (never basename-only)."""
     norm = normalize_rel_path(rel_path)
     globs = config.get("budgets", {}).get("budgetExcludeGlobs", [])
     return any(fnmatch.fnmatchcase(norm, normalize_rel_path(str(pat))) for pat in globs)
-
 def load_secrets_env(main_project_root: Path) -> dict[str, str]:
     """Read .harness/secrets.env strictly into process memory without mutating os.environ."""
     secrets_path = main_project_root / ".harness" / "secrets.env"
@@ -214,15 +201,13 @@ def load_secrets_env(main_project_root: Path) -> dict[str, str]:
             continue
         if line.startswith("export "):
             line = line[7:].strip()
-        if "=" not in line:
-            continue
-        key, val = [part.strip() for part in line.split("=", 1)]
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
-        if key:
-            values[key] = val
+        if "=" in line:
+            key, val = [part.strip() for part in line.split("=", 1)]
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            if key:
+                values[key] = val
     return values
-
 def _is_self_host_manifest(directory: Path) -> bool:
     manifest = directory / "plugin.json"
     if not manifest.is_file():
@@ -231,7 +216,6 @@ def _is_self_host_manifest(directory: Path) -> bool:
         return json.loads(manifest.read_text(encoding="utf-8")).get("name") == "alps-agy-harness"
     except Exception:
         return False
-
 def validate_install_scope(
     plugin_root: Path, workspace: Path, main_project_root: Path, git_common_dir: Optional[Path],
     plugin_git_common_dir: Optional[Path] = None, plugin_worktree_top: Optional[Path] = None,
@@ -240,21 +224,21 @@ def validate_install_scope(
     real_plugin, real_ws, real_main = plugin_root.resolve(), workspace.resolve(), main_project_root.resolve()
     main_mount = real_main / ".agents" / "plugins" / "alps-agy-harness"
     ws_mount = real_ws / ".agents" / "plugins" / "alps-agy-harness"
+    is_nested_plugin_dir = len(real_plugin.parts) >= 4 and real_plugin.parts[-3:] == (".agents", "plugins", "alps-agy-harness")
     if not main_mount.is_symlink() and real_plugin == main_mount.resolve():
         return True, "target_project", "Mounted inside <main_project_root>/.agents/plugins/alps-agy-harness"
     if git_common_dir is not None and not ws_mount.is_symlink() and real_plugin == ws_mount.resolve():
         return True, "target_project", "Mounted inside project worktree .agents/plugins/alps-agy-harness"
-    if real_plugin == real_main and _is_self_host_manifest(real_plugin):
+    if not is_nested_plugin_dir and real_plugin == real_main and _is_self_host_manifest(real_plugin):
         return True, "self_host_root", "Self-hosting root repository mode"
     if (
-        git_common_dir is not None and plugin_git_common_dir is not None
+        not is_nested_plugin_dir and git_common_dir is not None and plugin_git_common_dir is not None
         and plugin_git_common_dir.resolve() == git_common_dir.resolve()
         and plugin_worktree_top is not None and real_plugin == plugin_worktree_top.resolve()
         and _is_self_host_manifest(real_plugin)
     ):
         return True, "self_host_worktree", "Self-hosting linked worktree mode"
     return False, "invalid", "Global or external installation rejected: install solely under <project>/.agents/plugins/alps-agy-harness/"
-
 def _probe_claude_cli_flags(main_project_root: Path, claude_bin: str) -> tuple[bool, str]:
     bin_path = Path(claude_bin)
     try:
@@ -271,7 +255,7 @@ def _probe_claude_cli_flags(main_project_root: Path, claude_bin: str) -> tuple[b
         except Exception:
             pass
     try:
-        proc = subprocess.run([str(bin_path), "--help"], capture_output=True, text=True, timeout=5)
+        proc = subprocess.run([str(bin_path), "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
         help_text = f"{proc.stdout}\n{proc.stderr}"
     except Exception as exc:
         return False, f"help_probe_failed:{exc}"
@@ -286,7 +270,6 @@ def _probe_claude_cli_flags(main_project_root: Path, claude_bin: str) -> tuple[b
     except OSError:
         pass
     return ok, reason
-
 def provider_readiness(main_project_root: Path, config: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None, conv_id: str = "") -> dict[str, dict[str, Any]]:
     """Inspect readiness of agy_opus, claude_cli, and openrouter without leaking secret values."""
     cfg = DEFAULT_CONFIG if config is None else config

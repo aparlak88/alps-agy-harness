@@ -23,23 +23,18 @@ WEB_UI_SUFFIXES: tuple[str, ...] = (
     ".html", ".htm", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".css", ".scss", ".sass", ".less", ".component.ts"
 )
 ANDROID_LAYOUT_RE = re.compile(r"(?:^|/)res/layout/[^/]+\.xml$", re.IGNORECASE)
-
 def is_test_file(rel_path: str) -> bool: return bool(UI_TEST_FILE_RE.search(normalize_rel_path(rel_path)))
-
 def is_ui_file(rel_path: str) -> bool:
     norm = normalize_rel_path(rel_path)
     if not norm or is_test_file(norm) or norm.startswith(("docs/", ".harness/", ".agents/")):
         return False
     lower = norm.lower()
     return bool(ANDROID_LAYOUT_RE.search(lower) or any(lower.endswith(sfx) for sfx in WEB_UI_SUFFIXES))
-
 def is_glossary_exempt_doc(rel_path: str) -> bool:
     return normalize_rel_path(rel_path) in ("AGENTS.md", "rules/AGENTS.md", "docs/canon/glossary.md", "docs/parking-lot.md")
-
 def is_glossary_scoped_doc(rel_path: str) -> bool:
     norm = normalize_rel_path(rel_path)
     return (not is_glossary_exempt_doc(norm)) and (norm == "README.md" or (norm.startswith("docs/") and norm.endswith(".md")))
-
 def has_glossary_section(markdown_text: str) -> bool:
     """Verify trailing non-empty '## Teknik Terimler Sözlüğü' or '## Technical Glossary' section."""
     lines = [ln.rstrip("\r") for ln in (markdown_text or "").split("\n")]
@@ -54,10 +49,7 @@ def has_glossary_section(markdown_text: str) -> bool:
         return False
     tail = [ln.strip() for ln in lines[last_idx + 1 :] if ln.strip() and not ln.strip().startswith("<!--")]
     table_rows = [ln for ln in tail if "|" in ln and not re.fullmatch(r"[\s|:-]+", ln)]
-    if len(table_rows) >= 2:
-        return True
-    return any(ln.startswith(("-", "*", "1.")) and len(ln) >= 10 for ln in tail)
-
+    return len(table_rows) >= 2 or any(ln.startswith(("-", "*", "1.")) and len(ln) >= 10 for ln in tail)
 def validate_walkthrough(wt_text: str, diff_files: list[str]) -> tuple[bool, str]:
     """Validate >=2 Mermaid diagrams and 100% per-file Ne/Neden coverage in walkthrough markdown."""
     if not wt_text or not wt_text.strip():
@@ -134,21 +126,18 @@ def validate_walkthrough(wt_text: str, diff_files: list[str]) -> tuple[bool, str
     if shallow:
         return False, f"walkthrough has shallow Ne/Neden explanation for: {', '.join(shallow)}"
     return True, ""
-
 def _write_stamp(state_dir: Path, stamp_name: str, payload: dict[str, Any]) -> None:
     ok, err = validate_stamp_payload(stamp_name, payload)
     if not ok:
         raise ValueError(err)
     with state_mod.locked_state_file(state_dir, stamp_name):
         state_mod.atomic_write_json(state_dir, f"{stamp_name}.json", payload)
-
 def _track_budget_defaults(track_class: str, config: dict[str, Any]) -> tuple[int, int, Optional[int]]:
     if track_class == "full_project":
         return 20, 3500, None
     spec = (config.get("budgets", {}) or {}).get(track_class, {})
     mt = spec.get("maxTouchedFiles")
     return int(spec.get("maxNewProdFiles", 2)), int(spec.get("maxNetProdLoc", 250)), (int(mt) if mt is not None else None)
-
 def cmd_track(args: Any, ctx: HarnessContext) -> GateResult:
     track_class = str(getattr(args, "track_class", "") or "").strip()
     if track_class not in TRACK_CLASSES:
@@ -162,12 +151,10 @@ def cmd_track(args: Any, ctx: HarnessContext) -> GateResult:
         payload["maxTouchedFiles"] = max_touched
     _write_stamp(ctx.branch_state_dir, "track", payload)
     return GateResult(ok=True, gate="track", summary=f"class={track_class} maxNewFiles={max_new} maxNetLoc={max_loc}", data=payload)
-
 def cmd_quick_fix(args: Any, ctx: HarnessContext) -> GateResult:
     res = cmd_track(type("_QF", (), {"track_class": "quick_fix", "confidence": getattr(args, "confidence", 1.0)})(), ctx)
     res.gate = "quick-fix"
     return res
-
 def cmd_context7(args: Any, ctx: HarnessContext) -> GateResult:
     pkg = str(getattr(args, "package", "") or "").strip()
     ver = str(getattr(args, "version", "") or "").strip()
@@ -183,7 +170,6 @@ def cmd_context7(args: Any, ctx: HarnessContext) -> GateResult:
     payload = {"packages": pkgs, "updatedAt": now}
     _write_stamp(ctx.branch_state_dir, "context7-verified", payload)
     return GateResult(ok=True, gate="context7", summary=f"verified={pkg}@{ver} source={src}", data=payload)
-
 def cmd_ui(args: Any, ctx: HarnessContext) -> GateResult:
     verdict = str(getattr(args, "verdict", "") or "").strip()
     p0, p1 = getattr(args, "p0", None), getattr(args, "p1", None)
@@ -200,7 +186,6 @@ def cmd_ui(args: Any, ctx: HarnessContext) -> GateResult:
     payload = {"verdict": verdict, "codeTreeSha": code_sha, "headOid": head_oid, "p0Count": p0, "p1Count": p1, "targets": targets, "timestamp": state_mod.utc_now_iso()}
     _write_stamp(ctx.branch_state_dir, "ui-pass", payload)
     return GateResult(ok=(verdict == "PASS"), gate="ui", summary=f"verdict={verdict} p0={p0} p1={p1}", data=payload)
-
 def compute_security_scope(workspace: Path, state_dir: Path) -> dict[str, Any]:
     """Compute full vs incremental security audit scope from security-pass.json."""
     base_ref, head_oid = state_mod.resolve_base_branch(workspace), state_mod.get_head_oid(workspace)
@@ -235,7 +220,7 @@ def compute_security_scope(workspace: Path, state_dir: Path) -> dict[str, Any]:
     changed: list[str] = []
     frange = f"{current_mb}..HEAD" if (mode == "full" and current_mb) else diff_range
     if head_oid != "UNBORN" and ".." in frange:
-        dres = state_mod.run_git(workspace, ["-c", "core.quotePath=true", "diff", "--name-only", frange])
+        dres = state_mod.run_git(workspace, ["-c", "core.quotePath=true", "diff", "--name-only", frange, "--"])
         if dres.returncode == 0:
             changed = [ln.strip() for ln in dres.stdout.splitlines() if ln.strip()]
     changed_sec = [f for f in changed if not state_mod.is_security_tree_excluded(f)]
@@ -245,11 +230,9 @@ def compute_security_scope(workspace: Path, state_dir: Path) -> dict[str, Any]:
         "auditedHeadOid": audited_head, "mergeBaseOid": current_mb, "diffRange": diff_range,
         "securityTreeSha": cur_sec_sha, "stampFresh": fresh, "changedFiles": changed, "changedSecurityFiles": changed_sec,
     }
-
 def cmd_security_scope(args: Any, ctx: HarnessContext) -> GateResult:
     sc = compute_security_scope(ctx.workspace, ctx.branch_state_dir)
     return GateResult(ok=True, gate="security-scope", summary=f"mode={sc['mode']} range={sc['diffRange']} files={len(sc['changedSecurityFiles'])} fresh={sc['stampFresh']}", data=sc)
-
 def cmd_security(args: Any, ctx: HarnessContext) -> GateResult:
     verdict = str(getattr(args, "verdict", "") or "").strip()
     crit, imp = getattr(args, "critical", None), getattr(args, "important", None)
@@ -285,36 +268,39 @@ def cmd_security(args: Any, ctx: HarnessContext) -> GateResult:
     payload = {"verdict": verdict, "securityTreeSha": sec_sha, "auditedHeadOid": target_oid, "mergeBaseOid": mb_oid, "baseRef": base_ref, "criticalCount": crit, "importantCount": imp, "timestamp": state_mod.utc_now_iso()}
     _write_stamp(ctx.branch_state_dir, "security-pass", payload)
     return GateResult(ok=(verdict == "PASS"), gate="security", summary=f"verdict={verdict} critical={crit} important={imp}", data=payload)
-
 def _read_git_blob_text(workspace: Path, ref: str, rel_path: str) -> Optional[str]:
-    if ref == "HEAD" and (workspace / rel_path).is_file():
-        return (workspace / rel_path).read_text(encoding="utf-8", errors="replace")
     res = state_mod.run_git(workspace, ["show", f"{ref}:{rel_path}"])
     return res.stdout if res.returncode == 0 else None
-
-def _compute_branch_diff_stats(workspace: Path, base_ref: str, target_ref: str) -> tuple[list[str], list[str], dict[str, tuple[int, int]]]:
+def _compute_branch_diff_stats(workspace: Path, base_ref: str, target_ref: str) -> tuple[bool, list[str], list[str], dict[str, tuple[int, int]]]:
     mb_res = state_mod.run_git(workspace, ["merge-base", base_ref, target_ref])
-    dr = f"{(mb_res.stdout.strip() if mb_res.returncode == 0 and mb_res.stdout.strip() else base_ref)}..{target_ref}"
-    n_res = state_mod.run_git(workspace, ["-c", "core.quotePath=false", "diff", "--name-only", "-M", dr])
-    a_res = state_mod.run_git(workspace, ["-c", "core.quotePath=false", "diff", "--name-only", "--diff-filter=A", dr])
-    s_res = state_mod.run_git(workspace, ["-c", "core.quotePath=false", "diff", "--numstat", "-M", dr])
-    diffs = [normalize_rel_path(ln) for ln in n_res.stdout.splitlines() if normalize_rel_path(ln)] if n_res.returncode == 0 else []
-    added = [normalize_rel_path(ln) for ln in a_res.stdout.splitlines() if normalize_rel_path(ln)] if a_res.returncode == 0 else []
+    if mb_res.returncode != 0 or not state_mod.HEX_OID_RE.fullmatch(mb_res.stdout.strip()):
+        return False, [], [], {}
+    dr = f"{mb_res.stdout.strip()}..{target_ref}"
+    n_res = state_mod.run_git(workspace, ["diff", "-z", "--name-only", "-M", dr, "--"])
+    a_res = state_mod.run_git(workspace, ["diff", "-z", "--name-only", "--diff-filter=A", dr, "--"])
+    s_res = state_mod.run_git(workspace, ["diff", "-z", "--numstat", "-M", dr, "--"])
+    if any(r.returncode != 0 for r in (n_res, a_res, s_res)):
+        return False, [], [], {}
+    diffs = [normalize_rel_path(p) for p in n_res.stdout.split("\0") if normalize_rel_path(p)]
+    added = [normalize_rel_path(p) for p in a_res.stdout.split("\0") if normalize_rel_path(p)]
     locs: dict[str, tuple[int, int]] = {}
-    if s_res.returncode == 0:
-        for ln in s_res.stdout.splitlines():
-            parts = ln.split("\t")
-            if len(parts) >= 3:
-                rp = re.sub(r"\{[^{}]*=>\s*([^{}]*)\}", r"\1", parts[2])
-                rp = rp.split("=>")[-1].strip() if "=>" in rp else rp
-                locs[normalize_rel_path(rp)] = (int(parts[0]) if parts[0].isdigit() else 0, int(parts[1]) if parts[1].isdigit() else 0)
-    return diffs, added, locs
-
+    tokens, idx = s_res.stdout.split("\0"), 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        idx += 1
+        parts = tok.split("\t", 2) if tok else []
+        if len(parts) == 3:
+            add_s, del_s, p_part = parts
+            if p_part == "" and idx + 1 < len(tokens):
+                p_part, idx = tokens[idx + 1], idx + 2
+            locs[normalize_rel_path(p_part)] = (int(add_s) if add_s.isdigit() else 0, int(del_s) if del_s.isdigit() else 0)
+    return True, diffs, added, locs
 def verify_pr_stamps(ctx: HarnessContext, target_branch: Optional[str] = None) -> GateResult:
     """Verify PR/merge stamps, rounds integrity, parametric glossary/walkthrough, and numstat budgets."""
     branch = (target_branch or ctx.branch or "HEAD").strip()
     target_ref = branch if branch != "HEAD" else "HEAD"
-    state_dir = ctx.state_root / (state_mod.slugify_branch(branch) if target_branch else ctx.branch_slug)
+    slug = state_mod.slugify_branch(branch) if target_branch else ctx.branch_slug
+    state_dir = ctx.state_root / slug
     cli = f"python3 {ctx.cli_path}"
 
     head_oid, code_sha = state_mod.get_head_oid(ctx.workspace, target_ref), state_mod.compute_code_tree_sha(ctx.workspace, target_ref)
@@ -338,7 +324,11 @@ def verify_pr_stamps(ctx: HarnessContext, target_branch: Optional[str] = None) -
     t_class = str(track["class"])
 
     base_ref = state_mod.resolve_base_branch(ctx.workspace)
-    diffs, added, locs = _compute_branch_diff_stats(ctx.workspace, base_ref, target_ref) if base_ref else ([], [], {})
+    if not base_ref:
+        return GateResult(ok=False, gate="verify-pr-stamps", status=VERIFY_STATUS_STAMP_MISSING, summary="missing-base-branch")
+    diff_ok, diffs, added, locs = _compute_branch_diff_stats(ctx.workspace, base_ref, target_ref)
+    if not diff_ok:
+        return GateResult(ok=False, gate="verify-pr-stamps", status=VERIFY_STATUS_STAMP_MISSING, summary="git-diff-failed")
 
     if t_class != "quick_fix":
         pr = state_mod.read_json_file(state_dir / "pr-review-pass.json") or {}
@@ -348,8 +338,9 @@ def verify_pr_stamps(ctx: HarnessContext, target_branch: Optional[str] = None) -
             return GateResult(ok=False, gate="verify-pr-stamps", status=VERIFY_STATUS_STAMP_MISSING, summary="missing-or-stale-pr-review-stamp", next_cmd=f"{cli} pre-pr-run")
 
         mut = state_mod.read_json_file(state_dir / "mutation.json") or {}
-        thr = int(ctx.config.get("mutationThreshold", 70))
-        if not (mut.get("verdict") == "PASS" and mut.get("codeTreeSha") == code_sha and float(mut.get("score", 0)) >= float(mut.get("threshold", thr))):
+        cfg_thr = float(ctx.config.get("mutationThreshold", 70))
+        eff_thr = max(cfg_thr, float(mut.get("threshold", cfg_thr) or cfg_thr))
+        if not (mut.get("verdict") == "PASS" and mut.get("codeTreeSha") == code_sha and float(mut.get("score", 0)) >= eff_thr):
             return GateResult(ok=False, gate="verify-pr-stamps", status=VERIFY_STATUS_STAMP_MISSING, summary="missing-or-stale-mutation-stamp", next_cmd=f"{cli} mutation --auto-stamp")
 
         ui_file = state_dir / "ui-pass.json"
@@ -366,11 +357,15 @@ def verify_pr_stamps(ctx: HarnessContext, target_branch: Optional[str] = None) -
                     return GateResult(ok=False, gate="verify-pr-stamps", status=VERIFY_STATUS_STAMP_MISSING, summary=f"missing-glossary:{d_rel}")
 
     if ctx.config.get("walkthrough") == "on":
-        wt_dir = ctx.workspace / "docs" / "walkthroughs"
-        wts = sorted(wt_dir.glob("*.md"), key=lambda p: p.stat().st_mtime_ns, reverse=True) if wt_dir.is_dir() else []
-        if not wts:
-            return GateResult(ok=False, gate="verify-pr-stamps", status=VERIFY_STATUS_STAMP_MISSING, summary="missing-walkthrough-file")
-        w_ok, w_err = validate_walkthrough(wts[0].read_text(encoding="utf-8", errors="replace"), diffs)
+        wt_blobs = [d for d in diffs if d.startswith("docs/walkthroughs/") and d.endswith(".md")]
+        wt_text = _read_git_blob_text(ctx.workspace, target_ref, wt_blobs[0]) if wt_blobs else None
+        if wt_text is None:
+            wt_dir = ctx.workspace / "docs" / "walkthroughs"
+            wts = sorted(wt_dir.glob(f"*{slug}*.md") if wt_dir.is_dir() else []) or (sorted(wt_dir.glob("*.md")) if wt_dir.is_dir() else [])
+            if len(wts) != 1:
+                return GateResult(ok=False, gate="verify-pr-stamps", status=VERIFY_STATUS_STAMP_MISSING, summary="missing-or-ambiguous-walkthrough-file")
+            wt_text = wts[0].read_text(encoding="utf-8", errors="replace")
+        w_ok, w_err = validate_walkthrough(wt_text, diffs)
         if not w_ok:
             return GateResult(ok=False, gate="verify-pr-stamps", status=VERIFY_STATUS_STAMP_MISSING, summary=f"invalid-walkthrough:{w_err}")
 
@@ -383,22 +378,21 @@ def verify_pr_stamps(ctx: HarnessContext, target_branch: Optional[str] = None) -
     def_new, def_loc, _ = _track_budget_defaults(t_class, ctx.config)
     max_new, max_loc = int(track.get("maxNewFiles", def_new)), int(track.get("maxNetLoc", def_loc))
     max_touched = track.get("maxTouchedFiles")
-    breaches = []
-    if len(c_added) > max_new:
-        breaches.append(f"newFiles={len(c_added)}>{max_new}")
-    if net_loc > max_loc:
-        breaches.append(f"netLoc={net_loc}>{max_loc}")
-    if max_touched is not None and len(b_diffs) > int(max_touched):
-        breaches.append(f"touchedFiles={len(b_diffs)}>{int(max_touched)}")
+    breaches = [
+        *([f"newFiles={len(c_added)}>{max_new}"] if len(c_added) > max_new else []),
+        *([f"netLoc={net_loc}>{max_loc}"] if net_loc > max_loc else []),
+        *([f"touchedFiles={len(b_diffs)}>{int(max_touched)}"] if max_touched is not None and len(b_diffs) > int(max_touched) else []),
+    ]
 
     stats = {"branch": branch, "track": t_class, "codeTreeSha": code_sha, "newFilesCount": len(c_added), "maxNewFiles": max_new, "netLoc": net_loc, "maxNetLoc": max_loc, "touchedFilesCount": len(b_diffs)}
     if breaches:
+        # quick_fix skips Pre-PR review/mutation ONLY while within quick_fix budget; over-budget quick_fix is hard-denied!
+        if t_class == "quick_fix":
+            return GateResult(ok=False, gate="verify-pr-stamps", status=VERIFY_STATUS_STAMP_MISSING, summary=f"quick-fix-over-budget-requires-reviewed-track:{','.join(breaches)}", next_cmd=f"{cli} track --class small_change", data=stats)
         return GateResult(ok=False, gate="verify-pr-stamps", status=VERIFY_STATUS_BUDGET_EXCEEDED, summary=f"budget-exceeded:{','.join(breaches)}", data=stats)
     return GateResult(ok=True, gate="verify-pr-stamps", status=VERIFY_STATUS_OK, summary=f"branch={branch} track={t_class} newFiles={len(c_added)}/{max_new} netLoc={net_loc}/{max_loc}", data=stats)
-
 def cmd_verify_pr_stamps(args: Any, ctx: HarnessContext) -> GateResult:
     return verify_pr_stamps(ctx, target_branch=getattr(args, "branch", None))
-
 def cmd_clear_pr_audit(args: Any, ctx: HarnessContext) -> GateResult:
     verdict = str(getattr(args, "verdict", "PASS") or "PASS").strip()
     if verdict not in ("PASS", "CHANGES_REQUESTED"):
@@ -417,12 +411,19 @@ def cmd_clear_pr_audit(args: Any, ctx: HarnessContext) -> GateResult:
                 dims.append(d)
 
     exp_branch = str(getattr(args, "branch", "") or "").strip()
-    t_dir = ctx.state_root / state_mod.slugify_branch(exp_branch) if exp_branch else ctx.branch_state_dir
-    if not (t_dir / "pr-audit-pending.json").is_file() and ctx.state_root.is_dir():
-        for entry in sorted(ctx.state_root.iterdir()):
-            if entry.is_dir() and not entry.is_symlink() and (entry / "pr-audit-pending.json").is_file():
-                t_dir = entry
-                break
+    if exp_branch:
+        t_dir = ctx.state_root / state_mod.slugify_branch(exp_branch)
+        if not (t_dir / "pr-audit-pending.json").is_file():
+            return GateResult(ok=False, gate="clear-pr-audit", summary=f"no-pending-audit-for-branch:{exp_branch}")
+    elif (ctx.branch_state_dir / "pr-audit-pending.json").is_file():
+        t_dir = ctx.branch_state_dir
+    else:
+        candidates = [e for e in sorted(ctx.state_root.iterdir()) if e.is_dir() and not e.is_symlink() and (e / "pr-audit-pending.json").is_file()] if ctx.state_root.is_dir() else []
+        if not candidates:
+            return GateResult(ok=False, gate="clear-pr-audit", summary="no-pending-audit")
+        if len(candidates) > 1:
+            return GateResult(ok=False, gate="clear-pr-audit", summary="multiple-pending-audits-specify-branch")
+        t_dir = candidates[0]
 
     pending = state_mod.read_json_file(t_dir / "pr-audit-pending.json") or {}
     b_name = str(pending.get("branch") or exp_branch or ctx.branch)
@@ -438,15 +439,16 @@ def cmd_clear_pr_audit(args: Any, ctx: HarnessContext) -> GateResult:
         return GateResult(ok=False, gate="clear-pr-audit", summary=f"changes-requested:critical={crit},important={imp}", data=mpayload)
 
     p_path = t_dir / "pr-audit-pending.json"
-    if p_path.is_file():
-        with state_mod.locked_state_file(t_dir, "pr-audit-pending"):
-            if p_path.is_file():
-                p_path.unlink()
+    with state_mod.locked_state_file(t_dir, "pr-audit-pending"):
+        if p_path.is_file():
+            p_path.unlink()
 
     lc = state_mod.read_json_file(t_dir / "pr-lifecycle.json")
     if isinstance(lc, dict) and lc.get("mode") == "local" and lc.get("status") != "closed":
         cres = close_lifecycle(ctx, branch=b_name, mode="local")
         if cres.ok or cres.summary == "module-not-loaded":
+            if cres.summary == "module-not-loaded":
+                state_mod.append_metric(ctx.main_project_root, "lifecycle_closed", {"branch": b_name, "mode": "local", "escapeCount": crit + imp})
             lc["status"], lc["closedAt"] = "closed", state_mod.utc_now_iso()
             with state_mod.locked_state_file(t_dir, "pr-lifecycle"):
                 state_mod.atomic_write_json(t_dir, "pr-lifecycle.json", lc)

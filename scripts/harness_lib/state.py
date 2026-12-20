@@ -32,11 +32,15 @@ class AgentsMdSplit:
     has_markers: bool
     marker_valid: bool
     error: str = ""
-
 def utc_now_iso() -> str: return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 def sha256_bytes(data: bytes) -> str: return hashlib.sha256(data).hexdigest()
 def sha256_text(text: str) -> str: return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
-
+def is_path_within(parent: Path, child: Path) -> bool:
+    """Return True when child resolves inside or equal to parent."""
+    try:
+        return os.path.commonpath([str(parent.resolve()), str(child.resolve())]) == str(parent.resolve())
+    except (OSError, ValueError):
+        return False
 def compute_rounds_state_sha256(rounds_data: Mapping[str, Any]) -> str:
     """Compute tamper-detection SHA-256 over review-rounds-<kind>.json excluding roundsStateSha256."""
     filtered = {k: v for k, v in rounds_data.items() if k != "roundsStateSha256"}
@@ -54,7 +58,6 @@ def locked_state_file(state_dir: Path, lock_name: str) -> Iterator[None]:
         with contextlib.suppress(OSError):
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         fh.close()
-
 def atomic_write_text(target_path: Path, content: str, mode: Optional[int] = None) -> Path:
     """Atomically write text using a sibling temp file in target_path.parent (never /tmp)."""
     parent = target_path.parent
@@ -67,18 +70,16 @@ def atomic_write_text(target_path: Path, content: str, mode: Optional[int] = Non
         if mode is not None:
             os.chmod(tmp_path, mode)
         os.replace(tmp_path, target_path)
-    except Exception:
+    except BaseException:
         with contextlib.suppress(OSError):
             if tmp_path.exists():
                 tmp_path.unlink()
         raise
     return target_path
-
 def atomic_write_json(target_dir: Path, filename: str, data: Any) -> Path:
     """Atomically serialize JSON into target_dir/filename without touching /tmp."""
     rendered = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, indent=2)
     return atomic_write_text(target_dir / filename, rendered if rendered.endswith("\n") else rendered + "\n")
-
 def read_json_file(path: Path) -> Optional[dict[str, Any]]:
     """Safely parse a JSON object from path, returning None when missing or malformed."""
     try:
@@ -88,7 +89,6 @@ def read_json_file(path: Path) -> Optional[dict[str, Any]]:
         return parsed if isinstance(parsed, dict) else None
     except Exception:
         return None
-
 def iter_project_files_safe(root: Path) -> Iterator[Path]:
     """Walk root with followlinks=False so self-hosting plugin symlinks never recurse."""
     skip = {".git", ".harness", ".worktrees", "__pycache__", "node_modules"}
@@ -98,7 +98,6 @@ def iter_project_files_safe(root: Path) -> Iterator[Path]:
             fpath = Path(dirpath) / fname
             if not fpath.is_symlink():
                 yield fpath
-
 def run_git(workspace: Path, args: list[str], stdin_data: Optional[str] = None, timeout_sec: int = 15) -> subprocess.CompletedProcess[str]:
     """Run a bounded git subprocess scoped to workspace."""
     cmd = ["git", "-C", str(workspace), *args]
@@ -106,7 +105,6 @@ def run_git(workspace: Path, args: list[str], stdin_data: Optional[str] = None, 
         return subprocess.run(cmd, input=stdin_data, capture_output=True, text=True, timeout=max(1, timeout_sec))
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args=cmd, returncode=124, stdout="", stderr="git timed out")
-
 def _nearest_existing_dir(path: Path) -> Optional[Path]:
     cur = path
     while True:
@@ -116,7 +114,6 @@ def _nearest_existing_dir(path: Path) -> Optional[Path]:
         if cur.parent == cur:
             return None
         cur = cur.parent
-
 def _has_git_marker_in_ancestors(start_dir: Path) -> bool:
     cur = start_dir.resolve()
     while True:
@@ -126,7 +123,6 @@ def _has_git_marker_in_ancestors(start_dir: Path) -> bool:
         if cur.parent == cur:
             return False
         cur = cur.parent
-
 def resolve_git_roots(path: Union[str, Path]) -> tuple[Optional[Path], Optional[Path], Optional[Path]]:
     """Resolve (worktree_toplevel, main_project_root, git_common_dir) for path."""
     existing = _nearest_existing_dir(Path(path))
@@ -150,13 +146,10 @@ def resolve_git_roots(path: Union[str, Path]) -> tuple[Optional[Path], Optional[
                     main_root = Path(ln[9:].strip()).resolve()
                     break
     return wt_top, main_root, common_dir
-
 def slugify_branch(branch: str) -> str: return re.sub(r"[^A-Za-z0-9]+", "-", branch).strip("-") or "default"
-
 def get_branch_name(workspace: Path) -> str:
     res = run_git(workspace, ["symbolic-ref", "--quiet", "--short", "HEAD"])
     return (res.stdout.strip() if res.returncode == 0 else "") or "HEAD"
-
 def get_branch_slug(workspace: Path, branch: Optional[str] = None) -> str:
     active = branch if branch is not None else get_branch_name(workspace)
     if active and active != "HEAD":
@@ -171,24 +164,20 @@ def get_branch_slug(workspace: Path, branch: Optional[str] = None) -> str:
     sha_res = run_git(workspace, ["rev-parse", "--short=7", "HEAD"])
     short = sha_res.stdout.strip() if sha_res.returncode == 0 else ""
     return f"detached-{short}" if short else "detached-unknown"
-
 def get_head_oid(workspace: Path, ref: str = "HEAD") -> str:
     if not ref or ref.startswith("-"):
         return "UNBORN"
     res = run_git(workspace, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
     oid = res.stdout.strip() if res.returncode == 0 else ""
     return oid if HEX_OID_RE.fullmatch(oid) else "UNBORN"
-
 def resolve_base_branch(workspace: Path) -> str:
     for cand in ("refs/heads/main", "refs/heads/master", "refs/heads/trunk", "origin/main", "origin/master", "origin/trunk"):
         if run_git(workspace, ["rev-parse", "--verify", "--quiet", cand]).returncode == 0:
             return cand[11:] if cand.startswith("refs/heads/") else cand
     return ""
-
 def is_security_tree_excluded(rel_path: str) -> bool:
     norm = normalize_rel_path(rel_path)
     return norm.startswith(SECURITY_TREE_EXCLUDED_PREFIXES) or norm in SECURITY_TREE_EXCLUDED_FILES
-
 def _filtered_tree_sha(workspace: Path, ref: str, exclude_fn: Callable[[str], bool]) -> str:
     if get_head_oid(workspace, ref) == "UNBORN":
         return "UNBORN"
@@ -203,15 +192,12 @@ def _filtered_tree_sha(workspace: Path, ref: str, exclude_fn: Callable[[str], bo
         kept.append(line)
     h_res = run_git(workspace, ["hash-object", "--stdin"], stdin_data="".join(kept))
     return h_res.stdout.strip() if h_res.returncode == 0 else "UNBORN"
-
 def compute_code_tree_sha(workspace: Path, ref: str = "HEAD") -> str:
     """Compute deterministic git tree SHA excluding docs/walkthroughs/* and docs/parking-lot.md."""
     return _filtered_tree_sha(workspace, ref, lambda p: p.startswith("docs/walkthroughs/") or p == "docs/parking-lot.md")
-
 def compute_security_tree_sha(workspace: Path, ref: str = "HEAD") -> str:
     """Compute deterministic git tree SHA over security-sensitive production/runtime surfaces."""
     return _filtered_tree_sha(workspace, ref, is_security_tree_excluded)
-
 def split_agents_md(text: str) -> AgentsMdSplit:
     """Parse root AGENTS.md into user section + HARNESS_EVOLVED block with strict marker integrity."""
     norm = text.replace("\r\n", "\n")
@@ -229,7 +215,6 @@ def split_agents_md(text: str) -> AgentsMdSplit:
     before, after = norm[:s_idx].rstrip("\n"), norm[b_end:].lstrip("\n")
     user_sec = f"{before}\n\n{after}".strip() if (before and after) else (before or after)
     return AgentsMdSplit(user_sec, block, inner, sha256_text(block), len(block.encode("utf-8")), True, True)
-
 def render_agents_md(user_section: str, evolved_inner: str, max_evolved_bytes: int = 3072) -> str:
     """Combine user rules section (never truncated) with a capped HARNESS_EVOLVED block."""
     parsed = split_agents_md(user_section)
@@ -240,10 +225,8 @@ def render_agents_md(user_section: str, evolved_inner: str, max_evolved_bytes: i
     if b_len > max_evolved_bytes:
         raise ValueError(f"HARNESS_EVOLVED block ({b_len} bytes) exceeds cap ({max_evolved_bytes} bytes)")
     return f"{clean_user}\n\n{block}\n" if clean_user else f"{block}\n"
-
 def sanitize_conv_id(conversation_id: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", (conversation_id or "").strip()).strip("-") or "default"
-
 def load_conv_state(main_project_root: Path, conversation_id: str) -> dict[str, Any]:
     cid = sanitize_conv_id(conversation_id)
     existing = read_json_file(main_project_root / ".harness" / "state" / f"conv-{cid}.json")
@@ -254,7 +237,6 @@ def load_conv_state(main_project_root: Path, conversation_id: str) -> dict[str, 
         "modelCalls": 0, "toolCalls": 0, "denyCount": 0, "denyRetryTurns": 0,
         "toolResultBytesEst": 0, "stopRetries": 0, "lastAgentStep": None, "updatedAt": utc_now_iso(),
     }
-
 def update_conv_state(main_project_root: Path, conversation_id: str, updater: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
     cid = sanitize_conv_id(conversation_id)
     sdir = main_project_root / ".harness" / "state"
@@ -264,7 +246,6 @@ def update_conv_state(main_project_root: Path, conversation_id: str, updater: Ca
         cur["updatedAt"] = utc_now_iso()
         atomic_write_json(sdir, f"conv-{cid}.json", cur)
         return cur
-
 def append_metric(main_project_root: Path, kind: str, payload: Mapping[str, Any]) -> Path:
     """Validate and atomically append a JSONL telemetry record to .harness/metrics.jsonl."""
     rec = dict(payload)
@@ -280,7 +261,6 @@ def append_metric(main_project_root: Path, kind: str, payload: Mapping[str, Any]
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
             fh.flush()
     return mpath
-
 def read_metrics(main_project_root: Path) -> list[dict[str, Any]]:
     mpath = main_project_root / ".harness" / "metrics.jsonl"
     if not mpath.is_file():
@@ -292,7 +272,6 @@ def read_metrics(main_project_root: Path) -> list[dict[str, Any]]:
             if isinstance(obj, dict):
                 out.append(obj)
     return out
-
 def _build_reference_transaction_block() -> str:
     """Build POSIX/Bash reference-transaction guard enforcing branch-tip fast-forward on main|master|trunk."""
     return "\n".join([
@@ -331,35 +310,47 @@ def _build_reference_transaction_block() -> str:
         'fi',
         REF_TX_END_MARKER,
     ])
-
-def _resolve_git_hooks_dir(workspace: Path) -> Optional[Path]:
+def _resolve_git_hooks_dir(workspace: Path) -> tuple[Optional[Path], str]:
+    wt_top, main_root, common_dir = resolve_git_roots(workspace)
+    if main_root is None or common_dir is None:
+        return None, "not_git"
     res = run_git(workspace, ["rev-parse", "--git-path", "hooks"])
     if res.returncode != 0 or not res.stdout.strip():
-        return None
+        return None, "not_git"
     raw = res.stdout.strip()
-    return Path(raw) if os.path.isabs(raw) else (workspace / raw)
-
+    hdir = Path(raw) if os.path.isabs(raw) else (workspace / raw)
+    # Zero external write guarantee: refuse global/external core.hooksPath outside project & git common dir
+    allowed_roots = [r for r in (main_root, common_dir, wt_top) if r is not None]
+    cand_check = hdir.parent.resolve() if not hdir.exists() else hdir.resolve()
+    if hdir.is_symlink() or not any(is_path_within(root, cand_check) for root in allowed_roots):
+        return None, "external_hooks_path"
+    return hdir, "ok"
 def is_reference_transaction_installed(workspace: Union[str, Path]) -> bool:
-    """Return True if an active executable reference-transaction hook contains the current harness block."""
-    hdir = _resolve_git_hooks_dir(Path(workspace).resolve())
-    hpath = (hdir / "reference-transaction") if hdir is not None else None
+    """Return True if an active in-project executable reference-transaction hook contains the harness block."""
+    hdir, status = _resolve_git_hooks_dir(Path(workspace).resolve())
+    hpath = (hdir / "reference-transaction") if (status == "ok" and hdir is not None) else None
     if hpath is None or not hpath.is_file() or hpath.is_symlink():
         return False
     try:
         return bool(hpath.stat().st_mode & 0o100) and (_build_reference_transaction_block() in hpath.read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return False
-
-def install_reference_transaction(workspace: Union[str, Path]) -> str:
-    """Idempotently install or chain the branch-tip-verified reference-transaction hook via git-path hooks."""
-    hdir = _resolve_git_hooks_dir(Path(workspace).resolve())
-    if hdir is None:
-        return "not_git"
-    if hdir.is_symlink() or (hdir.exists() and not hdir.is_dir()):
+def install_reference_transaction(workspace: Union[str, Path], strict: bool = False) -> str:
+    """Idempotently install or chain the branch-tip-verified reference-transaction hook inside project scope."""
+    hdir, status = _resolve_git_hooks_dir(Path(workspace).resolve())
+    if status != "ok" or hdir is None:
+        if strict:
+            raise RuntimeError(f"Cannot install reference-transaction hook: {status}")
+        return status
+    if hdir.exists() and not hdir.is_dir():
+        if strict:
+            raise RuntimeError("Hooks path is not a directory")
         return "user_hook_preserved"
     hdir.mkdir(parents=True, exist_ok=True)
     hpath = hdir / "reference-transaction"
     if hpath.is_symlink() or hpath.is_dir():
+        if strict:
+            raise RuntimeError("Existing reference-transaction is a symlink or directory")
         return "user_hook_preserved"
 
     block, env_reset = _build_reference_transaction_block(), "unset _AGY_REF_TX_BUFFERED _AGY_REF_TX_INPUT"
@@ -369,9 +360,13 @@ def install_reference_transaction(workspace: Union[str, Path]) -> str:
 
     try:
         raw_bytes, st_mode = hpath.read_bytes(), hpath.stat().st_mode
-    except OSError:
+    except OSError as exc:
+        if strict:
+            raise RuntimeError(f"Failed reading existing hook: {exc}") from exc
         return "user_hook_preserved"
     if b"\x00" in raw_bytes:
+        if strict:
+            raise RuntimeError("Binary user reference-transaction hook cannot be chained")
         return "user_hook_preserved"
     existing = raw_bytes.decode("utf-8", errors="replace")
     s_idx, e_idx = existing.find(REF_TX_START_MARKER), existing.find(REF_TX_END_MARKER)
@@ -387,23 +382,27 @@ def install_reference_transaction(workspace: Union[str, Path]) -> str:
 
     lines = existing.splitlines(keepends=True)
     first = lines[0].strip() if lines else ""
-    body_lines = lines
+    body_lines, shebang = lines, "#!/bin/sh"
     if first.startswith("#!"):
         toks = first[2:].strip().split()
         interp = os.path.basename(toks[-1] if (toks and os.path.basename(toks[0]) == "env" and len(toks) >= 2) else (toks[0] if toks else ""))
         if interp not in ("sh", "bash"):
+            if strict:
+                raise RuntimeError(f"Unsupported non-shell hook interpreter: {interp}")
             return "user_hook_preserved"
+        shebang = "#!/usr/bin/env bash" if interp == "bash" else "#!/bin/sh"
         body_lines = lines[1:]
     if not (st_mode & 0o111):
+        if strict:
+            raise RuntimeError("Existing reference-transaction hook is non-executable")
         return "user_hook_preserved"
     user_body = "".join(body_lines).rstrip("\n") or ":"
     chained = (
-        f"#!/bin/sh\n{REF_TX_CHAIN_MARKER}\n{env_reset}\n_AGY_REF_TX_BUFFERED=\"pid:$$\"\n_AGY_REF_TX_INPUT=\"$(cat)\"\n"
+        f"{shebang}\n{REF_TX_CHAIN_MARKER}\n{env_reset}\n_AGY_REF_TX_BUFFERED=\"pid:$$\"\n_AGY_REF_TX_INPUT=\"$(cat)\"\n"
         f"printf \"%s\\n\" \"$_AGY_REF_TX_INPUT\" | (\n{user_body}\n)\n_rc=$?\n[ \"$_rc\" -ne 0 ] && exit \"$_rc\"\n{block}\n"
     )
     atomic_write_text(hpath, chained, mode=0o755)
     return "chained"
-
 def detect_merged_lifecycles(ctx: HarnessContext) -> list[str]:
     """Detect remote PR branches merged via GitHub Web UI without pending pr-audit-pending.json."""
     base_ref = resolve_base_branch(ctx.workspace)
@@ -421,28 +420,35 @@ def detect_merged_lifecycles(ctx: HarnessContext) -> list[str]:
         if HEX_OID_RE.fullmatch(head_oid) and run_git(ctx.workspace, ["merge-base", "--is-ancestor", head_oid, base_ref]).returncode == 0:
             res = close_lifecycle(ctx, branch=branch, mode="remote")
             if res.ok or res.summary == "module-not-loaded":
+                if res.summary == "module-not-loaded":
+                    append_metric(ctx.main_project_root, "lifecycle_closed", {"branch": branch, "mode": "remote", "escapeCount": 0})
                 lc["status"], lc["closedAt"] = "closed", utc_now_iso()
                 with locked_state_file(entry, "pr-lifecycle"):
                     atomic_write_json(entry, "pr-lifecycle.json", lc)
                 closed.append(branch)
     return closed
-
 def build_context(plugin_root: Path, cwd: Optional[Path] = None, cli_overrides: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> HarnessContext:
     """Build a complete HarnessContext resolving linked worktrees, config inheritance, and install scope."""
-    raw_cwd = (cwd or Path.cwd()).resolve()
+    real_plug = plugin_root.resolve()
+    if cwd is not None:
+        raw_cwd = cwd.resolve()
+    else:
+        proc_cwd = Path.cwd().resolve()
+        if proc_cwd == real_plug and len(real_plug.parts) >= 4 and real_plug.parts[-3:] == (".agents", "plugins", "alps-agy-harness"):
+            raw_cwd = real_plug.parents[2]
+        else:
+            raw_cwd = proc_cwd
     wt_top, main_root, common_dir = resolve_git_roots(raw_cwd)
     eff_ws = wt_top or raw_cwd
     eff_main = main_root or eff_ws
-    plug_wt, _, plug_common = resolve_git_roots(plugin_root)
-    _, scope_mode, scope_reason = config_mod.validate_install_scope(
-        plugin_root, eff_ws, eff_main, common_dir, plug_common, plug_wt
-    )
+    plug_wt, _, plug_common = resolve_git_roots(real_plug)
+    _, scope_mode, scope_reason = config_mod.validate_install_scope(real_plug, eff_ws, eff_main, common_dir, plug_common, plug_wt)
     cfg, cfg_sha = config_mod.load_config(eff_main, cli_overrides=cli_overrides, env=env)
     branch = get_branch_name(eff_ws) if common_dir is not None else "HEAD"
     slug = get_branch_slug(eff_ws, branch) if common_dir is not None else "default"
     return HarnessContext(
-        plugin_root=plugin_root.resolve(), workspace=eff_ws, main_project_root=eff_main,
+        plugin_root=real_plug, workspace=eff_ws, main_project_root=eff_main,
         git_common_dir=common_dir, scope_mode=scope_mode, scope_reason=scope_reason,
         config=cfg, config_sha256=cfg_sha, branch=branch, branch_slug=slug,
-        cli_path=(plugin_root.resolve() / "scripts" / "harness.py"),
+        cli_path=(real_plug / "scripts" / "harness.py"),
     )

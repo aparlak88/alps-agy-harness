@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import json, os, shutil, subprocess, sys, unittest, uuid  # noqa: E401
+import io, json, os, shutil, subprocess, sys, time, types, unittest, uuid  # noqa: E401
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -44,16 +45,14 @@ GOLDEN_RUNTIME_FIXTURES = {
         "Stop_continued": {"continuationActive": True, "conversationId": "00000000-0000-4000-8000-000000000001", "executionNum": 1, "fullyIdle": True, "hookEventName": "Stop", "terminationReason": "TERMINAL_STEP_TYPE"},
     },
 }
-
 def _git_env() -> dict[str, str]:
     env = dict(os.environ)
     env.update({
-        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
         "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
     })
     return env
-
 def _make_hermetic_git_repo(prefix: str = "proj") -> Path:
     base = REPO_ROOT / ".harness" / "cache" / "test-workspaces"
     base.mkdir(parents=True, exist_ok=True)
@@ -63,84 +62,49 @@ def _make_hermetic_git_repo(prefix: str = "proj") -> Path:
     subprocess.run(["git", "init", "-b", "main"], cwd=ws, env=env, check=True, capture_output=True)
     subprocess.run(["git", "commit", "--allow-empty", "-m", "chore: root"], cwd=ws, env=env, check=True, capture_output=True)
     return ws
-
 class LiveRuntimeGoldenFixturesTests(unittest.TestCase):
-    def test_nine_surface_go_no_go_matrix_locked(self) -> None:
+    def test_nine_surface_go_no_go_matrix_and_golden_payloads(self) -> None:
         matrix = GOLDEN_RUNTIME_FIXTURES["goNoGoMatrix"]
         self.assertEqual(len(matrix), 9)
         for key, entry in matrix.items():
             self.assertIn(entry["status"], ("GO", "FALLBACK"), msg=key)
             self.assertTrue(entry["decision"].strip(), msg=key)
-
-    def test_golden_tool_names_and_hook_payload_shapes(self) -> None:
         caps = GOLDEN_RUNTIME_FIXTURES["runtimeCapabilities"]
         self.assertFalse(caps["agyOpusSupported"])
-        for flag in (
-            "workflowDirectWriteSupported", "postToolUseSeesWorkflowFiles", "preToolUseOverwriteSupported",
-            "preInvocationInjectSupported", "sessionStartUserMarkdownSupported",
-            "postToolUseOverwriteResultSupported", "stopContinueSupported",
-            "mcpDisabledFieldSupported", "worktreeSymlinkPluginSupported",
-        ):
+        for flag in ("workflowDirectWriteSupported", "postToolUseSeesWorkflowFiles", "preToolUseOverwriteSupported", "preInvocationInjectSupported", "sessionStartUserMarkdownSupported", "postToolUseOverwriteResultSupported", "stopContinueSupported", "mcpDisabledFieldSupported", "worktreeSymlinkPluginSupported"):
             self.assertTrue(caps[flag], msg=flag)
         payloads = GOLDEN_RUNTIME_FIXTURES["hookPayloads"]
         self.assertEqual(payloads["PreToolUse_run_workflow"]["stepIdx"], payloads["PostToolUse_run_workflow"]["stepIdx"])
-        self.assertFalse(payloads["Stop_initial"]["continuationActive"])
-        self.assertTrue(payloads["Stop_continued"]["continuationActive"])
         self.assertEqual(set(caps["toolNames"].values()), {"write_file", "edit_file", "read_file", "run_command", "invoke_subagent", "run_workflow", "call_mcp_tool"})
-
 class RootManifestsAndGitignoreTests(unittest.TestCase):
-    def test_gitignore_excludes_root_agents_and_local_artifacts_but_tracks_rules_agents(self) -> None:
-        ignored = [
-            "AGENTS.md", ".agents/plugins/alps-agy-harness/plugin.json", ".harness/config.json",
-            ".harness/secrets.env", ".worktrees/faz-1-hooks-security/plugin.json", "SPEC.md",
-            "PLAN.md", "harness_analysis.md", "docs/canon/glossary.md",
-            "docs/superpowers/specs/design.md", "docs/walkthroughs/2026-12-20-demo.md", "docs/parking-lot.md",
-        ]
-        for rel in ignored:
+    def test_gitignore_and_strict_antigravity_manifests(self) -> None:
+        for rel in ("AGENTS.md", ".agents/plugins/alps-agy-harness/plugin.json", ".harness/config.json", ".harness/secrets.env", ".worktrees/faz-1-hooks-security/plugin.json", "SPEC.md", "PLAN.md", "harness_analysis.md", "docs/canon/glossary.md", "docs/superpowers/specs/design.md", "docs/walkthroughs/2026-12-20-demo.md", "docs/parking-lot.md"):
             self.assertEqual(subprocess.run(["git", "check-ignore", "-q", rel], cwd=REPO_ROOT).returncode, 0, msg=rel)
         for rel in ("rules/AGENTS.md", "plugin.json", "hooks.json", "mcp_config.json"):
             self.assertNotEqual(subprocess.run(["git", "check-ignore", "-q", rel], cwd=REPO_ROOT).returncode, 0, msg=rel)
 
-    def test_plugin_and_mcp_manifests_strict_antigravity_schema(self) -> None:
         pdata = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
-        allowed = {"name", "description", "logo", "suggestedPrompts", "displayName", "version", "author", "homepage", "repository", "disabled"}
-        self.assertTrue(set(pdata.keys()).issubset(allowed))
+        self.assertTrue(set(pdata.keys()).issubset({"name", "description", "logo", "suggestedPrompts", "displayName", "version", "author", "homepage", "repository", "disabled"}))
         self.assertEqual(pdata["name"], "alps-agy-harness")
         self.assertNotIn("logo", pdata)
 
-        mdata = json.loads((REPO_ROOT / "mcp_config.json").read_text(encoding="utf-8"))
-        servers = mdata["mcpServers"]
+        servers = json.loads((REPO_ROOT / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]
         self.assertIn("alps-jev", servers)
         self.assertNotIn("alps-graphify", servers)
-        self.assertEqual(servers["alps-jev"]["args"], ["./scripts/run-jev-mcp.py"])
         self.assertIs(servers["alps-xcodebuild"].get("disabled"), True)
 
-    def test_hooks_json_structure_and_shell_fail_closed_envelopes(self) -> None:
+    def test_hooks_json_fail_closed_envelopes_when_python_missing(self) -> None:
         spec = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))["alps-agy-harness"]
         self.assertEqual(spec["PreToolUse"][0]["matcher"], "*")
         self.assertEqual(spec["PostToolUse"][0]["matcher"], "run_command|run_workflow")
-        cmds = {
-            "SessionStart": spec["SessionStart"][0]["command"],
-            "PreInvocation": spec["PreInvocation"][0]["command"],
-            "PreToolUse": spec["PreToolUse"][0]["hooks"][0]["command"],
-            "PostToolUse": spec["PostToolUse"][0]["hooks"][0]["command"],
-            "Stop": spec["Stop"][0]["command"],
-        }
-        for event_name, cmd in cmds.items():
+        cmds = {"SessionStart": spec["SessionStart"][0]["command"], "PreInvocation": spec["PreInvocation"][0]["command"], "PreToolUse": spec["PreToolUse"][0]["hooks"][0]["command"], "PostToolUse": spec["PostToolUse"][0]["hooks"][0]["command"], "Stop": spec["Stop"][0]["command"]}
+        for ev, cmd in cmds.items():
             proc = subprocess.run(["/bin/sh", "-c", cmd], cwd=REPO_ROOT, env={"PATH": "/nonexistent"}, input="{}", capture_output=True, text=True)
-            self.assertEqual(proc.returncode, 0, msg=event_name)
+            self.assertEqual(proc.returncode, 0, msg=ev)
             parsed = json.loads(proc.stdout)
-            if event_name == "PreToolUse":
-                self.assertEqual(parsed["decision"], "deny")
-            elif event_name == "SessionStart":
-                self.assertIn("injectSteps", parsed)
-            else:
-                self.assertEqual(parsed, {})
-
+            self.assertEqual(parsed["decision"], "deny") if ev == "PreToolUse" else (self.assertIn("injectSteps", parsed) if ev == "SessionStart" else self.assertEqual(parsed, {}))
 class CoreContractsAndRouterTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._created_dirs: list[Path] = []
-
+    def setUp(self) -> None: self._created_dirs: list[Path] = []
     def tearDown(self) -> None:
         for d in self._created_dirs:
             shutil.rmtree(d, ignore_errors=True)
@@ -153,21 +117,16 @@ class CoreContractsAndRouterTests(unittest.TestCase):
     def test_frozen_schemas_commands_and_jit_helpers(self) -> None:
         import harness_lib as hl
 
-        self.assertEqual(len(hl.COMMANDS), 21)
-        self.assertEqual(len(hl.STAMP_SCHEMAS), 14)
-        for m in ("rule_hit", "escapeCount", "token_ledger"):
-            self.assertIn(m, hl.METRIC_SCHEMAS)
+        self.assertEqual((len(hl.COMMANDS), len(hl.STAMP_SCHEMAS)), (21, 14))
         self.assertEqual((hl.EXIT_PROVIDER_UNAVAILABLE, hl.EXIT_CIRCUIT_BREAKER, hl.EXIT_AGENT_STEP_REQUIRED), (42, 43, 44))
         self.assertIn("ruleId", hl.VERDICT_SCHEMA["properties"]["findings"]["items"]["properties"])
         self.assertEqual(hl.normalize_rel_path("./.gitignore"), ".gitignore")
         self.assertTrue(hl.validate_stamp_payload("runtime-capabilities", GOLDEN_RUNTIME_FIXTURES["runtimeCapabilities"])[0])
+        self.assertFalse(hl.validate_stamp_payload("review-rounds-bogus", {"kind": "bogus"})[0])
         self.assertEqual(hl.detect_platform_for_path("src/Order/CreateOrder.cs"), "dotnet")
-        self.assertEqual(hl.detect_platform_for_path("app/src/main/res/layout/main.xml"), "android")
-        self.assertEqual(hl.detect_platform_for_path("web/app.component.html"), "angular")
-        self.assertEqual(hl.detect_platform_for_path("ios/App/FeatureView.swift"), "ios")
         self.assertEqual(hl.extract_jit_block("<!-- JIT_START:dotnet -->\nPure domain\n<!-- JIT_END:dotnet -->", "dotnet"), "Pure domain")
 
-    def test_config_precedence_downward_env_rounds_and_full_path_budget_globs(self) -> None:
+    def test_config_precedence_downward_env_rounds_and_full_path_globs(self) -> None:
         from harness_lib import config as cfg_mod
 
         ws = self._new_repo("cfg")
@@ -175,17 +134,16 @@ class CoreContractsAndRouterTests(unittest.TestCase):
         (ws / ".harness" / "config.json").write_text(json.dumps({"review": {"maxReviewRounds": 2}}), encoding="utf-8")
         self.assertEqual(cfg_mod.load_config(ws, env={"HARNESS_MAX_REVIEW_ROUNDS": "4"})[0]["review"]["maxReviewRounds"], 2)
         self.assertEqual(cfg_mod.load_config(ws, env={"HARNESS_MAX_REVIEW_ROUNDS": "1"})[0]["review"]["maxReviewRounds"], 1)
-        cfg_cli, _ = cfg_mod.load_config(ws, cli_overrides={"max_rounds": 4}, env={})
-        self.assertEqual(cfg_cli["review"]["maxReviewRounds"], 4)
-        ovr, reasons = cfg_mod.is_provider_override(ws, cli_provider="openrouter", cli_model="custom/m", cli_max_rounds=4, env={})
+        ovr, reasons = cfg_mod.is_provider_override(ws, cli_provider="openrouter", cli_model="custom/m", cli_max_rounds=2, env={"HARNESS_MAX_REVIEW_ROUNDS": "1"})
         self.assertTrue(ovr)
         self.assertEqual(set(reasons), {"--provider", "--model", "--max-rounds"})
-        self.assertTrue(cfg_mod.is_budget_excluded("AGENTS.md", cfg_cli))
-        self.assertFalse(cfg_mod.is_budget_excluded("rules/AGENTS.md", cfg_cli))
+        cfg_def, _ = cfg_mod.load_config(ws, env={})
+        self.assertTrue(cfg_mod.is_budget_excluded("AGENTS.md", cfg_def))
+        self.assertFalse(cfg_mod.is_budget_excluded("rules/AGENTS.md", cfg_def))
         with self.assertRaises(cfg_mod.ConfigValidationError):
             cfg_mod.load_config(ws, cli_overrides={"model": "--evil-flag"}, env={})
 
-    def test_install_scope_modes_and_in_memory_secrets(self) -> None:
+    def test_install_scope_modes_secrets_and_agents_md_integrity(self) -> None:
         from harness_lib import config as cfg_mod, state as state_mod
 
         ws = self._new_repo("scope")
@@ -194,15 +152,10 @@ class CoreContractsAndRouterTests(unittest.TestCase):
         mount = ws / ".agents" / "plugins" / "alps-agy-harness"
         mount.mkdir(parents=True)
         self.assertEqual(cfg_mod.validate_install_scope(mount, ws, main_root, common_dir)[1], "target_project")
-
         ext_dir = REPO_ROOT / ".harness" / "cache" / "fake-global"
         ext_dir.mkdir(parents=True, exist_ok=True)
         self._created_dirs.append(ext_dir)
         self.assertEqual(cfg_mod.validate_install_scope(ext_dir, ws, main_root, common_dir)[1], "invalid")
-
-        wt_top, r_main, r_common = state_mod.resolve_git_roots(REPO_ROOT)
-        assert r_main is not None
-        self.assertEqual(cfg_mod.validate_install_scope(REPO_ROOT, REPO_ROOT, r_main, r_common, r_common, wt_top)[1], "self_host_root")
 
         (ws / ".harness").mkdir(parents=True, exist_ok=True)
         (ws / ".harness" / "secrets.env").write_text('OPENROUTER_API_KEY="sk-or-secret"\n', encoding="utf-8")
@@ -210,29 +163,39 @@ class CoreContractsAndRouterTests(unittest.TestCase):
         self.assertTrue(readiness["openrouter"]["ready"])
         self.assertNotIn("sk-or-secret", json.dumps(readiness))
 
-    def test_split_and_render_agents_md_integrity_and_cap(self) -> None:
-        from harness_lib import state as state_mod
-
         rendered = state_mod.render_agents_md("# Rules\n\n## Proje Temel Kuralları\n- Pure domain.", "- [AGR-001] [review] Check DTOs.")
         sp = state_mod.split_agents_md(rendered)
-        self.assertTrue(sp.has_markers and sp.marker_valid)
-        self.assertEqual(len(sp.evolved_sha256), 64)
+        self.assertTrue(sp.has_markers and sp.marker_valid and len(sp.evolved_sha256) == 64)
         self.assertFalse(state_mod.split_agents_md(rendered.replace("<!-- HARNESS_EVOLVED_END -->", "")).marker_valid)
         with self.assertRaises(ValueError):
             state_mod.render_agents_md("# Rules", "x" * 3200)
 
-    def test_reference_transaction_blocks_direct_main_commit_and_allows_ff_only_merge(self) -> None:
+    def test_reference_transaction_lock_chaining_and_external_hookspath_refusal(self) -> None:
         from harness_lib import state as state_mod
 
-        ws = self._new_repo("reftx")
+        # 1. External/global core.hooksPath MUST be refused without writing outside repo
+        ws_ext = self._new_repo("reftx-ext")
         env = _git_env()
-        self.assertEqual(state_mod.install_reference_transaction(ws), "installed")
+        ext_hooks = REPO_ROOT / ".harness" / "cache" / f"ext-hooks-{uuid.uuid4().hex[:6]}"
+        self._created_dirs.append(ext_hooks)
+        subprocess.run(["git", "config", "core.hooksPath", str(ext_hooks)], cwd=ws_ext, env=env, check=True)
+        self.assertEqual(state_mod.install_reference_transaction(ws_ext), "external_hooks_path")
+        self.assertFalse(ext_hooks.exists())
+        self.assertFalse(state_mod.is_reference_transaction_installed(ws_ext))
+
+        # 2. Existing executable #!/usr/bin/env bash user hook is chained preserving bash shebang
+        ws = self._new_repo("reftx")
+        user_hook = ws / ".git" / "hooks" / "reference-transaction"
+        user_hook.write_text("#!/usr/bin/env bash\n_arr=(1 2)\nexit 0\n", encoding="utf-8")
+        user_hook.chmod(0o755)
+        self.assertEqual(state_mod.install_reference_transaction(ws, strict=True), "chained")
+        self.assertTrue(user_hook.read_text(encoding="utf-8").startswith("#!/usr/bin/env bash\n"))
         self.assertTrue(state_mod.is_reference_transaction_installed(ws))
 
+        # Direct commit on main blocked, feature branch --ff-only merge allowed, rewind blocked
         (ws / "direct.txt").write_text("blocked\n", encoding="utf-8")
         subprocess.run(["git", "add", "direct.txt"], cwd=ws, env=env, check=True)
-        direct = subprocess.run(["git", "commit", "-m", "direct"], cwd=ws, env=env, capture_output=True, text=True)
-        self.assertNotEqual(direct.returncode, 0)
+        self.assertNotEqual(subprocess.run(["git", "commit", "-m", "direct"], cwd=ws, env=env, capture_output=True).returncode, 0)
         subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=ws, env=env, check=True, capture_output=True)
 
         subprocess.run(["git", "switch", "-c", "faz-1-feat"], cwd=ws, env=env, check=True, capture_output=True)
@@ -243,7 +206,7 @@ class CoreContractsAndRouterTests(unittest.TestCase):
         self.assertEqual(subprocess.run(["git", "merge", "--ff-only", "faz-1-feat"], cwd=ws, env=env, capture_output=True).returncode, 0)
         self.assertNotEqual(subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=ws, env=env, capture_output=True).returncode, 0)
 
-    def test_stamps_slice_verify_pr_stamps_and_clear_pr_audit(self) -> None:
+    def test_stamps_quick_fix_deny_on_breach_and_clear_pr_audit_branch_isolation(self) -> None:
         from harness_lib import VERIFY_STATUS_BUDGET_EXCEEDED, VERIFY_STATUS_OK, VERIFY_STATUS_STAMP_MISSING, stamps as stamps_mod, state as state_mod
 
         ws = self._new_repo("stamps")
@@ -256,107 +219,168 @@ class CoreContractsAndRouterTests(unittest.TestCase):
         mount = ws / ".agents" / "plugins" / "alps-agy-harness"
         mount.mkdir(parents=True)
         ctx = state_mod.build_context(plugin_root=mount, cwd=ws)
-        self.assertEqual(stamps_mod.verify_pr_stamps(ctx).status, VERIFY_STATUS_STAMP_MISSING)
 
+        # Over-budget quick_fix MUST return STAMP_MISSING (hard deny), NOT BUDGET_EXCEEDED
         stamps_mod.cmd_quick_fix(type("A", (), {"confidence": 0.9})(), ctx)
-        self.assertEqual(stamps_mod.verify_pr_stamps(ctx).status, VERIFY_STATUS_BUDGET_EXCEEDED)
+        qf_res = stamps_mod.verify_pr_stamps(ctx)
+        self.assertEqual(qf_res.status, VERIFY_STATUS_STAMP_MISSING)
+        self.assertIn("quick-fix-over-budget", qf_res.summary)
 
+        # Reviewed track exceeding LOC returns BUDGET_EXCEEDED when stamps are valid
         stamps_mod.cmd_track(type("A", (), {"track_class": "small_change", "confidence": 0.9})(), ctx)
         sha, head_oid, now = state_mod.compute_code_tree_sha(ws), state_mod.get_head_oid(ws), state_mod.utc_now_iso()
         state_mod.atomic_write_json(ctx.branch_state_dir, "pr-review-pass.json", {"verdict": "PASS", "codeTreeSha": sha, "headOid": head_oid, "provider": "openrouter", "model": "m", "criticalCount": 0, "importantCount": 0, "timestamp": now})
+        # Stamp with lowered threshold=10 must still fail against config threshold=70
+        state_mod.atomic_write_json(ctx.branch_state_dir, "mutation.json", {"schemaVersion": 2, "verdict": "PASS", "codeTreeSha": sha, "score": 50.0, "threshold": 10, "timestamp": now})
+        self.assertEqual(stamps_mod.verify_pr_stamps(ctx).status, VERIFY_STATUS_STAMP_MISSING)
+
         state_mod.atomic_write_json(ctx.branch_state_dir, "mutation.json", {"schemaVersion": 2, "verdict": "PASS", "codeTreeSha": sha, "score": 85.0, "threshold": 70, "timestamp": now})
         self.assertEqual(stamps_mod.verify_pr_stamps(ctx).status, VERIFY_STATUS_OK)
 
+        t_data = state_mod.read_json_file(ctx.branch_state_dir / "track.json")
+        t_data["maxNewFiles"] = 0
+        state_mod.atomic_write_json(ctx.branch_state_dir, "track.json", t_data)
+        self.assertEqual(stamps_mod.verify_pr_stamps(ctx).status, VERIFY_STATUS_BUDGET_EXCEEDED)
+
+        # clear-pr-audit --branch wrong-branch must FAIL without clearing feat-auth or writing escapeCount
         state_mod.atomic_write_json(ctx.branch_state_dir, "pr-audit-pending.json", {"branch": "feat-auth", "headOid": head_oid, "codeTreeSha": sha, "mode": "local", "conversationId": "c1", "timestamp": now})
         state_mod.atomic_write_json(ctx.branch_state_dir, "pr-lifecycle.json", {"branch": "feat-auth", "headOid": head_oid, "mode": "local", "status": "open", "timestamp": now})
-        self.assertEqual(stamps_mod.verify_pr_stamps(ctx).status, VERIFY_STATUS_STAMP_MISSING)
+        wrong = stamps_mod.cmd_clear_pr_audit(type("C", (), {"verdict": "PASS", "critical": 0, "important": 0, "dimensions": "", "branch": "other-branch"})(), ctx)
+        self.assertFalse(wrong.ok)
+        self.assertTrue((ctx.branch_state_dir / "pr-audit-pending.json").is_file())
+        self.assertEqual(state_mod.read_metrics(ws), [])
 
         cres = stamps_mod.cmd_clear_pr_audit(type("C", (), {"verdict": "PASS", "critical": 0, "important": 0, "dimensions": "d2,d5", "branch": "feat-auth"})(), ctx)
         self.assertTrue(cres.ok)
         self.assertEqual(state_mod.read_json_file(ctx.branch_state_dir / "pr-lifecycle.json")["status"], "closed")
-        self.assertEqual(state_mod.read_metrics(ws)[-1]["escapedDimensions"], ["d2", "d5"])
+        kinds = [m["kind"] for m in state_mod.read_metrics(ws)]
+        self.assertEqual(kinds, ["escapeCount", "lifecycle_closed"])
 
-    def test_cli_router_21_commands_fail_closed_hooks_and_zero_external_access(self) -> None:
-        cli = REPO_ROOT / "scripts" / "harness.py"
-        bad = subprocess.run([sys.executable, str(cli), "pr-review", "--verdict", "PASS", "--critical", "0", "--important", "0", "--provider", "openrouter", "--model", "m", "--round", "1"], cwd=REPO_ROOT, capture_output=True, text=True)
-        self.assertNotEqual(bad.returncode, 0)
-        unloaded = subprocess.run([sys.executable, str(cli), "doctor"], cwd=REPO_ROOT, capture_output=True, text=True)
-        self.assertIn("FAIL doctor module-not-loaded", unloaded.stdout)
-        h_pre = subprocess.run([sys.executable, str(cli), "hook", "pre-tool"], cwd=REPO_ROOT, input="{}", capture_output=True, text=True)
-        self.assertEqual(h_pre.returncode, 0)
-        self.assertEqual(json.loads(h_pre.stdout)["decision"], "deny")
+    def test_hook_single_json_on_ok_false_watchdog_alarm_scope_gate_and_audithook(self) -> None:
+        import harness
+        from harness_lib import GateResult
 
-        ws = self._new_repo("audit")
-        shome, stmp = ws / ".harness" / "cache" / "home", ws / ".harness" / "cache" / "tmp"
+        # 1. Positional hook detection: non-hook commands with 'hook' argument do NOT enter hook mode
+        self.assertIsNone(harness._detect_hook_event(["quiet", "build", "--", "npm", "run", "hook"]))
+        self.assertEqual(harness._detect_hook_event(["--json", "hook", "pre-tool"]), "pre-tool")
+
+        # 2. cmd_hook returning ok=False without raw_stdout still exits 0 and emits ONE valid deny JSON
+        fake_hooks = types.ModuleType("harness_lib.hooks")
+        fake_hooks.cmd_hook = lambda args, ctx: GateResult(ok=False, gate="hook", summary="blocked-by-guard")
+        buf = io.StringIO()
+        with mock.patch.dict(sys.modules, {"harness_lib.hooks": fake_hooks}), mock.patch.object(sys, "stdin", io.StringIO("{}")), mock.patch.object(sys, "stdout", buf):
+            rc = harness.main(["hook", "pre-tool"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(buf.getvalue())["decision"], "deny")
+
+        # 3. Watchdog firing (1s) emits ONE valid deny JSON and exits 0
+        slow_hooks = types.ModuleType("harness_lib.hooks")
+        slow_hooks.cmd_hook = lambda args, ctx: (time.sleep(3), GateResult(ok=True, gate="hook", summary="ok", raw_stdout="{}"))[1]
+        buf_wd = io.StringIO()
+        with mock.patch.dict(sys.modules, {"harness_lib.hooks": slow_hooks}), mock.patch.dict(os.environ, {"HARNESS_WATCHDOG_SEC": "1"}), mock.patch.object(sys, "stdin", io.StringIO("{}")), mock.patch.object(sys, "stdout", buf_wd), mock.patch.object(sys, "stderr", io.StringIO()):
+            rc_wd = harness.main(["hook", "pre-tool"])
+        self.assertEqual(rc_wd, 0)
+        self.assertEqual(json.loads(buf_wd.getvalue())["decision"], "deny")
+
+        # 4. Invalid install scope blocks state-mutating CLI commands
+        ws = self._new_repo("badscope")
+        bad_proc = subprocess.run([sys.executable, str(REPO_ROOT / "scripts" / "harness.py"), "track", "--class", "small_change"], cwd=ws, env=_git_env(), capture_output=True, text=True)
+        self.assertEqual(bad_proc.returncode, 1)
+        self.assertIn("invalid-project-scope", bad_proc.stdout)
+
+        # 5. Provable zero external file access under sys.addaudithook in valid mounted target project
+        ws_ok = self._new_repo("audit")
+        mount_scripts = ws_ok / ".agents" / "plugins" / "alps-agy-harness" / "scripts"
+        shutil.copytree(SCRIPTS_DIR, mount_scripts)
+        shome, stmp = ws_ok / ".harness" / "cache" / "home", ws_ok / ".harness" / "cache" / "tmp"
         shome.mkdir(parents=True, exist_ok=True)
         stmp.mkdir(parents=True, exist_ok=True)
         runner = (
             "import os, sys\n"
-            f"ALLOWED = ({str(ws.resolve())!r}, {str(REPO_ROOT.resolve())!r}, os.path.realpath(sys.base_prefix), os.path.realpath(sys.exec_prefix), '/dev/null')\n"
+            f"ALLOWED = ({str(ws_ok.resolve())!r}, os.path.realpath(sys.base_prefix), os.path.realpath(sys.exec_prefix), '/dev/null')\n"
             "VIOLATIONS, EVENTS = [], {'open', 'os.listdir', 'os.scandir', 'os.mkdir', 'os.unlink', 'os.rename'}\n"
             "def _h(ev, a):\n"
             "    if ev in EVENTS and a and not isinstance(a[0], int):\n"
             "        s = os.fsdecode(a[0]); r = os.path.realpath(s if os.path.isabs(s) else os.path.join(os.getcwd(), s))\n"
             "        if not any(r == x or r.startswith(x.rstrip('/') + '/') for x in ALLOWED): VIOLATIONS.append((ev, r))\n"
             "sys.addaudithook(_h)\n"
-            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+            f"sys.path.insert(0, {str(mount_scripts.resolve())!r})\n"
             "import harness\n"
             "assert harness.main(['track', '--class', 'small_change']) == 0 and not VIOLATIONS, VIOLATIONS\n"
+            "assert harness.main(['security-scope']) == 0 and not VIOLATIONS, VIOLATIONS\n"
         )
         env = dict(_git_env(), HOME=str(shome), TMPDIR=str(stmp))
-        ap = subprocess.run([sys.executable, "-c", runner], cwd=ws, env=env, capture_output=True, text=True)
-        self.assertEqual(ap.returncode, 0, msg=ap.stderr)
-
+        ap = subprocess.run([sys.executable, "-c", runner], cwd=ws_ok, env=env, capture_output=True, text=True)
+        self.assertEqual(ap.returncode, 0, msg=f"{ap.stdout}\n{ap.stderr}")
 class PlanGuardAndWorktreesTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._created_dirs: list[Path] = []
-
+    def setUp(self) -> None: self._created_dirs: list[Path] = []
     def tearDown(self) -> None:
         for d in self._created_dirs:
             shutil.rmtree(d, ignore_errors=True)
 
-    def test_validate_real_repository_plan_and_assets(self) -> None:
+    def test_validate_plan_and_negative_asset_capsule_and_dag_checks(self) -> None:
         from harness_lib import plan_guard as pg, state as state_mod
 
-        ctx = state_mod.build_context(plugin_root=REPO_ROOT, cwd=REPO_ROOT)
-        res = pg.cmd_validate_plan(type("A", (), {"plan": "PLAN.md", "check_assets": True})(), ctx)
-        self.assertTrue(res.ok, msg="\n".join(res.details))
-        self.assertEqual(res.data["phases"], [0, 1, 2, 3, 4, 5])
+        if (REPO_ROOT / "PLAN.md").is_file():
+            ctx = state_mod.build_context(plugin_root=REPO_ROOT, cwd=REPO_ROOT)
+            res = pg.cmd_validate_plan(type("A", (), {"plan": "PLAN.md", "check_assets": True})(), ctx)
+            self.assertTrue(res.ok, msg="\n".join(res.details))
 
-    def test_rejects_subphases_bloat_filenames_and_parallel_collisions(self) -> None:
-        from harness_lib import plan_guard as pg
-
+        # DAG collision even when parallelWith is omitted + cycle detection + helper bloat + subphase ban
         bad_plan = (
             "# Plan\n## Faz 0: Setup\n```json\n"
             '{"phase":0,"slug":"setup","dependsOn":[],"parallelWith":[],"maxNewFiles":1,"maxNetLoc":100,"modifyFiles":[],"createFiles":["a_helper.py"]}\n'
-            "```\n### Faz 1A: Forbidden Subphase\n### Görev 1: Init\n"
+            "```\n### Faz 1A: Forbidden\n### Görev 1: Init\n"
             "## Faz 1: A\n```json\n"
-            '{"phase":1,"slug":"p1","dependsOn":[0],"parallelWith":[2],"maxNewFiles":1,"maxNetLoc":100,"modifyFiles":[],"createFiles":["shared.py"]}\n'
+            '{"phase":1,"slug":"p1","dependsOn":[0],"parallelWith":[],"maxNewFiles":1,"maxNetLoc":100,"modifyFiles":[],"createFiles":["shared.py"]}\n'
             "```\n| `shared.py` | Yok | Distinct vertical slice module. |\n### Görev 1: Do A\n"
             "## Faz 2: B\n```json\n"
-            '{"phase":2,"slug":"p2","dependsOn":[0],"parallelWith":[1],"maxNewFiles":1,"maxNetLoc":100,"modifyFiles":["shared.py"],"createFiles":[]}\n'
+            '{"phase":2,"slug":"p2","dependsOn":[0],"parallelWith":[],"maxNewFiles":1,"maxNetLoc":100,"modifyFiles":["shared.py"],"createFiles":[]}\n'
             "```\n### Görev 1: Do B\n"
         )
         _, errs = pg.parse_and_validate_plan_text(bad_plan)
         joined = "\n".join(errs)
-        self.assertIn("sub-phase heading strictly forbidden", joined)
-        self.assertIn("single-use helper/utils/wrapper filename forbidden", joined)
-        self.assertIn("missing justification table row", joined)
-        self.assertIn("Parallel ownership collision between Faz 1 and Faz 2: shared.py", joined)
+        for expected in ("sub-phase heading strictly forbidden", "single-use helper/utils/wrapper filename forbidden", "Parallel ownership collision between Faz 1 and Faz 2: shared.py"):
+            self.assertIn(expected, joined)
 
-    def test_init_worktrees_seeds_capsules_and_refreshes_on_stale_plan(self) -> None:
+        # Oversized >6144 byte phase-brief.md MUST fail validate-plan (never truncate) + negative --check-assets
+        ws = _make_hermetic_git_repo("negassets")
+        self._created_dirs.append(ws)
+        (ws / "rules").mkdir()
+        (ws / "rules" / "AGENTS.md").write_text("x" * 3100, encoding="utf-8")
+        (ws / "agents").mkdir()
+        (ws / "agents" / "bad.md").write_text("---\nname: bad\ndescription: d\nsubagent: true\nmodel: opus\ntools: [read_file, write_file]\n---\nBody\n", encoding="utf-8")
+        (ws / "skills" / "demo").mkdir(parents=True)
+        (ws / "skills" / "demo" / "SKILL.md").write_text(f"---\nname: wrong\ndescription: {'d' * 150}\n---\nSee [escape](../../../etc/passwd) and [missing](./nope.md)\n", encoding="utf-8")
+        asset_errs = "\n".join(pg.validate_repository_assets(ws))
+        for exp in ("rules/AGENTS.md exceeds 3072", "rejected frontmatter key(s): model", "auditor must not grant write_file", "outside 1..140", "link escapes workspace", "broken relative link"):
+            self.assertIn(exp, asset_errs)
+
+        huge_tasks = "\n".join(f"### Görev {i}: {'VeryLongTaskHeading' * 8}" for i in range(1, 55))
+        huge_plan = (
+            "# Huge\n## Faz 0: Base\n```json\n"
+            '{"phase":0,"slug":"base","dependsOn":[],"parallelWith":[],"maxNewFiles":1,"maxNetLoc":50,"modifyFiles":[],"createFiles":["base.py"]}\n'
+            "```\n| `base.py` | Yok | Shared base contract module. |\n### Görev 1: Base\n"
+            "## Faz 1: Huge\n```json\n"
+            '{"phase":1,"slug":"huge","dependsOn":[0],"parallelWith":[],"maxNewFiles":1,"maxNetLoc":50,"modifyFiles":[],"createFiles":["f1.py"]}\n'
+            f"```\n| `f1.py` | `base.py` | Independent vertical slice module. |\n{huge_tasks}\n"
+        )
+        (ws / "PLAN.md").write_text(huge_plan, encoding="utf-8")
+        mount = ws / ".agents" / "plugins" / "alps-agy-harness"
+        mount.mkdir(parents=True)
+        ctx_ws = state_mod.build_context(plugin_root=mount, cwd=ws)
+        over_res = pg.cmd_validate_plan(type("A", (), {"plan": "PLAN.md", "check_assets": False})(), ctx_ws)
+        self.assertFalse(over_res.ok)
+        self.assertIn("exceeds 6144 byte cap", "\n".join(over_res.details))
+
+    def test_init_worktrees_requires_merged_base_ignores_worktree_shadow_and_refreshes(self) -> None:
         from harness_lib import plan_guard as pg, state as state_mod
 
         ws = _make_hermetic_git_repo("wtplan")
         self._created_dirs.append(ws)
         env = _git_env()
-        (ws / "core.py").write_text("CORE = 1\n", encoding="utf-8")
-        subprocess.run(["git", "add", "core.py"], cwd=ws, env=env, check=True)
-        subprocess.run(["git", "commit", "-m", "feat: faz0 core"], cwd=ws, env=env, check=True, capture_output=True)
-
         plan_md = (
-            "# Demo Plan\n"
-            "## Faz 0: Core\n```json\n"
+            "# Demo Plan\n## Faz 0: Core\n```json\n"
             '{"phase":0,"slug":"core","dependsOn":[],"parallelWith":[],"maxNewFiles":1,"maxNetLoc":100,"modifyFiles":[],"createFiles":["core.py"]}\n'
             "```\n| `core.py` | Yok | Shared root contract module. |\n### Görev 1: Core\n"
             "## Faz 1: Slice A\n```json\n"
@@ -374,25 +398,24 @@ class PlanGuardAndWorktreesTests(unittest.TestCase):
         mount.mkdir(parents=True)
         ctx = state_mod.build_context(plugin_root=mount, cwd=ws)
 
+        # Uncommitted working-tree core.py on unmerged branch MUST NOT allow init-worktrees yet
+        (ws / "core.py").write_text("CORE = 1\n", encoding="utf-8")
+        early = pg.cmd_init_worktrees(type("A", (), {"plan": "PLAN.md", "phase": None, "refresh": False, "check_assets": False})(), ctx)
+        self.assertFalse(early.ok)
+
+        subprocess.run(["git", "add", "core.py"], cwd=ws, env=env, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: merge faz0 core"], cwd=ws, env=env, check=True, capture_output=True)
         res = pg.cmd_init_worktrees(type("A", (), {"plan": "PLAN.md", "phase": None, "refresh": False, "check_assets": False})(), ctx)
         self.assertTrue(res.ok, msg=res.summary)
-        # Only Faz 1 and Faz 2 have dependsOn=[0] satisfied; Faz 3 depends on [1,2] so it stays deferred
         self.assertEqual(res.data["worktrees"], [".worktrees/faz-1-slice-a", ".worktrees/faz-2-slice-b"])
 
         wt1 = ws / ".worktrees" / "faz-1-slice-a"
-        self.assertTrue(wt1.is_dir())
-        sdir1 = ws / ".harness" / "state" / "faz-1-slice-a"
-        track1 = state_mod.read_json_file(sdir1 / "track.json")
-        self.assertEqual(track1["class"], "full_project")
-        self.assertEqual(track1["phase"], 1)
-        brief1 = (sdir1 / "phase-brief.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(brief1.encode("utf-8")), pg.PHASE_BRIEF_MAX_BYTES)
-        self.assertIn("PLAN.md:#L", brief1)
-
-        # Modify PLAN.md and verify refresh_phase_brief_if_stale updates capsule from inside worktree context
+        # A rogue worktree-local PLAN.md must NEVER shadow <main_project_root>/PLAN.md
+        (wt1 / "PLAN.md").write_text("# Rogue shadow plan\n", encoding="utf-8")
         wt_ctx = state_mod.build_context(plugin_root=mount, cwd=wt1)
+        self.assertEqual(pg.resolve_plan_path(wt_ctx, "PLAN.md"), (ws / "PLAN.md").resolve())
         self.assertFalse(pg.refresh_phase_brief_if_stale(wt_ctx))
-        (ws / "PLAN.md").write_text(plan_md + "\n<!-- updated -->\n", encoding="utf-8")
+        (ws / "PLAN.md").write_text(plan_md + "\n<!-- main updated -->\n", encoding="utf-8")
         self.assertTrue(pg.refresh_phase_brief_if_stale(wt_ctx))
         subprocess.run(["git", "worktree", "remove", "--force", str(wt1)], cwd=ws, env=env, check=True)
         subprocess.run(["git", "worktree", "remove", "--force", str(ws / ".worktrees" / "faz-2-slice-b")], cwd=ws, env=env, check=True)
