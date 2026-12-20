@@ -7,17 +7,11 @@ from dataclasses import dataclass, field
 import os, re, stat, urllib.parse  # noqa: E401
 from pathlib import Path
 from typing import Any, Mapping, Optional
-MAX_SHELL_C_DEPTH, MAX_ENV_SPLIT_DEPTH, MAX_BRACE_EXPANSIONS, MAX_CONFIG_FILE_BYTES = 3, 3, 16, 65536; SHELL_BINARIES: frozenset[str] = frozenset(("sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "ash", "mksh", "yash"))
-GIT_ENV_EXACT: frozenset[str] = frozenset(("GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_EXTERNAL_DIFF", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND", "GIT_ASKPASS", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_OBJECT_DIRECTORY", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "_HARNESS_REF_TX_BUFFERED", "_HARNESS_REF_TX_INPUT", "_AGY_REF_TX_BUFFERED", "_AGY_REF_TX_INPUT"))
-SHELL_HIJACK_ENV_EXACT: frozenset[str] = frozenset(("HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "BASH_ENV", "ENV", "PS4", "PROMPT_COMMAND", "BASHOPTS", "SHELLOPTS", "FPATH", "ZDOTDIR", "CDPATH", "GLOBIGNORE", "PERL5OPT", "PYTHONINSPECT", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "CURL_HOME", "WGETRC", "GH_CONFIG_DIR")); EXEC_WRAPPER_BINS: frozenset[str] = frozenset(("timeout", "gtimeout", "caffeinate", "arch", "xcrun", "stdbuf", "setsid", "ionice", "taskset", "chrt", "flock", "unbuffer", "doas", "chroot", "script", "npx", "bunx", "uvx", "uv", "npm", "pnpm", "yarn", "bun"))
-PURE_READ_BINS: frozenset[str] = frozenset(("cat", "head", "tail", "less", "more", "nl", "od", "xxd", "hexdump", "strings", "base64", "shasum", "sha256sum", "md5", "awk", "jq", "grep", "egrep", "fgrep", "rg", "sort", "cut", "tac", "diff", "comm", "paste", "join", "tr", "rev", "fold", "fmt", "pr", "wc", "ls", "stat", "file", "du", "df", "readlink", "realpath", "find")); TREE_ARCHIVE_BINS: frozenset[str] = frozenset(("tar", "zip", "unzip", "gzip", "bzip2", "xz", "rsync", "scp"))
-XARGS_RESTRICTED_BINS: frozenset[str] = frozenset(("git", "gh", "curl", "wget", "adb", "xcrun", "simctl", "npm", "pnpm", "yarn", "bun", "uv", "pip", "pip3", "cargo", "dotnet", "python", "python3", "node", "ruby", "php", "lua", "rm", "mv", "cp", "unlink", "rmdir", "tee", "sed", "perl", "chmod", "chown", "chgrp", "ln", "dd", "truncate", "touch", "install", "patch", "vim", "vi", "nano", "ed", "ex", "find", "parallel", "sem", "expect", "osascript", "open", "harness.py", "harness_core.py", "env", "sudo", "nohup", "exec", "command", "nice", "time", "xargs", "eval", "source", ".", *SHELL_BINARIES, *EXEC_WRAPPER_BINS, *(PURE_READ_BINS - frozenset(("ls", "wc", "stat", "file", "basename", "dirname"))), *TREE_ARCHIVE_BINS))
-NON_WRAPPER_BINS: frozenset[str] = frozenset(("echo", "printf", "which", "whereis", "whence", "type", "man", "help", "true", "false", ":", "test", "[", "[[", "expr", "basename", "dirname", "realpath", "readlink", "ls", "stat", "file", "wc", "cd", "pwd", "export", "declare", "typeset", "local", "readonly", "nameref", "unset", "set", "read", "trap", "alias", "unalias", "mapfile", "readarray", "let", "source", ".", "mkdir", "brew", "impeccable", "go", "swift", "gradle", "gradlew", "xcodebuild", "pytest", "py.test", "stamp-gate.sh", "harness-doctor.sh", "git", "gh", "curl", "wget", "adb", "simctl", "pip", "pip3", "cargo", "dotnet", "python", "python3", "node", "ruby", "rm", "mv", "cp", "unlink", "rmdir", "tee", "sed", "perl", "chmod", "chown", "chgrp", "ln", "dd", "truncate", "touch", "install", "patch", "vim", "vi", "nano", "ed", "ex", "find", "xargs", "harness.py", "harness_core.py", "env", "sudo", "nohup", "exec", "command", "nice", "time", "eval", *SHELL_BINARIES, *EXEC_WRAPPER_BINS, *PURE_READ_BINS, *TREE_ARCHIVE_BINS))
-GIT_SENSITIVE_SECTIONS: frozenset[str] = frozenset(("core", "alias", "url", "include", "includeif", "pager", "remote", "branch", "push", "filter", "credential", "protocol", "gpg", "diff", "difftool", "merge", "mergetool", "submodule", "sequence")); GIT_DANGEROUS_EXACT: frozenset[str] = frozenset(("core.hookspath", "core.fsmonitor", "core.sshcommand", "core.gitproxy", "core.pager", "core.editor", "core.askpass", "core.alternaterefscommand", "include.path", "sequence.editor", "push.default", "protocol.allow", "diff.external", "gpg.program", "credential.helper"))
-GIT_DANGEROUS_SEC_VARS: dict[str, frozenset[str]] = {"protocol": frozenset(("allow",)), "credential": frozenset(("helper",)), "gpg": frozenset(("program",)), "filter": frozenset(("clean", "smudge", "process")), "diff": frozenset(("command", "textconv")), "difftool": frozenset(("cmd", "path")), "mergetool": frozenset(("cmd", "path")), "merge": frozenset(("driver",)), "submodule": frozenset(("update",)), "remote": frozenset(("uploadpack", "receivepack", "push", "mirror", "url", "fetch"))}; CURL_ARG_SHORT, CURL_NOARG_SHORT, WGET_ARG_SHORT = frozenset("ABCDEFHKmMoPQrRtTuUwWxXyYzd"), frozenset("sSLkiIvfgGNOJaln012346q"), frozenset("iUOPoatTwDe")
-CURL_ARG_LONG: frozenset[str] = frozenset(("--request", "--data", "--data-raw", "--data-binary", "--data-ascii", "--data-urlencode", "--form", "--form-string", "--upload-file", "--config", "--user-agent", "--header", "--proxy", "--noproxy", "--output", "--user", "--referer", "--cookie", "--cookie-jar", "--quote", "--max-time", "--connect-timeout", "--retry", "--write-out", "--cacert", "--capath", "--cert", "--key", "--resolve", "--connect-to", "--interface", "--oauth2-bearer", "--variable", "--expand-url", "--expand-data", "--expand-request", "--expand-header", "--expand-config"))
-WGET_ARG_LONG: frozenset[str] = frozenset(("--method", "--post-data", "--post-file", "--body-data", "--body-file", "--input-file", "--config", "--execute", "--user-agent", "--header", "--referer", "--output-document", "--output-file", "--directory-prefix", "--tries", "--timeout", "--wait", "--exclude-domains", "--domains", "--accept", "--reject", "--load-cookies", "--save-cookies"))
-_ANSI_ESC_RE = re.compile(r"\\(x[0-9a-fA-F]{1,2}|[0-7]{1,3}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|c.|.)"); _SIMPLE_ESC = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}; _REDIR_BASE_OPS: frozenset[str] = frozenset(("<", ">", ">>", ">|", "&>", "&>>", "<<", "<<-", "<<<", "<>", ">&", "<&"))
+MAX_SHELL_C_DEPTH, MAX_ENV_SPLIT_DEPTH, MAX_BRACE_EXPANSIONS, MAX_CONFIG_FILE_BYTES = 3, 3, 16, 65536; SHELL_BINARIES: frozenset[str] = frozenset(("sh", "bash", "zsh", "dash", "ksh", "ksh93", "mksh", "lksh", "oksh", "pdksh", "fish", "csh", "tcsh", "ash", "yash")); GIT_ENV_EXACT: frozenset[str] = frozenset(("GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_EXTERNAL_DIFF", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND", "GIT_ASKPASS", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_OBJECT_DIRECTORY", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "_HARNESS_REF_TX_BUFFERED", "_HARNESS_REF_TX_INPUT", "_AGY_REF_TX_BUFFERED", "_AGY_REF_TX_INPUT")); SHELL_HIJACK_ENV_EXACT: frozenset[str] = frozenset(("HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "BASH_ENV", "ENV", "PS4", "PROMPT_COMMAND", "BASHOPTS", "SHELLOPTS", "FPATH", "ZDOTDIR", "CDPATH", "GLOBIGNORE", "PERL5OPT", "PYTHONINSPECT", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "CURL_HOME", "WGETRC", "GH_CONFIG_DIR")); EXEC_WRAPPER_BINS: frozenset[str] = frozenset(("timeout", "gtimeout", "caffeinate", "arch", "xcrun", "stdbuf", "setsid", "ionice", "taskset", "chrt", "flock", "unbuffer", "doas", "chroot", "script", "npx", "bunx", "uvx", "uv", "npm", "pnpm", "yarn", "bun"))
+PURE_READ_BINS: frozenset[str] = frozenset(("cat", "head", "tail", "less", "more", "nl", "od", "xxd", "hexdump", "strings", "base64", "shasum", "sha256sum", "md5", "awk", "jq", "grep", "egrep", "fgrep", "rg", "sort", "cut", "tac", "diff", "comm", "paste", "join", "tr", "rev", "fold", "fmt", "pr", "wc", "ls", "stat", "file", "du", "df", "readlink", "realpath", "find")); TREE_ARCHIVE_BINS: frozenset[str] = frozenset(("tar", "zip", "unzip", "gzip", "bzip2", "xz", "rsync", "scp")); XARGS_RESTRICTED_BINS: frozenset[str] = frozenset(("git", "gh", "curl", "wget", "adb", "xcrun", "simctl", "npm", "pnpm", "yarn", "bun", "uv", "pip", "pip3", "cargo", "dotnet", "python", "python3", "node", "ruby", "php", "lua", "rm", "mv", "cp", "unlink", "rmdir", "tee", "sed", "perl", "chmod", "chown", "chgrp", "ln", "dd", "truncate", "touch", "install", "patch", "vim", "vi", "nano", "ed", "ex", "find", "parallel", "sem", "expect", "osascript", "open", "harness.py", "harness_core.py", "env", "sudo", "nohup", "exec", "command", "nice", "time", "xargs", "eval", "source", ".", *SHELL_BINARIES, *EXEC_WRAPPER_BINS, *(PURE_READ_BINS - frozenset(("ls", "wc", "stat", "file", "basename", "dirname"))), *TREE_ARCHIVE_BINS))
+NON_WRAPPER_BINS: frozenset[str] = frozenset(("echo", "printf", "which", "whereis", "whence", "type", "man", "help", "true", "false", ":", "test", "[", "[[", "expr", "basename", "dirname", "realpath", "readlink", "ls", "stat", "file", "wc", "cd", "pwd", "export", "declare", "typeset", "local", "readonly", "nameref", "unset", "set", "read", "trap", "alias", "unalias", "mapfile", "readarray", "let", "source", ".", "mkdir", "impeccable", "go", "swift", "gradle", "gradlew", "xcodebuild", "pytest", "py.test", "stamp-gate.sh", "harness-doctor.sh", "git", "gh", "curl", "wget", "adb", "simctl", "pip", "pip3", "cargo", "dotnet", "python", "python3", "node", "ruby", "rm", "mv", "cp", "unlink", "rmdir", "tee", "sed", "perl", "chmod", "chown", "chgrp", "ln", "dd", "truncate", "touch", "install", "patch", "vim", "vi", "nano", "ed", "ex", "find", "xargs", "harness.py", "harness_core.py", "env", "sudo", "nohup", "exec", "command", "nice", "time", "eval", *SHELL_BINARIES, *EXEC_WRAPPER_BINS, *PURE_READ_BINS, *TREE_ARCHIVE_BINS))
+GIT_SENSITIVE_SECTIONS: frozenset[str] = frozenset(("core", "alias", "url", "include", "includeif", "pager", "remote", "branch", "push", "filter", "credential", "protocol", "gpg", "diff", "difftool", "merge", "mergetool", "submodule", "sequence")); GIT_DANGEROUS_EXACT: frozenset[str] = frozenset(("core.hookspath", "core.fsmonitor", "core.sshcommand", "core.gitproxy", "core.pager", "core.editor", "core.askpass", "core.alternaterefscommand", "include.path", "sequence.editor", "push.default", "protocol.allow", "diff.external", "gpg.program", "credential.helper")); GIT_DANGEROUS_SEC_VARS: dict[str, frozenset[str]] = {"protocol": frozenset(("allow",)), "credential": frozenset(("helper",)), "gpg": frozenset(("program",)), "filter": frozenset(("clean", "smudge", "process")), "diff": frozenset(("command", "textconv")), "difftool": frozenset(("cmd", "path")), "mergetool": frozenset(("cmd", "path")), "merge": frozenset(("driver",)), "submodule": frozenset(("update",)), "remote": frozenset(("uploadpack", "receivepack", "push", "mirror", "url", "fetch"))}; CURL_ARG_SHORT, CURL_NOARG_SHORT, WGET_ARG_SHORT = frozenset("ABCDEFHKmMoPQrRtTuUwWxXyYzd"), frozenset("sSLkiIvfgGNOJaln012346q"), frozenset("iUOPoatTwDe")
+CURL_ARG_LONG: frozenset[str] = frozenset(("--request", "--data", "--data-raw", "--data-binary", "--data-ascii", "--data-urlencode", "--form", "--form-string", "--upload-file", "--config", "--user-agent", "--header", "--proxy", "--noproxy", "--output", "--user", "--referer", "--cookie", "--cookie-jar", "--quote", "--max-time", "--connect-timeout", "--retry", "--write-out", "--cacert", "--capath", "--cert", "--key", "--resolve", "--connect-to", "--interface", "--oauth2-bearer", "--variable", "--expand-url", "--expand-data", "--expand-request", "--expand-header", "--expand-config")); WGET_ARG_LONG: frozenset[str] = frozenset(("--method", "--post-data", "--post-file", "--body-data", "--body-file", "--input-file", "--config", "--execute", "--user-agent", "--header", "--referer", "--output-document", "--output-file", "--directory-prefix", "--tries", "--timeout", "--wait", "--exclude-domains", "--domains", "--accept", "--reject", "--load-cookies", "--save-cookies")); _ANSI_ESC_RE = re.compile(r"\\(x[0-9a-fA-F]{1,2}|[0-7]{1,3}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|c.|.)"); _SIMPLE_ESC = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}; _REDIR_BASE_OPS: frozenset[str] = frozenset(("<", ">", ">>", ">|", "&>", "&>>", "<<", "<<-", "<<<", "<>", ">&", "<&"))
 class ShellSecurityError(ValueError):
     """Raised when a shell, git, or HTTP API command violates deterministic security rules."""
 @dataclass
@@ -132,7 +126,9 @@ def _scan_pbrace(src: str, idx: int, in_dquote: bool) -> tuple[str, list[str], l
         if i >= n: break
         ch = src[i]
         if ch == "}":
-            inner = "".join(buf); m_asg = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?(?::?[=?])", inner)
+            inner = "".join(buf)
+            if inner.startswith("!") and any(op_i in inner for op_i in ("=", "?")): raise ShellSecurityError("Blocked indirect parameter-expansion assignment '${!...=}'")
+            m_asg = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?(?::?[=?])", inner)
             if m_asg: _check_env_var_name(m_asg.group(1), context_prefix="${...=}")
             if colon_pos >= 0 and inner[colon_pos + 1 :] and inner[colon_pos + 1] not in ("-", "=", "+", "?"): ariths.append(inner[colon_pos + 1 :])
             return inner, subs, ariths, i + 1
@@ -360,10 +356,7 @@ def _tokenize_shell(src: str) -> tuple[list[Any], list[str], list[str]]:
                 if src[i + 1] == "\r" and i + 2 < n and src[i + 2] == "\n": vparts.append("\r"); i += 2; break
                 vparts.append(src[i + 1]); skel.append("Q"); i += 2
             elif c == "'": q_any = True; lit, i = _scan_sq(src, i + 1); vparts.append(lit); skel.append("Q")
-            elif c == '"':
-                q_any = True; dv, ds, da, i = _scan_dq(src, i + 1)
-                has_dyn = has_dyn or bool(ds or da or re.search(r"\$[{A-Za-z_0-9@*#?$!-]", dv))
-                vparts.append(dv); skel.append("Q"); w_subs.extend(ds); w_ariths.extend(da)
+            elif c == '"': q_any = True; dv, ds, da, i = _scan_dq(src, i + 1); has_dyn = has_dyn or bool(ds or da or re.search(r"\$[{A-Za-z_0-9@*#?$!-]", dv)); vparts.append(dv); skel.append("Q"); w_subs.extend(ds); w_ariths.extend(da)
             elif c == "`": has_dyn = True; bc, i = _scan_bt(src, i + 1); w_subs.append(bc); vparts.append("`_`"); skel.append("D")
             elif c == "$":
                 nxt = _skip_lc(src, i + 1); da_res = _scan_dollar_atom(src, i, allow_sq_quotes=True, in_dquote=False, in_hdoc=False, in_cmd_sub=False)
@@ -387,8 +380,7 @@ def _tokenize_shell(src: str) -> tuple[list[Any], list[str], list[str]]:
     if expect_hdelim is not None or pending_hdocs: raise ShellSecurityError("Blocked unterminated heredoc")
     return tokens, extra_subs, extra_ariths
 def _split_env_s(spec: str) -> list[_Word]:
-    words, cur, in_sq, in_dq, has_tok, i, n = [], [], False, False, False, 0, len(spec)
-    esc_map = {"f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "#": "#", "$": "$", "\\": "\\", '"': '"', "'": "'"}
+    words, cur, in_sq, in_dq, has_tok, i, n = [], [], False, False, False, 0, len(spec); esc_map = {"f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "#": "#", "$": "$", "\\": "\\", '"': '"', "'": "'"}
     while i < n:
         ch = spec[i]
         if in_sq:
@@ -520,16 +512,18 @@ def _expand_dyn_read(raw: str, dyn: bool, sv: Optional[Mapping[str, str]], csubs
     def _rep_brace(m: re.Match[str]) -> str:
         nonlocal saw_taint_var; inner = m.group(1)
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", inner): return _lookup_plain(inner)
-        m_def = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)(:?[-=+?])([^}]*)", inner)
+        m_def = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)(:?[-=+?])([^{}]*)", inner)
         if m_def and m_def.group(1) != "_":
             vn, op_c, rhs = m_def.group(1), m_def.group(2)[-1], m_def.group(3)
+            if any(ch in rhs for ch in "$`{"): saw_taint_var = True; return "**"
             if op_c in ("-", "=", "+") and rhs and (any(tok in rhs.lower() for tok in (".harness", "secret", ".git", "hook", "husky", "agents.md")) or not (sv and vn in sv and sv[vn] != "__DYNAMIC__")):
-                if any(ch in rhs for ch in "$*?"): saw_taint_var = True
+                if any(ch in rhs for ch in "*?"): saw_taint_var = True
                 return rhs
             return _lookup_plain(vn)
         saw_taint_var = True; return "**"
-    out = re.sub(r"\$\{([^}]*)\}", _rep_brace, out); out = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*|\d+|[@*#?$!-])", lambda m: _lookup_plain(m.group(1)), out)
-    segs = [x for x in out.replace("\\", "/").split("/") if x and x != "."]; pure_unset_wild = bool(segs) and all(s == "*" for s in segs) and not tainted_csub and not saw_taint_var; has_wild = ("*" in out or "?" in out) and out != "*.safe_csub"; return out, (has_wild and not pure_unset_wild)
+    out = re.sub(r"\$\{([^{}]*)\}", _rep_brace, out)
+    if "${" in out: out, saw_taint_var = re.sub(r"\$\{.*\}", "**", out), True
+    out = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*|\d+|[@*#?$!-])", lambda m: _lookup_plain(m.group(1)), out); segs = [x for x in out.replace("\\", "/").split("/") if x and x != "."]; pure_unset_wild = bool(segs) and all(s == "*" for s in segs) and not tainted_csub and not saw_taint_var; has_wild = saw_taint_var or (("*" in out or "?" in out) and out != "*.safe_csub"); return out, (has_wild and not pure_unset_wild)
 def _extract_file_touches(argv: list[str], arg_dyn: list[bool], redirects: list[RedirectOp], candidate_cwds: tuple[Path, ...], shell_vars: Optional[Mapping[str, str]] = None, word_csubs: Optional[list[tuple[str, ...]]] = None) -> list[FileTouch]:
     touches: list[FileTouch] = []; seen: set[tuple[str, str]] = set()
     def _add(op: str, raw: str, dyn: bool = False, bases: Optional[tuple[Path, ...]] = None, csubs: tuple[str, ...] = ()) -> None:
@@ -635,7 +629,7 @@ def _extract_file_touches(argv: list[str], arg_dyn: list[bool], redirects: list[
         has_c_fl = False; si, stop_sh = 0, False
         while si < len(args):
             sa, sd, scs = args[si], dyns[si], csubs_l[si]
-            if not stop_sh and sa == "--": stop_sh, si = True, si + 1; continue
+            if not stop_sh and sa in ("--", "-"): stop_sh, si = True, si + 1; continue
             if not stop_sh and sa in ("--rcfile", "--init-file") and si + 1 < len(args): _add("read", args[si + 1], dyns[si + 1], csubs=csubs_l[si + 1]); si += 2; continue
             if not stop_sh and sa.startswith(("--rcfile=", "--init-file=")): _add("read", sa.split("=", 1)[1], sd, csubs=scs); si += 1; continue
             if not stop_sh and sa in ("-o", "+o", "-O", "+O") and si + 1 < len(args): si += 2; continue
@@ -650,20 +644,38 @@ def _extract_file_touches(argv: list[str], arg_dyn: list[bool], redirects: list[
             if a == "--": continue
             _add("read", a, d, csubs=scs); break
         return touches
-    is_git_noidx_diff = False
-    if cmd == "git" and "diff" in args: gd_a, gd_d, gd_c = args[args.index("diff") + 1 :], dyns[args.index("diff") + 1 :], csubs_l[args.index("diff") + 1 :]; gd_pos = [_expand_dyn_read(a, d, shell_vars, scs)[0] for a, d, scs in zip(gd_a, gd_d, gd_c) if not a.startswith("-")]; is_git_noidx_diff = "--no-index" in args or (len(gd_pos) >= 2 and any(not any(str(rp) == str(cw) or str(rp).startswith(str(cw).rstrip(os.sep) + os.sep) for cw in candidate_cwds) for dp in gd_pos for rp in _resolve_target_paths(dp, candidate_cwds)))
-    if cmd in ("grep", "egrep", "fgrep", "rg", "diff") or (cmd == "git" and "grep" in args and "--no-index" in args) or is_git_noidx_diff:
-        is_rec = (cmd == "git") or (cmd == "diff" and any(a in ("-r", "--recursive") or (a.startswith("-") and not a.startswith("--") and "r" in a[1:]) for a in args)) or (cmd in ("grep", "egrep", "fgrep") and any(a in ("-r", "-R", "--recursive", "--dereference-recursive") or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "rR")) for a in args)) or (cmd == "rg" and any(a in ("--hidden", "-.", "--no-ignore", "--no-ignore-vcs") or (a.startswith("-") and not a.startswith("--") and "u" in a[1:]) for a in args))
-        excl_h = any(a.rstrip("/") in ("--exclude-dir=.harness", "--exclude=.harness") or a.startswith("--glob=!.harness") or (a in ("--exclude-dir", "--exclude") and i_g + 1 < len(args) and args[i_g + 1].rstrip("/") == ".harness") for i_g, a in enumerate(args))
-        if is_rec and not excl_h:
-            st_i = (args.index("diff") + 1 if is_git_noidx_diff else (args.index("grep") + 1 if cmd == "git" else 0)); sub_a, sub_d, sub_c = args[st_i:], dyns[st_i:], csubs_l[st_i:]; g_pos = [(a, d, scs) for i_g, (a, d, scs) in enumerate(zip(sub_a, sub_d, sub_c)) if not a.startswith("-") and not (cmd != "git" and i_g > 0 and sub_a[i_g - 1] in ("-e", "-f", "-m", "-A", "-B", "-C", "--exclude", "--exclude-dir", "--include"))]; t_pairs = g_pos if (cmd == "diff" or is_git_noidx_diff) else (g_pos[1:] if len(g_pos) >= 2 else [(".", False, ())])
-            for tp, td, tcs in (t_pairs or [(".", False, ())]):
-                eff_tp, still_d = _expand_dyn_read(tp, td, shell_vars, tcs)
-                if eff_tp == "*.safe_csub": continue
+    def _repo_top(p: Path) -> Path:
+        cur = p
+        while cur.parent != cur:
+            if _safe_exists(cur / ".git"): return cur
+            cur = cur.parent
+        return p
+    repo_tops = tuple(dict.fromkeys(_repo_top(cw) for cw in candidate_cwds)); g_bases = list(candidate_cwds); is_git_noidx_diff = False; is_git_ugrep = cmd == "git" and "grep" in args and (any(a.startswith("--") and len(a) >= 5 and "--no-index".startswith(a.split("=", 1)[0]) for a in args) or (any(a == "-u" or (a.startswith("--") and len(a) >= 4 and "--untracked".startswith(a)) for a in args) and any(a.startswith("--") and len(a) >= 6 and "--no-exclude-standard".startswith(a) for a in args)))
+    if cmd == "git" and ("diff" in args or is_git_ugrep):
+        gi_i, stop_gb = 0, ("diff" if "diff" in args else "grep")
+        while gi_i < len(args) and args[gi_i] != stop_gb:
+            mc_g = _match_opt(args, gi_i, ("-C",), _pfx_longs("--work-tree", 3))
+            if mc_g: g_bases = [Path(os.path.normpath(str(Path(mc_g[1]) if os.path.isabs(mc_g[1]) else (b / mc_g[1])))) for b in g_bases]; gi_i = mc_g[2]; continue
+            gi_i += 1
+        if "diff" in args:
+            di = args.index("diff") + 1; gd_a, gd_d, gd_c = args[di:], dyns[di:], csubs_l[di:]
+            if "--" in gd_a: dd_i = gd_a.index("--") + 1; gd_pos = [_expand_dyn_read(a, d, shell_vars, scs)[0] for a, d, scs in zip(gd_a[dd_i:], gd_d[dd_i:], gd_c[dd_i:])]
+            else: gd_pos = [_expand_dyn_read(a, d, shell_vars, scs)[0] for a, d, scs in zip(gd_a, gd_d, gd_c) if not a.startswith("-")]
+            base_out = any(not any(str(gb) == str(rt) or str(gb).startswith(str(rt).rstrip(os.sep) + os.sep) for rt in repo_tops) for gb in g_bases); path_out = ("--" not in gd_a or len(gd_pos) >= 2) and len(gd_pos) >= 2 and any(not any(str(rp) == str(rt) or str(rp).startswith(str(rt).rstrip(os.sep) + os.sep) for rt in repo_tops) for dp in gd_pos for rp in _resolve_target_paths(dp, tuple(g_bases))); is_git_noidx_diff = any(a.startswith("--") and len(a) >= 5 and "--no-index".startswith(a) for a in gd_a if a != "--") or base_out or path_out
+    if cmd in ("grep", "egrep", "fgrep", "rg", "diff") or is_git_ugrep or is_git_noidx_diff:
+        eff_gb = tuple(g_bases) if cmd == "git" else candidate_cwds; is_rec = (cmd == "git") or (cmd == "diff" and any(a in ("-r", "--recursive") or (a.startswith("-") and not a.startswith("--") and "r" in a[1:]) for a in args)) or (cmd in ("grep", "egrep", "fgrep") and any(a in ("-r", "-R", "--recursive", "--dereference-recursive") or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "rR")) for a in args)) or (cmd == "rg" and any(a in ("--hidden", "-.", "--no-ignore", "--no-ignore-vcs") or (a.startswith("-") and not a.startswith("--") and "u" in a[1:]) for a in args)); excl_h = any(a.rstrip("/") in ("--exclude-dir=.harness", "--exclude=.harness") or a.startswith("--glob=!.harness") or (a in ("--exclude-dir", "--exclude") and i_g + 1 < len(args) and args[i_g + 1].rstrip("/") == ".harness") for i_g, a in enumerate(args)); st_i = (args.index("diff") + 1 if is_git_noidx_diff else (args.index("grep") + 1 if cmd == "git" else 0)); sub_a, sub_d, sub_c = args[st_i:], dyns[st_i:], csubs_l[st_i:]; g_pos = [(a, d, scs) for i_g, (a, d, scs) in enumerate(zip(sub_a, sub_d, sub_c)) if a != "--" and not (a.startswith("-") and ("--" not in sub_a or i_g < sub_a.index("--"))) and not (cmd != "git" and i_g > 0 and sub_a[i_g - 1] in ("-e", "-f", "-m", "-A", "-B", "-C", "-g", "--glob", "--exclude", "--exclude-dir", "--include"))]
+        t_pairs = g_pos if (cmd == "diff" or is_git_noidx_diff) else (g_pos[1:] if len(g_pos) >= 2 else [(".", False, ())])
+        for tp, td, tcs in (t_pairs or [(".", False, ())]):
+            eff_tp, still_d = _expand_dyn_read(tp, td, shell_vars, tcs)
+            if eff_tp == "*.safe_csub": continue
+            if eff_tp not in (".", "./", ".."): _add("read", eff_tp, still_d, bases=eff_gb)
+            rps_t = _resolve_target_paths(eff_tp, eff_gb)
+            if any(".harness" in [x.lower() for x in rp.parts[-4:]] for rp in rps_t): _add("read", ".harness/secrets.env", False); continue
+            if is_rec and not excl_h:
                 if still_d: _add("read", ".harness/secrets.env", False); continue
-                _add("read", eff_tp, False)
-                for rp in _resolve_target_paths(eff_tp, candidate_cwds):
-                    is_cwd_anc = any(str(cw) == str(rp) or str(cw).startswith(str(rp).rstrip(os.sep) + os.sep) for cw in candidate_cwds)
+                _add("read", eff_tp, False, bases=eff_gb)
+                for rp in rps_t:
+                    is_cwd_anc = any(str(cw) == str(rp) or str(cw).startswith(str(rp).rstrip(os.sep) + os.sep) for cw in eff_gb)
                     if eff_tp in (".", "./", "..") or is_cwd_anc or _safe_exists(rp / ".harness") or rp.name.lower() == ".harness": _add("read", ".harness/secrets.env", False)
     if cmd not in ("echo", "printf", "true", "false", ":", "cd", "command", "which", "whereis", "whence", "type", "alias", "trap", "source", ".", "export", "declare", "typeset", "local", "readonly", "unset", "set", *SHELL_BINARIES):
         git_read_ok = cmd == "git" and not any(x in args for x in ("diff", "grep", "archive", "bundle", "apply", "am", "hash-object", "cat-file", "blame", "--no-index"))
@@ -1385,7 +1397,7 @@ def _check_inline_interpreter_exec(cb: str, args: list[str], in_pipe: bool = Fal
             if cb.startswith("python") and a in ("-W", "-X", "--check-hash-based-pycs") and idx + 1 < len(args): idx += 2; continue
             if (a in ("--eval", "--print") or any(a == f"-{ef}" or (a.startswith("-") and not a.startswith("--") and a.endswith(ef)) for ef in eflags)) and idx + 1 < len(args):
                 saw_inline = True; code = args[idx + 1]
-                if cb.startswith("python") and re.search(r"\b(?:subprocess|pty|posix|ctypes|importlib|os\s*\.\s*(?:system|popen\w*|spawn\w*|exec\w*)|from\s+os\s+import\b[^;\n]*\b(?:system|popen\w*|spawn\w*|exec\w*)|import\s+[^;\n]*\bos\s+as\b|(?:exec|eval|compile|__import__|getattr)\s*\()", code): raise ShellSecurityError("Blocked subprocess/system/dynamic execution inside 'python -c'")
+                if cb.startswith("python") and re.search(r"\b(?:subprocess|pty|posix|ctypes|importlib|os\s*\.\s*(?:system|popen\w*|spawn\w*|exec\w*)|from\s+os\s+import\b[^;\n]*\b(?:system|popen\w*|spawn\w*|exec\w*)|import\s+[^;\n]*\bos\s+as\b)|(?<!\.)\b(?:exec|eval|__import__)\s*\(", code): raise ShellSecurityError("Blocked subprocess/system/dynamic execution inside 'python -c'")
                 if cb.startswith("node") and re.search(r"\b(?:child_process|execSync|execFileSync|spawnSync|execFile|spawn|import\s*\(|process\.(?:binding|mainModule|dlopen)|Function\s*\()|\brequire\s*\([^)]*(?:child_process|\+|\[|\$|`)", code): raise ShellSecurityError("Blocked child_process/dynamic require execution inside 'node -e'")
                 if cb in ("perl", "ruby", "php", "lua") and (re.search(r"\b(?:system|exec|popen|spawn|shell_exec|passthru|proc_open|syscall|eval|os\.execute|io\.popen|Kernel\.system|Kernel\.exec|Open3)\b|\bqx\b|%x\b|open\s*\([^)]*\||\|[^)]*open", code) or "`" in code): raise ShellSecurityError(f"Blocked external command execution inside '{cb}' inline script")
                 idx += 2; continue
@@ -1403,7 +1415,7 @@ def analyze_shell_command(
 ) -> ParsedCommand:
     """Parse and recursively validate a full shell command string with virtual cd and security parity."""
     if _shell_depth > MAX_SHELL_C_DEPTH: raise ShellSecurityError(f"Blocked shell -c wrapper exceeding max recursion depth ({MAX_SHELL_C_DEPTH})")
-    init_cwd = Path(os.path.realpath(str(base_cwd))) if _safe_exists(Path(base_cwd)) else Path(os.path.normpath(str(base_cwd))); tokens, extra_subs, extra_ariths = _tokenize_shell(command); segments: list[ParsedSegment] = []; prior_written = set() if _prior_written is None else _prior_written; taint = _inherited_taint or bool(re.search(r"\[[^\]]*(?:\$\(|`)", command)); has_bg = any(isinstance(t, _OpTok) and t.op == "&" for t in tokens) or any(isinstance(tokens[k], _OpTok) and tokens[k].op == "|&" and (_parent_shell in ("ksh", "mksh") or k + 1 >= len(tokens) or (isinstance(tokens[k + 1], _OpTok) and tokens[k + 1].op in (";", "\n", ")"))) for k in range(len(tokens)))
+    init_cwd = Path(os.path.realpath(str(base_cwd))) if _safe_exists(Path(base_cwd)) else Path(os.path.normpath(str(base_cwd))); tokens, extra_subs, extra_ariths = _tokenize_shell(command); segments: list[ParsedSegment] = []; prior_written = set() if _prior_written is None else _prior_written; taint = _inherited_taint or bool(re.search(r"\[[^\]]*(?:\$\(|`)", command)); has_bg = any(isinstance(t, _OpTok) and t.op == "&" for t in tokens) or any(isinstance(tokens[k], _OpTok) and tokens[k].op == "|&" and (_parent_shell in ("ksh", "ksh93", "mksh", "lksh", "oksh", "pdksh") or k + 1 >= len(tokens) or (isinstance(tokens[k + 1], _OpTok) and tokens[k + 1].op in (";", "\n", ")"))) for k in range(len(tokens)))
     def _chk_arith(expr: str) -> None:
         if taint and re.search(r"[A-Za-z_@$]", expr): raise ShellSecurityError("Blocked dangerous arithmetic evaluation with deferred command substitution")
     def _recurse(sub_cmd: str, cwd_r: Path, env_r: Mapping[str, str], depth_delta: int = 0, sh_name: str = _parent_shell, hdoc: bool = False) -> None:
@@ -1487,7 +1499,7 @@ def analyze_shell_command(
             while a_idx < len(cur_words):
                 ma = re.match(r"^([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?)(\+?=)(.*)$", cur_words[a_idx].value)
                 if not ma: break
-                vn, aop, av = ma.group(1), ma.group(2), ma.group(3); _check_env_var_name(vn); taint = taint or ("$(" in av or "`" in av or "$(" in cur_words[a_idx].raw); bv = vn.split("[", 1)[0]; cmd_env[bv] = "__DYNAMIC__" if cur_words[a_idx].has_dynamic else (cmd_env.get(bv, "") + av if aop == "+=" else av); a_idx += 1
+                vn, aop, av = ma.group(1), ma.group(2), ma.group(3); _check_env_var_name(vn); taint = taint or ("$(" in av or "`" in av or "$(" in cur_words[a_idx].raw); bv = vn.split("[", 1)[0]; is_arr_o = (av == "" and a_idx + 1 == len(cur_words) and op == "("); cmd_env[bv] = "__DYNAMIC__" if (cur_words[a_idx].has_dynamic or is_arr_o) else (cmd_env.get(bv, "") + av if aop == "+=" else av); a_idx += 1
             rem = cur_words[a_idx:]
             if not rem:
                 for ka, va in cmd_env.items():
@@ -1523,7 +1535,7 @@ def analyze_shell_command(
                     if cb == "nameref": raise ShellSecurityError("Blocked 'nameref' variable aliasing")
                     if cb in ("declare", "typeset", "local", "export", "readonly"):
                         if any(a == "--nameref" or (a.startswith("-") and not a.startswith("--") and "n" in a[1:]) for a in u_argv[1:]): raise ShellSecurityError(f"Blocked '{cb} -n' nameref variable aliasing")
-                        int_f = any(a.startswith("-") and not a.startswith("--") and "i" in a[1:] for a in u_argv[1:])
+                        int_f = any(a.startswith("-") and not a.startswith("--") and "i" in a[1:] for a in u_argv[1:]); arr_f = any(a.startswith("-") and not a.startswith("--") and ("a" in a[1:] or "A" in a[1:]) for a in u_argv[1:])
                         for a, d_a in zip(u_argv[1:], u_dyn[1:]):
                             if a.startswith("-"): continue
                             vp, eq_s, valp = a.partition("=")
@@ -1532,8 +1544,9 @@ def analyze_shell_command(
                             if eq_s:
                                 taint = taint or ("$(" in valp or "`" in valp)
                                 if int_f and (taint or "[" in valp): raise ShellSecurityError("Blocked dangerous 'declare -i' arithmetic evaluation")
-                                shell_vars[cv] = "__DYNAMIC__" if d_a else valp
+                                shell_vars[cv] = "__DYNAMIC__" if (d_a or arr_f or (valp == "" and op == "(")) else valp
                                 if cb == "export" or allexport: exported_env[cv] = shell_vars[cv]
+                            elif arr_f: shell_vars[cv] = "__DYNAMIC__"
                             elif cb == "export" and cv in shell_vars: exported_env[cv] = shell_vars[cv]
                     elif cb == "unset":
                         for a in u_argv[1:]:
@@ -1544,7 +1557,27 @@ def analyze_shell_command(
                             elif a.startswith("+") and "a" in a[1:]: allexport = False
                         allexport = allexport or ("-o" in u_argv and "allexport" in u_argv)
                     elif cb in ("printf", "read"):
-                        t_pairs_v = [(u_argv[pi + 1], u_dyn[pi + 1]) for pi, pa in enumerate(u_argv[1:], 1) if pa == "-v" and pi + 1 < len(u_argv)] if cb == "printf" else [(ra, rd) for ra, rd in zip(u_argv[1:], u_dyn[1:]) if not ra.startswith("-")]
+                        t_pairs_v: list[tuple[str, bool]] = []
+                        if cb == "printf":
+                            for pi, (pa, pd) in enumerate(zip(u_argv[1:], u_dyn[1:]), 1):
+                                if pa == "--": break
+                                if pa == "-v" and pi + 1 < len(u_argv): t_pairs_v.append((u_argv[pi + 1], u_dyn[pi + 1]))
+                                elif pa.startswith("-v") and len(pa) > 2: t_pairs_v.append((pa[2:], pd))
+                        else:
+                            ri_r, r_stop = 1, False
+                            while ri_r < len(u_argv):
+                                ra, rd = u_argv[ri_r], u_dyn[ri_r]
+                                if not r_stop and ra == "--": r_stop, ri_r = True, ri_r + 1; continue
+                                if not r_stop and ra.startswith("-") and len(ra) > 1:
+                                    rbody, radv = ra[1:], 1
+                                    for rci, rch in enumerate(rbody):
+                                        if rch in "dinNptu": radv = 1 if rci + 1 < len(rbody) else 2; break
+                                        if rch == "a":
+                                            av_n = (rbody[rci + 1 :], rd) if rci + 1 < len(rbody) else ((u_argv[ri_r + 1], u_dyn[ri_r + 1]) if ri_r + 1 < len(u_argv) else ("", False))
+                                            if av_n[0]: t_pairs_v.append(av_n)
+                                            radv = 1 if rci + 1 < len(rbody) else 2; break
+                                    ri_r += radv; continue
+                                t_pairs_v.append((ra, rd)); ri_r += 1
                         for tv, td in t_pairs_v:
                             if td: raise ShellSecurityError(f"Blocked dynamic variable name '{tv}' in '{cb}'")
                             _check_env_var_name(tv, strict_ident=True); cv_t = tv.split("[", 1)[0]; shell_vars[cv_t] = "__DYNAMIC__"
@@ -1587,13 +1620,15 @@ def analyze_shell_command(
                             else: fi += 1
                     elif cb in SHELL_BINARIES:
                         for sc in _extract_shell_c_commands(cb, u_argv[1:], in_pipeline=seg_piped, has_heredoc=seg_hdoc): _recurse(sc, wrap_cwd or cur_cwd, eff_env, depth_delta=1, sh_name=cb, hdoc=seg_hdoc)
+                    elif cb == "brew" and (not u_argv[1:] or u_argv[1] in ("install", "reinstall", "upgrade", "uninstall", "remove", "list", "ls", "info", "search", "leaves", "deps", "outdated", "doctor", "config", "--version", "--prefix", "--cellar")): pass
+                    elif cb == "brew" and (u_argv[1] in ("sh", "ruby", "irb", "exec") or u_argv[1:3] == ["bundle", "exec"]): raise ShellSecurityError(f"Blocked 'brew {u_argv[1]}' command execution wrapper")
                     elif cb not in NON_WRAPPER_BINS and re.match(r"^[A-Za-z0-9_.-]+$", cb):
-                        u_tail = u_argv[1:]
+                        u_tail = u_argv[1:]; has_in_fd = seg_piped or seg_hdoc or any(r.op.lstrip("0123456789") in ("<", "<<", "<<-", "<<<", "<&") for r in all_redirs)
                         for i_pa, pa in enumerate(u_tail):
                             raw_v = pa.split("=", 1)[1] if (pa.startswith("-") and "=" in pa) else (pa[2:] if (pa.startswith("-") and not pa.startswith("--") and len(pa) > 2 and any(c in pa[2:] for c in " \t\n;|&()$`<>")) else ("" if pa.startswith("-") else pa))
                             if not raw_v: continue
                             rbn = os.path.basename(raw_v)
-                            if not raw_v.startswith("-") and rbn in ("git", "gh", "curl", "wget", "rm", "mv", "cp", "cat", "source", "harness.py", "harness_core.py", *SHELL_BINARIES) and (i_pa + 1 < len(u_tail) or rbn in ("harness.py", "harness_core.py")): raise ShellSecurityError(f"Blocked unrecognized wrapper '{cb}' targeting restricted binary '{rbn}'")
+                            if not raw_v.startswith("-") and rbn in ("git", "gh", "curl", "wget", "rm", "mv", "cp", "cat", "source", "harness.py", "harness_core.py", *SHELL_BINARIES) and (i_pa + 1 < len(u_tail) or rbn in ("harness.py", "harness_core.py") or (rbn in SHELL_BINARIES and has_in_fd)): raise ShellSecurityError(f"Blocked unrecognized wrapper '{cb}' targeting restricted binary '{rbn}'")
                             if any(ch in raw_v for ch in (" ", "\t", "\n", ";", "|", "&", "(", ")", "`", "$", "<", ">")):
                                 try: _recurse(raw_v, wrap_cwd or cur_cwd, eff_env, depth_delta=1)
                                 except ShellSecurityError:
