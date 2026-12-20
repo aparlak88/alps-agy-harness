@@ -84,7 +84,7 @@ public sealed class RevenueCatBillingGateway(HttpClient httpClient, TimeProvider
         if (!ent.TryGetProperty("expires_date", out var expProp) || expProp.ValueKind == JsonValueKind.Null)
             return SubscriptionTier.Pro; // Lifetime verified entitlement
 
-        return DateTimeOffset.TryParse(expProp.GetString(), out var expiresAtUtc) && expiresAtUtc > timeProvider.GetUtcNow()
+        return expProp.TryGetDateTimeOffset(out var expiresAtUtc) && expiresAtUtc > timeProvider.GetUtcNow()
             ? SubscriptionTier.Pro
             : SubscriptionTier.Free;
     }

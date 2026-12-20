@@ -34,5 +34,5 @@ Project-scoped (0 external I/O); run gates via `SessionStart` `cli` (`python3 .a
 - **Standards:** English code, `docs/canon/glossary.md` (`0` `forbiddenAliases`), boundary docstrings (no parrot), `REMEDIATION:` checks; `glossary`/`walkthrough` default `"off"`.
 - **Gates (`pre-pr-readiness`, `review-pr`):**
   - `quick_fix` (`0` new, `<= 80` LOC): green `quiet` tests.
-  - Others: `pre-pr-run` (`exit 44` -> `run_workflow` `agy-opus-workflow.py` -> `pre-pr-run --resume`; `exit 43` breaker; `exit 42` none) + `ui` + `verify-pr-stamps`.
+  - Others: `pre-pr-run` (`exit 44` -> `run_workflow` `agy-opus-workflow.py` -> `pre-pr-run --resume`; `exit 43` breaker; `exit 42` none) + UI-diff `ui` + `verify-pr-stamps`.
   - `Stop`: single-pass `pr-auditor` + `clear-pr-audit` (`--dimensions` on `CHANGES_REQUESTED`).
